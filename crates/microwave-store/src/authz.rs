@@ -433,6 +433,17 @@ fn backfill_acl_target(
     candidate: &LegacyAclTarget,
     now: &str,
 ) -> Result<bool, StoreError> {
+    // The candidate list is read before the batches, so a row that gained an
+    // ACE in the meantime (another replica, an API write) is left alone.
+    let has_ace: bool = transaction.query_row(
+        "SELECT EXISTS (SELECT 1 FROM authz_acl_actor WHERE target_authz_id = ?1)
+             OR EXISTS (SELECT 1 FROM authz_acl_group WHERE target_authz_id = ?1)",
+        [&candidate.authz_id],
+        |row| row.get(0),
+    )?;
+    if has_ace {
+        return Ok(false);
+    }
     let container_authz_id: Option<String> = match candidate.container.as_deref() {
         None => None,
         Some(container) if candidate.container_global => transaction
@@ -488,8 +499,17 @@ fn backfill_acl_target(
     match candidate.self_grant {
         SelfGrant::None => {}
         SelfGrant::Actor => {
-            crate::objects::grant_actor_all(transaction, &candidate.authz_id, &candidate.authz_id)?;
-            wrote = true;
+            // Same rows as `grant_actor_all`, but counted: a candidate another
+            // replica repaired between the read and this batch already holds
+            // them and must not advance the repaired count again.
+            for permission in crate::Permission::ALL {
+                wrote |= transaction.execute(
+                    "INSERT OR IGNORE INTO authz_acl_actor
+                     (target_authz_id, permission, actor_authz_id)
+                     VALUES (?1, ?2, ?1)",
+                    params![&candidate.authz_id, permission.as_str()],
+                )? > 0;
+            }
         }
         SelfGrant::Group => {
             for permission in crate::Permission::ALL {
@@ -503,6 +523,51 @@ fn backfill_acl_target(
         }
     }
     Ok(wrote)
+}
+
+/// Repair one batch inside its own immediate transaction; returns how many
+/// targets gained an ACE.
+fn repair_acl_batch(
+    connection: &mut rusqlite::Connection,
+    batch: &[LegacyAclTarget],
+    now: &str,
+) -> Result<u64, StoreError> {
+    let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let mut repaired = 0;
+    for candidate in batch {
+        match backfill_acl_target(&transaction, candidate, now) {
+            Ok(true) => repaired += 1,
+            Ok(false) => {}
+            Err(error) => {
+                // A single bad record stops the start; name it so the operator
+                // does not have to guess. The batch rolls back whole, so only
+                // the batches before it stay repaired.
+                tracing::warn!(
+                    target = %candidate.authz_id,
+                    container = candidate.container.as_deref().unwrap_or(""),
+                    %error,
+                    "ACL repair failed"
+                );
+                return Err(StoreError::Invalid(format!(
+                    "ACL repair for target {} in container {:?} failed: {error}",
+                    candidate.authz_id, candidate.container
+                )));
+            }
+        }
+    }
+    transaction.commit()?;
+    Ok(repaired)
+}
+
+/// A busy or locked database aborts the batch; the caller retries it.
+fn is_transient(error: &StoreError) -> bool {
+    match error {
+        StoreError::Sqlite(rusqlite::Error::SqliteFailure(failure, _)) => matches!(
+            failure.code,
+            rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked
+        ),
+        _ => false,
+    }
 }
 
 impl SqliteStore {
@@ -559,33 +624,27 @@ impl SqliteStore {
         let now = crate::identity::now();
         let mut repaired = 0;
         // One transaction per batch keeps the write lock short while a replica
-        // is serving. The pass is idempotent, so an aborted batch only means
-        // those targets are retried on the next start.
+        // is serving, and a batch that lost the race for the write lock is
+        // retried as a whole. The pass is idempotent, so a retry only repeats
+        // work.
         for batch in candidates.chunks(ACL_BACKFILL_BATCH) {
-            let transaction =
-                connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            for candidate in batch {
-                match backfill_acl_target(&transaction, candidate, &now) {
-                    Ok(true) => repaired += 1,
-                    Ok(false) => {}
-                    Err(error) => {
-                        // A single bad record stops the start; name it so the
-                        // operator does not have to guess.
-                        tracing::warn!(
-                            target = %candidate.authz_id,
-                            container = candidate.container.as_deref().unwrap_or(""),
-                            repaired,
-                            %error,
-                            "ACL repair failed"
-                        );
-                        return Err(StoreError::Invalid(format!(
-                            "ACL repair for target {} failed: {error}",
-                            candidate.authz_id
-                        )));
+            let mut attempt: u32 = 0;
+            loop {
+                attempt += 1;
+                match repair_acl_batch(&mut connection, batch, &now) {
+                    Ok(count) => {
+                        repaired += count;
+                        break;
                     }
+                    Err(error) if attempt < 3 && is_transient(&error) => {
+                        tracing::warn!(attempt, %error, "ACL repair batch interrupted, retrying");
+                        std::thread::sleep(std::time::Duration::from_millis(
+                            50 * u64::from(attempt),
+                        ));
+                    }
+                    Err(error) => return Err(error),
                 }
             }
-            transaction.commit()?;
         }
         Ok(repaired)
     }

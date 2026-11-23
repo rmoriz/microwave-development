@@ -7,7 +7,7 @@ use sqlx::postgres::Postgres;
 use sqlx::AssertSqlSafe;
 use sqlx::{Row, Transaction};
 
-use crate::store::{db, new_id, now, unique, PostgresStore};
+use crate::store::{db, is_transient, new_id, now, unique, PostgresStore};
 
 /// Predicate over `authz_entities` that matches an entity no organization,
 /// user, client, group, container, or stored object references.
@@ -94,6 +94,19 @@ async fn backfill_acl_target(
     candidate: &LegacyAclTarget,
     timestamp: &str,
 ) -> Result<bool, StoreError> {
+    // The candidate list is read before the batches, so a row that gained an
+    // ACE in the meantime (another replica, an API write) is left alone.
+    let has_ace: bool = sqlx::query_scalar(
+        "SELECT EXISTS (SELECT 1 FROM authz_acl_actor WHERE target_authz_id = $1)
+             OR EXISTS (SELECT 1 FROM authz_acl_group WHERE target_authz_id = $1)",
+    )
+    .bind(&candidate.authz_id)
+    .fetch_one(&mut **transaction)
+    .await
+    .map_err(db)?;
+    if has_ace {
+        return Ok(false);
+    }
     let container_authz_id: Option<String> = match candidate.container.as_deref() {
         None => None,
         Some(container) if candidate.container_global => {
@@ -168,9 +181,23 @@ async fn backfill_acl_target(
     match candidate.self_grant {
         SelfGrant::None => {}
         SelfGrant::Actor => {
-            crate::objects::grant_actor_all(transaction, &candidate.authz_id, &candidate.authz_id)
-                .await?;
-            wrote = true;
+            // Same rows as `grant_actor_all`, but counted: a candidate another
+            // replica repaired between the read and this batch already holds
+            // them and must not advance the repaired count again.
+            for permission in Permission::ALL {
+                wrote |= sqlx::query(
+                    "INSERT INTO authz_acl_actor (target_authz_id, permission, actor_authz_id)
+                     VALUES ($1, $2, $1)
+                     ON CONFLICT DO NOTHING",
+                )
+                .bind(&candidate.authz_id)
+                .bind(permission.as_str())
+                .execute(&mut **transaction)
+                .await
+                .map_err(db)?
+                .rows_affected()
+                    > 0;
+            }
         }
         SelfGrant::Group => {
             for permission in Permission::ALL {
@@ -192,10 +219,15 @@ async fn backfill_acl_target(
     Ok(wrote)
 }
 
-/// Body of [`AuthzRepository::backfill_inherited_acls`] without the retry loop.
-async fn backfill_inherited_acls_once(store: &PostgresStore) -> Result<u64, StoreError> {
-    let statement = format!(
-        "SELECT c.authz_id, c.org_id, c.entity_type, c.container,
+impl PostgresStore {
+    /// Repair records written before object ACLs were inherited at creation.
+    ///
+    /// Only targets with no ACE at all are touched: each gets its container's
+    /// actor and group ACEs and, where creation grants self-service, every
+    /// permission on itself. Returns the number of targets that gained an ACE.
+    async fn backfill_inherited_acls_pass(&self) -> Result<u64, StoreError> {
+        let statement = format!(
+            "SELECT c.authz_id, c.org_id, c.entity_type, c.container,
                     c.container_global, c.self_grant
              FROM ({LEGACY_ACL_TARGETS}) AS c
              WHERE NOT EXISTS (
@@ -205,75 +237,95 @@ async fn backfill_inherited_acls_once(store: &PostgresStore) -> Result<u64, Stor
                  SELECT 1 FROM authz_acl_group g WHERE g.target_authz_id = c.authz_id
              )
              ORDER BY c.authz_id"
-    );
-    let rows = sqlx::query(AssertSqlSafe(statement))
-        .fetch_all(store.pool())
-        .await
-        .map_err(db)?;
-    let candidates: Vec<LegacyAclTarget> = rows
-        .into_iter()
-        .map(|row| LegacyAclTarget {
-            authz_id: row.get("authz_id"),
-            org_id: row.get("org_id"),
-            entity_type: row.get("entity_type"),
-            container: row.get("container"),
-            container_global: row.get("container_global"),
-            self_grant: match row.get::<Option<String>, _>("self_grant").as_deref() {
-                Some("actor") => SelfGrant::Actor,
-                Some("group") => SelfGrant::Group,
-                _ => SelfGrant::None,
-            },
-        })
-        .collect();
-
-    let timestamp = now();
-    let mut repaired = 0;
-    // One transaction per batch keeps the locks short while a replica is
-    // serving. The pass is idempotent, so an aborted batch only means those
-    // targets are retried on the next start.
-    for batch in candidates.chunks(ACL_BACKFILL_BATCH) {
-        let mut transaction = store.pool().begin().await.map_err(db)?;
-        // Serialize concurrent pass instances (another replica starting at the
-        // same time) on one key; the lock dies with this batch.
-        sqlx::query("SELECT pg_advisory_xact_lock($1)")
-            .bind(ACL_BACKFILL_LOCK)
-            .execute(&mut *transaction)
+        );
+        let rows = sqlx::query(AssertSqlSafe(statement))
+            .fetch_all(self.pool())
             .await
             .map_err(db)?;
-        for candidate in batch {
-            match backfill_acl_target(&mut transaction, candidate, &timestamp).await {
-                Ok(true) => repaired += 1,
-                Ok(false) => {}
-                Err(error) => {
-                    // A single bad record stops the start; name it so the
-                    // operator does not have to guess.
-                    tracing::warn!(
-                        target = %candidate.authz_id,
-                        container = candidate.container.as_deref().unwrap_or(""),
-                        repaired,
-                        %error,
-                        "ACL repair failed"
-                    );
-                    return Err(StoreError::Invalid(format!(
-                        "ACL repair for target {} failed: {error}",
-                        candidate.authz_id
-                    )));
+        let candidates: Vec<LegacyAclTarget> = rows
+            .into_iter()
+            .map(|row| LegacyAclTarget {
+                authz_id: row.get("authz_id"),
+                org_id: row.get("org_id"),
+                entity_type: row.get("entity_type"),
+                container: row.get("container"),
+                container_global: row.get("container_global"),
+                self_grant: match row.get::<Option<String>, _>("self_grant").as_deref() {
+                    Some("actor") => SelfGrant::Actor,
+                    Some("group") => SelfGrant::Group,
+                    _ => SelfGrant::None,
+                },
+            })
+            .collect();
+
+        let timestamp = now();
+        let mut repaired = 0;
+        // One transaction per batch keeps the locks short while a replica is
+        // serving, and a batch that lost a race is retried as a whole. The pass is
+        // idempotent, so a retry only repeats work.
+        for batch in candidates.chunks(ACL_BACKFILL_BATCH) {
+            let mut attempt: u32 = 0;
+            loop {
+                attempt += 1;
+                match repair_acl_batch(self, batch, &timestamp).await {
+                    Ok(count) => {
+                        repaired += count;
+                        break;
+                    }
+                    Err(error) if attempt < 3 && is_transient(&error) => {
+                        tracing::warn!(attempt, %error, "ACL repair batch interrupted, retrying");
+                        tokio::time::sleep(std::time::Duration::from_millis(
+                            50 * u64::from(attempt),
+                        ))
+                        .await;
+                    }
+                    Err(error) => return Err(error),
                 }
             }
         }
-        transaction.commit().await.map_err(db)?;
+        Ok(repaired)
     }
-    Ok(repaired)
 }
 
-/// A deadlock aborts the pass; the caller retries it.
-fn is_deadlock(error: &StoreError) -> bool {
-    match error {
-        StoreError::Postgres(message) | StoreError::Invalid(message) => {
-            message.contains("deadlock detected")
+/// Repair one batch inside its own transaction; returns how many targets gained
+/// an ACE.
+async fn repair_acl_batch(
+    store: &PostgresStore,
+    batch: &[LegacyAclTarget],
+    timestamp: &str,
+) -> Result<u64, StoreError> {
+    let mut transaction = store.pool().begin().await.map_err(db)?;
+    // Serialize concurrent pass instances (another replica starting at the same
+    // time) on one key; the lock dies with this batch.
+    sqlx::query("SELECT pg_advisory_xact_lock($1)")
+        .bind(ACL_BACKFILL_LOCK)
+        .execute(&mut *transaction)
+        .await
+        .map_err(db)?;
+    let mut repaired = 0;
+    for candidate in batch {
+        match backfill_acl_target(&mut transaction, candidate, timestamp).await {
+            Ok(true) => repaired += 1,
+            Ok(false) => {}
+            Err(error) => {
+                // A single bad record stops the start; name it so the operator
+                // does not have to guess. The batch rolls back whole, so only
+                // the batches before it stay repaired.
+                tracing::warn!(
+                    target = %candidate.authz_id,
+                    container = candidate.container.as_deref().unwrap_or(""),
+                    %error,
+                    "ACL repair failed"
+                );
+                return Err(StoreError::Invalid(format!(
+                    "ACL repair for target {} in container {:?} failed: {error}",
+                    candidate.authz_id, candidate.container
+                )));
+            }
         }
-        _ => false,
     }
+    transaction.commit().await.map_err(db)?;
+    Ok(repaired)
 }
 
 impl PostgresStore {
@@ -1528,22 +1580,7 @@ impl AuthzRepository for PostgresStore {
     }
 
     async fn backfill_inherited_acls(&self) -> Result<u64, StoreError> {
-        // The sweep reads every object table and writes ACL rows in one
-        // transaction, so a server that is already serving can deadlock with
-        // it. A startup repair is idempotent and cheap to repeat.
-        let mut attempt: u32 = 0;
-        loop {
-            attempt += 1;
-            match backfill_inherited_acls_once(self).await {
-                Err(error) if attempt < 3 && is_deadlock(&error) => {
-                    tracing::warn!(attempt, %error, "ACL repair deadlocked, retrying");
-                    // A short backoff is enough; the pass holds no locks
-                    // while it waits.
-                    std::thread::sleep(std::time::Duration::from_millis(50 * u64::from(attempt)));
-                }
-                result => return result,
-            }
-        }
+        self.backfill_inherited_acls_pass().await
     }
 
     async fn check_permission(

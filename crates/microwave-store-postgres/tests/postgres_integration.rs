@@ -2634,9 +2634,9 @@ async fn retains_checksums_shared_between_versions() {
     );
 }
 
-// The `postgres_` prefix keeps the two backfill tests behind the tests that
-// apply the schema: libtest runs in name order, and a full sweep during the
-// initial migration deadlocks against the DDL.
+// The `postgres_` prefix makes libtest *start* these two sweeps after the tests
+// that apply the schema; a full sweep during the initial migration deadlocks
+// against the DDL.
 #[tokio::test]
 async fn postgres_backfill_repairs_legacy_client_acl_once() {
     let Some(store) = test_store().await else {
@@ -2701,6 +2701,12 @@ async fn postgres_backfill_repairs_legacy_orgs_and_global_groups() {
         .ensure_global_container("organizations")
         .await
         .unwrap();
+    // `set_acl` only appends and other suites share this database, so start
+    // from an empty Read bucket instead of inheriting a previous run's grants.
+    store
+        .set_acl_for_permission(&organizations.authz_id, Permission::Read, &[], &[])
+        .await
+        .unwrap();
     let admins = store.create_group_for_org(&org.id, "admins").await.unwrap();
     store
         .set_acl(
@@ -2731,7 +2737,18 @@ async fn postgres_backfill_repairs_legacy_orgs_and_global_groups() {
         .iter()
         .find(|(permission, _, _)| *permission == Permission::Read)
         .unwrap();
-    assert_eq!(read.2, vec!["admins".to_string()]);
+    // Other tests share the database and can run their own pass while this one
+    // is still wiping the org, so assert the grant rather than the whole bucket.
+    assert!(
+        read.2.contains(&"admins".to_string()),
+        "the org must inherit the container's Read grant: {read:?}"
+    );
+
+    // Leave the shared container as found.
+    store
+        .set_acl_for_permission(&organizations.authz_id, Permission::Read, &[], &[])
+        .await
+        .unwrap();
 
     // A global group has no container; creation grants it all permissions on
     // itself, as group ACEs.
@@ -2740,4 +2757,24 @@ async fn postgres_backfill_repairs_legacy_orgs_and_global_groups() {
         assert!(actors.is_empty());
         assert_eq!(groups.len(), 1);
     }
+}
+
+#[tokio::test]
+async fn postgres_concurrent_acl_repairs_do_not_fail() {
+    let Some(store) = test_store().await else {
+        return;
+    };
+    let url = test_url().expect("test URL is present when test_store succeeds");
+    let other = PostgresStore::connect_existing(&url)
+        .await
+        .expect("connect a second replica");
+    // Two replicas can start at the same time. The ordered candidate list, the
+    // advisory lock and the retry must keep the two passes from failing each
+    // other.
+    let (first, second) = tokio::join!(
+        store.backfill_inherited_acls(),
+        other.backfill_inherited_acls()
+    );
+    first.expect("first pass");
+    second.expect("second pass");
 }

@@ -276,6 +276,33 @@ fn global_user_acl_only_accepts_users() {
     assert!(matches!(error, microwave_store::StoreError::Invalid(_)));
 }
 
+/// Two replicas opened on the same database file run the pass at once.
+///
+/// The ordered candidate list, the immediate transaction per batch and the
+/// retry must keep the two passes from failing each other.
+#[test]
+fn backfill_survives_a_second_store_writing_at_the_same_time() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("microwave.sqlite");
+    let first = SqliteStore::open(&path).unwrap();
+    let second = SqliteStore::open(&path).unwrap();
+    let org = first.create_org("acme", "Acme Corp").unwrap();
+    container(&first, &org.id, "clients");
+    for index in 0..50 {
+        let client = first
+            .create_client(&org.id, &format!("web{index}"), false, false)
+            .unwrap();
+        wipe_acl(&first, &client.authz_id);
+    }
+
+    std::thread::scope(|scope| {
+        let left = scope.spawn(|| first.backfill_inherited_acls());
+        let right = scope.spawn(|| second.backfill_inherited_acls());
+        left.join().unwrap().expect("first pass");
+        right.join().unwrap().expect("second pass");
+    });
+}
+
 #[test]
 fn backfill_grants_container_aces_and_self_service_to_legacy_clients() {
     let store = SqliteStore::open_in_memory().unwrap();

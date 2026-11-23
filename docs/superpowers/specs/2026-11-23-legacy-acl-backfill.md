@@ -33,16 +33,25 @@ Records that already hold at least one ACE are left alone, so operator edits
 The sweep works in batches of 100 records, one transaction per batch, ordered
 by authz id. That keeps the write lock short while a replica is serving, and
 the order plus a PostgreSQL advisory transaction lock keep two passes that start
-together from interleaving. PostgreSQL retries the pass up to three times on a
-deadlock; the pass is idempotent, so a retry only repeats work.
+together from interleaving. Because the candidate list is read before the
+batches, every record is checked for an ACE again inside its batch, so a record
+that gained one in the meantime (another replica, an API write) is still left
+alone.
+
+A batch interrupted by a transient failure is retried as a whole, up to three
+times: a deadlock, a serialization failure, a lock timeout, or a foreign key
+that a concurrently deleted actor or organization just invalidated. The pass is
+idempotent, so a retry only repeats work. `PostgresStore::migrate` uses the same
+retry, because a replica that starts later re-runs the schema while the running
+one writes.
 
 A missing `authz_entities` row for the target is created first with the entity
 type creation uses (`actor`, `group`, `container` or `object`); the ACL and
 group-membership tables validate that type.
 
-A failure is reported with the offending authz id and container, and names the
-number of records repaired before the rollback, so a start that aborts points
-at the bad row.
+A failure is reported with the offending authz id and container, so a start
+that aborts points at the bad row. Batches committed before the failing one stay
+repaired and are not repeated by the next start.
 
 The pass returns the number of records that gained an ACE (or whose lost
 entity row was re-created), so a record whose container carries no ACE stays

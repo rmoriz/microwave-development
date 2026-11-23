@@ -559,3 +559,25 @@ The review of `049d7d7..86dd38b` found the items below; all landed before merge.
 - The PostgreSQL tests are prefixed `postgres_` so libtest does not schedule the
   sweep inside the schema-setup window, and the shared test connects that only
   need a pool no longer re-apply the schema.
+- The self-grant is counted per row instead of assumed, so a candidate another
+  replica repaired between the candidate read and its batch does not advance the
+  repaired count a second time.
+- Every record is re-checked for an ACE inside its batch, and a batch a live
+  replica interrupted (deadlock, serialization failure, lock timeout, foreign
+  key race) is retried up to three times. The retry sits per batch, so the count
+  stays truthful, and the error names the container as well.
+- Two-pass tests on both backends cover the concurrency path.
+- `PostgresStore::migrate` retries a transients failure too: a replica that
+  starts later re-applies the schema while the running one writes, and the
+  schema re-run was the remaining source of rotating suite failures.
+
+## Deferred
+
+Not part of this change, recorded so they are not lost:
+
+- SQLite `INSERT OR IGNORE` also swallows a foreign-key violation. A record
+  whose target entity disappears while a replica is serving would be repaired
+  without its ACE and counted. PostgreSQL raises instead.
+- The candidate query scans every object table once per start. Fine for a
+  startup repair; a marker column or partial index would make it cheap if the
+  cost ever shows.

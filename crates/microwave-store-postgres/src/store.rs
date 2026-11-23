@@ -169,6 +169,23 @@ impl PostgresStore {
     /// Apply the embedded unified schema. Safe to run repeatedly and from
     /// several processes at once thanks to the advisory transaction lock.
     pub async fn migrate(&self) -> Result<(), StoreError> {
+        // Re-running the schema against a server that is already serving can
+        // deadlock with its DML. The migration is idempotent, so retry.
+        let mut attempt: u32 = 0;
+        loop {
+            attempt += 1;
+            match self.migrate_once().await {
+                Err(error) if attempt < 3 && is_transient(&error) => {
+                    tracing::warn!(attempt, %error, "schema migration deadlocked, retrying");
+                    tokio::time::sleep(std::time::Duration::from_millis(100 * u64::from(attempt)))
+                        .await;
+                }
+                result => return result,
+            }
+        }
+    }
+
+    async fn migrate_once(&self) -> Result<(), StoreError> {
         let mut transaction = self.pool.begin().await.map_err(db)?;
         sqlx::query("SELECT pg_advisory_xact_lock($1)")
             .bind(MIGRATION_ADVISORY_LOCK)
@@ -243,6 +260,26 @@ pub(crate) fn org_from_row(row: &PgRow) -> Result<microwave_store::Org, sqlx::Er
         created_at: row.try_get(4)?,
         updated_at: row.try_get(5)?,
     })
+}
+
+/// Whether a store error is worth retrying: a concurrent writer interrupted it.
+///
+/// `StoreError` keeps PostgreSQL's message text only, so this matches the
+/// server's wording for a deadlock, a serialization failure, a lock timeout or a
+/// foreign key that a concurrently deleted row just invalidated.
+pub(crate) fn is_transient(error: &StoreError) -> bool {
+    let message = match error {
+        StoreError::Postgres(message) | StoreError::Invalid(message) => message,
+        _ => return false,
+    };
+    [
+        "deadlock detected",
+        "could not serialize access",
+        "foreign key constraint",
+        "lock timeout",
+    ]
+    .iter()
+    .any(|needle| message.contains(needle))
 }
 
 #[cfg(test)]
