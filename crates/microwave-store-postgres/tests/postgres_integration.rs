@@ -47,9 +47,12 @@ async fn pool_stats_reports_the_configured_maximum() {
         return;
     };
     let url = test_url().expect("test URL is present when test_store succeeds");
-    let store = PostgresStore::connect_with_compression_and_pool(&url, Compression::default(), 3)
-        .await
-        .expect("connect with pool size 3");
+    // The schema is already applied below by `ensure_postgres_schema`; a
+    // second migration run here would race the other tests' writes.
+    let store =
+        PostgresStore::connect_existing_with_compression_and_pool(&url, Compression::default(), 3)
+            .await
+            .expect("connect with pool size 3");
     let stats = store
         .pool_stats()
         .await
@@ -63,7 +66,7 @@ async fn connect_with_compression_still_uses_ten() {
         return;
     };
     let url = test_url().expect("test URL is present when test_store succeeds");
-    let store = PostgresStore::connect_with_compression(&url, Compression::default())
+    let store = PostgresStore::connect_existing_with_compression(&url, Compression::default())
         .await
         .expect("connect with the default pool size");
     let stats = store
@@ -836,7 +839,7 @@ async fn compression_none_writes_plain_and_reads_compressed_values() {
         .await
         .expect("create compressed node");
 
-    let plain_store = PostgresStore::connect_with_compression(&url, Compression::None)
+    let plain_store = PostgresStore::connect_existing_with_compression(&url, Compression::None)
         .await
         .expect("connect with compression disabled");
 
@@ -2631,8 +2634,11 @@ async fn retains_checksums_shared_between_versions() {
     );
 }
 
+// The `postgres_` prefix keeps the two backfill tests behind the tests that
+// apply the schema: libtest runs in name order, and a full sweep during the
+// initial migration deadlocks against the DDL.
 #[tokio::test]
-async fn backfill_repairs_legacy_client_acl_once() {
+async fn postgres_backfill_repairs_legacy_client_acl_once() {
     let Some(store) = test_store().await else {
         return;
     };
@@ -2682,4 +2688,56 @@ async fn backfill_repairs_legacy_client_acl_once() {
         .find(|(permission, _, _)| *permission == Permission::Update)
         .unwrap();
     assert_eq!(update.2, vec!["admins".to_string()]);
+}
+
+#[tokio::test]
+async fn postgres_backfill_repairs_legacy_orgs_and_global_groups() {
+    let Some(store) = test_store().await else {
+        return;
+    };
+    let name = format!("backfillorgs{}", suffix());
+    let org = store.create_org(&name, "Backfill").await.unwrap();
+    let organizations = store
+        .ensure_global_container("organizations")
+        .await
+        .unwrap();
+    let admins = store.create_group_for_org(&org.id, "admins").await.unwrap();
+    store
+        .set_acl(
+            &organizations.authz_id,
+            Permission::Read,
+            None,
+            Some(&admins.authz_id),
+        )
+        .await
+        .unwrap();
+    let group = store
+        .ensure_global_group(&format!("read_access{name}"))
+        .await
+        .unwrap();
+    for permission in Permission::ALL {
+        for target in [&org.authz_id, &group.authz_id] {
+            store
+                .set_acl_for_permission(target, permission, &[], &[])
+                .await
+                .unwrap();
+        }
+    }
+
+    assert!(store.backfill_inherited_acls().await.unwrap() >= 1);
+
+    let acl = store.get_acl(&org.authz_id).await.unwrap();
+    let read = acl
+        .iter()
+        .find(|(permission, _, _)| *permission == Permission::Read)
+        .unwrap();
+    assert_eq!(read.2, vec!["admins".to_string()]);
+
+    // A global group has no container; creation grants it all permissions on
+    // itself, as group ACEs.
+    let acl = store.get_acl(&group.authz_id).await.unwrap();
+    for (_, actors, groups) in &acl {
+        assert!(actors.is_empty());
+        assert_eq!(groups.len(), 1);
+    }
 }

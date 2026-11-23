@@ -185,9 +185,8 @@ impl SqliteStore {
 
     /// Hold the shared connection lock to simulate a long-running store call.
     ///
-    /// This deliberately exposes the connection guard only when the
-    /// `test-support` feature is enabled so end-to-end health probe tests can
-    /// verify that a held lock cannot stall `/_status`.
+    /// This deliberately exposes the connection guard so end-to-end health
+    /// probe tests can verify that a held lock cannot stall `/_status`.
     #[doc(hidden)]
     pub fn lock_connection_for_test(&self) -> MutexGuard<'_, Connection> {
         self.connection()

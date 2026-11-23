@@ -380,29 +380,129 @@ const ORPHAN_AUTHZ_ENTITY_PREDICATE: &str = "\
     )";
 
 /// Targets that predate container ACL inheritance, with the container each
-/// inherits from and whether creation would have granted them self-service.
+/// inherits from and, where creation grants self-service, the relation that
+/// grant uses.
+///
+/// `self_grant` is `'actor'` for users and non-validator clients and `'group'`
+/// for global groups. Global groups and organizations have no container of
+/// their own: creation self-grants a global group through `authz_acl_group`,
+/// while an organization is an actor inside the global `organizations`
+/// container.
 const LEGACY_ACL_TARGETS: &str = "
-SELECT authz_id, org_id, 'actor' AS entity_type, 'clients' AS container,
-       NOT validator AS self_grant FROM clients
-UNION ALL SELECT authz_id, org_id, 'object', 'containers', FALSE FROM containers
-UNION ALL SELECT authz_id, org_id, 'object', 'groups', FALSE FROM groups
-UNION ALL SELECT authz_id, org_id, 'object', 'nodes', FALSE FROM nodes
-UNION ALL SELECT authz_id, org_id, 'object', 'roles', FALSE FROM roles
-UNION ALL SELECT authz_id, org_id, 'object', 'environments', FALSE FROM environments
-UNION ALL SELECT authz_id, org_id, 'object', 'data', FALSE FROM data_bags
-UNION ALL SELECT authz_id, org_id, 'object', 'cookbooks', FALSE FROM cookbooks
-UNION ALL SELECT authz_id, org_id, 'object', 'cookbook_artifacts', FALSE FROM cookbook_artifacts
-UNION ALL SELECT authz_id, org_id, 'object', 'policies', FALSE FROM policies
-UNION ALL SELECT authz_id, org_id, 'object', 'policy_groups', FALSE FROM policy_groups
-UNION ALL SELECT authz_id, NULL, 'actor', 'users', TRUE FROM users
+SELECT authz_id, org_id, 'actor' AS entity_type, 'clients' AS container, FALSE AS container_global,
+       CASE WHEN validator THEN NULL ELSE 'actor' END AS self_grant FROM clients
+UNION ALL SELECT authz_id, org_id, 'container', 'containers', FALSE, NULL FROM containers
+UNION ALL SELECT authz_id, org_id, 'group', 'groups', FALSE, NULL FROM groups
+UNION ALL SELECT authz_id, id, 'actor', 'organizations', TRUE, NULL FROM orgs
+UNION ALL SELECT authz_id, org_id, 'object', 'nodes', FALSE, NULL FROM nodes
+UNION ALL SELECT authz_id, org_id, 'object', 'roles', FALSE, NULL FROM roles
+UNION ALL SELECT authz_id, org_id, 'object', 'environments', FALSE, NULL FROM environments
+UNION ALL SELECT authz_id, org_id, 'object', 'data', FALSE, NULL FROM data_bags
+UNION ALL SELECT authz_id, org_id, 'object', 'cookbooks', FALSE, NULL FROM cookbooks
+UNION ALL SELECT authz_id, org_id, 'object', 'cookbook_artifacts', FALSE, NULL FROM cookbook_artifacts
+UNION ALL SELECT authz_id, org_id, 'object', 'policies', FALSE, NULL FROM policies
+UNION ALL SELECT authz_id, org_id, 'object', 'policy_groups', FALSE, NULL FROM policy_groups
+UNION ALL SELECT authz_id, NULL, 'actor', 'users', TRUE, 'actor' FROM users
+UNION ALL SELECT authz_id, NULL, 'group', NULL, FALSE, 'group' FROM global_groups
 ";
+
+/// Candidates repaired per transaction.
+const ACL_BACKFILL_BATCH: usize = 100;
+
+enum SelfGrant {
+    None,
+    Actor,
+    Group,
+}
 
 struct LegacyAclTarget {
     authz_id: String,
     org_id: Option<String>,
     entity_type: String,
-    container: String,
-    self_grant: bool,
+    container: Option<String>,
+    container_global: bool,
+    self_grant: SelfGrant,
+}
+
+/// Repair one candidate inside the pass transaction.
+///
+/// Returns whether the target gained an ACE. A target whose container has none
+/// stays ACL-less, so it is not counted and is retried on the next start.
+fn backfill_acl_target(
+    transaction: &Transaction,
+    candidate: &LegacyAclTarget,
+    now: &str,
+) -> Result<bool, StoreError> {
+    let container_authz_id: Option<String> = match candidate.container.as_deref() {
+        None => None,
+        Some(container) if candidate.container_global => transaction
+            .query_row(
+                "SELECT authz_id FROM global_containers WHERE name = ?1",
+                [container],
+                |row| row.get(0),
+            )
+            .optional()?,
+        Some(container) => match candidate.org_id.as_deref() {
+            Some(org_id) => transaction
+                .query_row(
+                    "SELECT authz_id FROM containers WHERE org_id = ?1 AND name = ?2",
+                    params![org_id, container],
+                    |row| row.get(0),
+                )
+                .optional()?,
+            None => None,
+        },
+    };
+    // Imported data can lack the container; leave the record alone instead of
+    // failing startup.
+    if candidate.container.is_some() && container_authz_id.is_none() {
+        return Ok(false);
+    }
+    // Re-create a lost entity before any ACE insert, so the target-type
+    // triggers see a valid target.
+    let mut wrote = transaction.execute(
+        "INSERT OR IGNORE INTO authz_entities (authz_id, entity_type, org_id, created_at)
+         VALUES (?1, ?2, ?3, ?4)",
+        params![
+            &candidate.authz_id,
+            &candidate.entity_type,
+            &candidate.org_id,
+            now
+        ],
+    )? > 0;
+
+    if let Some(container_authz_id) = container_authz_id {
+        wrote |= transaction.execute(
+            "INSERT OR IGNORE INTO authz_acl_actor (target_authz_id, permission, actor_authz_id)
+             SELECT ?1, permission, actor_authz_id FROM authz_acl_actor
+             WHERE target_authz_id = ?2",
+            params![&candidate.authz_id, &container_authz_id],
+        )? > 0;
+        wrote |= transaction.execute(
+            "INSERT OR IGNORE INTO authz_acl_group (target_authz_id, permission, group_authz_id)
+             SELECT ?1, permission, group_authz_id FROM authz_acl_group
+             WHERE target_authz_id = ?2",
+            params![&candidate.authz_id, &container_authz_id],
+        )? > 0;
+    }
+    match candidate.self_grant {
+        SelfGrant::None => {}
+        SelfGrant::Actor => {
+            crate::objects::grant_actor_all(transaction, &candidate.authz_id, &candidate.authz_id)?;
+            wrote = true;
+        }
+        SelfGrant::Group => {
+            for permission in crate::Permission::ALL {
+                wrote |= transaction.execute(
+                    "INSERT OR IGNORE INTO authz_acl_group
+                     (target_authz_id, permission, group_authz_id)
+                     VALUES (?1, ?2, ?1)",
+                    params![&candidate.authz_id, permission.as_str()],
+                )? > 0;
+            }
+        }
+    }
+    Ok(wrote)
 }
 
 impl SqliteStore {
@@ -421,20 +521,23 @@ impl SqliteStore {
     /// Repair records written before object ACLs were inherited at creation.
     ///
     /// Only targets with no ACE at all are touched: each gets its container's
-    /// actor and group ACEs and, for users and non-validator clients, every
-    /// permission on itself. Returns the number of repaired targets.
+    /// actor and group ACEs and, for users, global groups and non-validator
+    /// clients, every permission on itself. Returns the number of targets that
+    /// gained an ACE.
     pub fn backfill_inherited_acls(&self) -> Result<u64, StoreError> {
         let mut connection = self.connection();
         let candidates: Vec<LegacyAclTarget> = {
             let mut statement = connection.prepare(&format!(
-                "SELECT c.authz_id, c.org_id, c.entity_type, c.container, c.self_grant
+                "SELECT c.authz_id, c.org_id, c.entity_type, c.container,
+                        c.container_global, c.self_grant
                  FROM ({LEGACY_ACL_TARGETS}) AS c
                  WHERE NOT EXISTS (
                      SELECT 1 FROM authz_acl_actor a WHERE a.target_authz_id = c.authz_id
                  )
                  AND NOT EXISTS (
                      SELECT 1 FROM authz_acl_group g WHERE g.target_authz_id = c.authz_id
-                 )"
+                 )
+                 ORDER BY c.authz_id"
             ))?;
             let rows = statement.query_map([], |row| {
                 Ok(LegacyAclTarget {
@@ -442,69 +545,48 @@ impl SqliteStore {
                     org_id: row.get(1)?,
                     entity_type: row.get(2)?,
                     container: row.get(3)?,
-                    self_grant: row.get(4)?,
+                    container_global: row.get(4)?,
+                    self_grant: match row.get::<_, Option<String>>(5)?.as_deref() {
+                        Some("actor") => SelfGrant::Actor,
+                        Some("group") => SelfGrant::Group,
+                        _ => SelfGrant::None,
+                    },
                 })
             })?;
             rows.collect::<Result<Vec<_>, _>>()?
         };
 
         let now = crate::identity::now();
-        let transaction = connection.transaction()?;
         let mut repaired = 0;
-        for candidate in candidates {
-            let container_authz_id: Option<String> = match candidate.org_id.as_deref() {
-                Some(org_id) => transaction
-                    .query_row(
-                        "SELECT authz_id FROM containers WHERE org_id = ?1 AND name = ?2",
-                        params![org_id, candidate.container],
-                        |row| row.get(0),
-                    )
-                    .optional()?,
-                None => transaction
-                    .query_row(
-                        "SELECT authz_id FROM global_containers WHERE name = ?1",
-                        [&candidate.container],
-                        |row| row.get(0),
-                    )
-                    .optional()?,
-            };
-            // Imported data can lack the container; leave the record alone
-            // instead of failing startup.
-            let Some(container_authz_id) = container_authz_id else {
-                continue;
-            };
-            transaction.execute(
-                "INSERT OR IGNORE INTO authz_entities (authz_id, entity_type, org_id, created_at)
-                 VALUES (?1, ?2, ?3, ?4)",
-                params![
-                    &candidate.authz_id,
-                    &candidate.entity_type,
-                    &candidate.org_id,
-                    now
-                ],
-            )?;
-            transaction.execute(
-                "INSERT OR IGNORE INTO authz_acl_actor (target_authz_id, permission, actor_authz_id)
-                 SELECT ?1, permission, actor_authz_id FROM authz_acl_actor
-                 WHERE target_authz_id = ?2",
-                params![&candidate.authz_id, &container_authz_id],
-            )?;
-            transaction.execute(
-                "INSERT OR IGNORE INTO authz_acl_group (target_authz_id, permission, group_authz_id)
-                 SELECT ?1, permission, group_authz_id FROM authz_acl_group
-                 WHERE target_authz_id = ?2",
-                params![&candidate.authz_id, &container_authz_id],
-            )?;
-            if candidate.self_grant {
-                crate::objects::grant_actor_all(
-                    &transaction,
-                    &candidate.authz_id,
-                    &candidate.authz_id,
-                )?;
+        // One transaction per batch keeps the write lock short while a replica
+        // is serving. The pass is idempotent, so an aborted batch only means
+        // those targets are retried on the next start.
+        for batch in candidates.chunks(ACL_BACKFILL_BATCH) {
+            let transaction =
+                connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            for candidate in batch {
+                match backfill_acl_target(&transaction, candidate, &now) {
+                    Ok(true) => repaired += 1,
+                    Ok(false) => {}
+                    Err(error) => {
+                        // A single bad record stops the start; name it so the
+                        // operator does not have to guess.
+                        tracing::warn!(
+                            target = %candidate.authz_id,
+                            container = candidate.container.as_deref().unwrap_or(""),
+                            repaired,
+                            %error,
+                            "ACL repair failed"
+                        );
+                        return Err(StoreError::Invalid(format!(
+                            "ACL repair for target {} failed: {error}",
+                            candidate.authz_id
+                        )));
+                    }
+                }
             }
-            repaired += 1;
+            transaction.commit()?;
         }
-        transaction.commit()?;
         Ok(repaired)
     }
 

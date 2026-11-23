@@ -479,3 +479,111 @@ fn backfill_recreates_a_missing_authz_entity() {
         .unwrap();
     assert_eq!(read.2, vec!["admins".to_string()]);
 }
+
+#[test]
+fn backfill_repairs_legacy_orgs_from_the_organizations_container() {
+    let store = SqliteStore::open_in_memory().unwrap();
+    let org = store.create_org("acme", "Acme Corp").unwrap();
+    let organizations = store.ensure_global_container("organizations").unwrap();
+    let alice = user(&store, "alice");
+    store
+        .set_acl(
+            &organizations.authz_id,
+            Permission::Read,
+            Some(&alice),
+            None,
+        )
+        .unwrap();
+    wipe_acl(&store, &org.authz_id);
+
+    assert!(store.backfill_inherited_acls().unwrap() >= 1);
+
+    assert!(store
+        .check_permission(&alice, &org.authz_id, Permission::Read)
+        .unwrap());
+}
+
+#[test]
+fn backfill_self_grants_legacy_global_groups() {
+    let store = SqliteStore::open_in_memory().unwrap();
+    let group = store.ensure_global_group("read_access").unwrap();
+    wipe_acl(&store, &group.authz_id);
+
+    assert!(store.backfill_inherited_acls().unwrap() >= 1);
+
+    // A global group has no container; creation grants it all permissions on
+    // itself, and it is a group, so the ACE is a group ACE.
+    let acl = store.get_acl(&group.authz_id).unwrap();
+    for (_, actors, groups) in &acl {
+        assert!(actors.is_empty());
+        assert_eq!(groups, &vec!["::read_access".to_string()]);
+    }
+}
+
+#[test]
+fn backfill_recreates_a_missing_group_entity_as_a_group() {
+    let store = SqliteStore::open_in_memory().unwrap();
+    let org = store.create_org("acme", "Acme Corp").unwrap();
+    let _ = container(&store, &org.id, "groups");
+    let alice = user(&store, "alice");
+    let group = store.create_group_for_org(&org.id, "admins").unwrap();
+    wipe_acl(&store, &group.authz_id);
+    // The groups row normally cascades with its entity; forcing the orphan
+    // keeps the row so the repair runs against it.
+    store
+        .lock_connection_for_test()
+        .execute_batch("PRAGMA foreign_keys = OFF")
+        .unwrap();
+    store
+        .lock_connection_for_test()
+        .execute(
+            "DELETE FROM authz_entities WHERE authz_id = ?1",
+            [&group.authz_id],
+        )
+        .unwrap();
+
+    assert!(store.backfill_inherited_acls().unwrap() >= 1);
+
+    let entity_type: String = store
+        .lock_connection_for_test()
+        .query_row(
+            "SELECT entity_type FROM authz_entities WHERE authz_id = ?1",
+            [&group.authz_id],
+            |row| row.get(0),
+        )
+        .unwrap();
+    assert_eq!(entity_type, "group");
+    // Membership rows validate the type, so a group repaired as an object
+    // would fail here.
+    store.add_group_member(&group.authz_id, &alice).unwrap();
+}
+
+#[test]
+fn backfill_tolerates_an_ace_the_self_grant_repeats() {
+    let store = SqliteStore::open_in_memory().unwrap();
+    let org = store.create_org("acme", "Acme Corp").unwrap();
+    let client_container = container(&store, &org.id, "clients");
+    let client = store
+        .create_client_with_acl(&org.id, "web1", false, false, None)
+        .unwrap();
+    wipe_acl(&store, &client.authz_id);
+    // The container already names the client: the copy inserts that ACE and
+    // the self-grant inserts the same one again.
+    store
+        .set_acl(
+            &client_container,
+            Permission::Read,
+            Some(&client.authz_id),
+            None,
+        )
+        .unwrap();
+
+    assert!(store.backfill_inherited_acls().unwrap() >= 1);
+
+    let acl = store.get_acl(&client.authz_id).unwrap();
+    let read = acl
+        .iter()
+        .find(|(permission, _, _)| *permission == Permission::Read)
+        .unwrap();
+    assert_eq!(read.1, vec!["web1".to_string()]);
+}

@@ -38,29 +38,242 @@ const ORPHAN_AUTHZ_ENTITY_PREDICATE: &str = "\
     )";
 
 /// Targets that predate container ACL inheritance, with the container each
-/// inherits from and whether creation would have granted them self-service.
+/// inherits from and, where creation grants self-service, the relation that
+/// grant uses.
+///
+/// `self_grant` is `'actor'` for users and non-validator clients and `'group'`
+/// for global groups. Global groups and organizations have no container of
+/// their own: creation self-grants a global group through `authz_acl_group`,
+/// while an organization is an actor inside the global `organizations`
+/// container.
 const LEGACY_ACL_TARGETS: &str = "
-SELECT authz_id, org_id, 'actor' AS entity_type, 'clients' AS container,
-       NOT validator AS self_grant FROM clients
-UNION ALL SELECT authz_id, org_id, 'object', 'containers', FALSE FROM containers
-UNION ALL SELECT authz_id, org_id, 'object', 'groups', FALSE FROM groups
-UNION ALL SELECT authz_id, org_id, 'object', 'nodes', FALSE FROM nodes
-UNION ALL SELECT authz_id, org_id, 'object', 'roles', FALSE FROM roles
-UNION ALL SELECT authz_id, org_id, 'object', 'environments', FALSE FROM environments
-UNION ALL SELECT authz_id, org_id, 'object', 'data', FALSE FROM data_bags
-UNION ALL SELECT authz_id, org_id, 'object', 'cookbooks', FALSE FROM cookbooks
-UNION ALL SELECT authz_id, org_id, 'object', 'cookbook_artifacts', FALSE FROM cookbook_artifacts
-UNION ALL SELECT authz_id, org_id, 'object', 'policies', FALSE FROM policies
-UNION ALL SELECT authz_id, org_id, 'object', 'policy_groups', FALSE FROM policy_groups
-UNION ALL SELECT authz_id, NULL, 'actor', 'users', TRUE FROM users
+SELECT authz_id, org_id, 'actor' AS entity_type, 'clients' AS container, FALSE AS container_global,
+       CASE WHEN validator THEN NULL ELSE 'actor' END AS self_grant FROM clients
+UNION ALL SELECT authz_id, org_id, 'container', 'containers', FALSE, NULL FROM containers
+UNION ALL SELECT authz_id, org_id, 'group', 'groups', FALSE, NULL FROM groups
+UNION ALL SELECT authz_id, id, 'actor', 'organizations', TRUE, NULL FROM orgs
+UNION ALL SELECT authz_id, org_id, 'object', 'nodes', FALSE, NULL FROM nodes
+UNION ALL SELECT authz_id, org_id, 'object', 'roles', FALSE, NULL FROM roles
+UNION ALL SELECT authz_id, org_id, 'object', 'environments', FALSE, NULL FROM environments
+UNION ALL SELECT authz_id, org_id, 'object', 'data', FALSE, NULL FROM data_bags
+UNION ALL SELECT authz_id, org_id, 'object', 'cookbooks', FALSE, NULL FROM cookbooks
+UNION ALL SELECT authz_id, org_id, 'object', 'cookbook_artifacts', FALSE, NULL FROM cookbook_artifacts
+UNION ALL SELECT authz_id, org_id, 'object', 'policies', FALSE, NULL FROM policies
+UNION ALL SELECT authz_id, org_id, 'object', 'policy_groups', FALSE, NULL FROM policy_groups
+UNION ALL SELECT authz_id, NULL, 'actor', 'users', TRUE, 'actor' FROM users
+UNION ALL SELECT authz_id, NULL, 'group', NULL, FALSE, 'group' FROM global_groups
 ";
+
+/// Candidates repaired per transaction.
+const ACL_BACKFILL_BATCH: usize = 100;
+
+/// Advisory lock key that serializes concurrent repairs.
+const ACL_BACKFILL_LOCK: i64 = 0x6d77_6163_6c00_0001;
+
+enum SelfGrant {
+    None,
+    Actor,
+    Group,
+}
 
 struct LegacyAclTarget {
     authz_id: String,
     org_id: Option<String>,
     entity_type: String,
-    container: String,
-    self_grant: bool,
+    container: Option<String>,
+    container_global: bool,
+    self_grant: SelfGrant,
+}
+
+/// Repair one candidate inside the pass transaction.
+///
+/// Returns whether the target gained an ACE. A target whose container has none
+/// stays ACL-less, so it is not counted and is retried on the next start.
+async fn backfill_acl_target(
+    transaction: &mut Transaction<'_, Postgres>,
+    candidate: &LegacyAclTarget,
+    timestamp: &str,
+) -> Result<bool, StoreError> {
+    let container_authz_id: Option<String> = match candidate.container.as_deref() {
+        None => None,
+        Some(container) if candidate.container_global => {
+            sqlx::query_scalar("SELECT authz_id FROM global_containers WHERE name = $1")
+                .bind(container)
+                .fetch_optional(&mut **transaction)
+                .await
+                .map_err(db)?
+        }
+        Some(container) => match candidate.org_id.as_deref() {
+            Some(org_id) => sqlx::query_scalar(
+                "SELECT authz_id FROM containers WHERE org_id = $1 AND name = $2",
+            )
+            .bind(org_id)
+            .bind(container)
+            .fetch_optional(&mut **transaction)
+            .await
+            .map_err(db)?,
+            None => None,
+        },
+    };
+    // Imported data can lack the container; leave the record alone instead of
+    // failing startup.
+    if candidate.container.is_some() && container_authz_id.is_none() {
+        return Ok(false);
+    }
+    // Re-create a lost entity before any ACE insert, so the target-type
+    // triggers see a valid target.
+    let mut wrote = sqlx::query(
+        "INSERT INTO authz_entities (authz_id, entity_type, org_id, created_at)
+         VALUES ($1, $2, $3, $4)
+         ON CONFLICT DO NOTHING",
+    )
+    .bind(&candidate.authz_id)
+    .bind(&candidate.entity_type)
+    .bind(&candidate.org_id)
+    .bind(timestamp)
+    .execute(&mut **transaction)
+    .await
+    .map_err(db)?
+    .rows_affected()
+        > 0;
+
+    if let Some(container_authz_id) = container_authz_id {
+        wrote |= sqlx::query(
+            "INSERT INTO authz_acl_actor (target_authz_id, permission, actor_authz_id)
+             SELECT $1, permission, actor_authz_id FROM authz_acl_actor
+             WHERE target_authz_id = $2
+             ON CONFLICT DO NOTHING",
+        )
+        .bind(&candidate.authz_id)
+        .bind(&container_authz_id)
+        .execute(&mut **transaction)
+        .await
+        .map_err(db)?
+        .rows_affected()
+            > 0;
+        wrote |= sqlx::query(
+            "INSERT INTO authz_acl_group (target_authz_id, permission, group_authz_id)
+             SELECT $1, permission, group_authz_id FROM authz_acl_group
+             WHERE target_authz_id = $2
+             ON CONFLICT DO NOTHING",
+        )
+        .bind(&candidate.authz_id)
+        .bind(&container_authz_id)
+        .execute(&mut **transaction)
+        .await
+        .map_err(db)?
+        .rows_affected()
+            > 0;
+    }
+    match candidate.self_grant {
+        SelfGrant::None => {}
+        SelfGrant::Actor => {
+            crate::objects::grant_actor_all(transaction, &candidate.authz_id, &candidate.authz_id)
+                .await?;
+            wrote = true;
+        }
+        SelfGrant::Group => {
+            for permission in Permission::ALL {
+                wrote |= sqlx::query(
+                    "INSERT INTO authz_acl_group (target_authz_id, permission, group_authz_id)
+                     VALUES ($1, $2, $1)
+                     ON CONFLICT DO NOTHING",
+                )
+                .bind(&candidate.authz_id)
+                .bind(permission.as_str())
+                .execute(&mut **transaction)
+                .await
+                .map_err(db)?
+                .rows_affected()
+                    > 0;
+            }
+        }
+    }
+    Ok(wrote)
+}
+
+/// Body of [`AuthzRepository::backfill_inherited_acls`] without the retry loop.
+async fn backfill_inherited_acls_once(store: &PostgresStore) -> Result<u64, StoreError> {
+    let statement = format!(
+        "SELECT c.authz_id, c.org_id, c.entity_type, c.container,
+                    c.container_global, c.self_grant
+             FROM ({LEGACY_ACL_TARGETS}) AS c
+             WHERE NOT EXISTS (
+                 SELECT 1 FROM authz_acl_actor a WHERE a.target_authz_id = c.authz_id
+             )
+             AND NOT EXISTS (
+                 SELECT 1 FROM authz_acl_group g WHERE g.target_authz_id = c.authz_id
+             )
+             ORDER BY c.authz_id"
+    );
+    let rows = sqlx::query(AssertSqlSafe(statement))
+        .fetch_all(store.pool())
+        .await
+        .map_err(db)?;
+    let candidates: Vec<LegacyAclTarget> = rows
+        .into_iter()
+        .map(|row| LegacyAclTarget {
+            authz_id: row.get("authz_id"),
+            org_id: row.get("org_id"),
+            entity_type: row.get("entity_type"),
+            container: row.get("container"),
+            container_global: row.get("container_global"),
+            self_grant: match row.get::<Option<String>, _>("self_grant").as_deref() {
+                Some("actor") => SelfGrant::Actor,
+                Some("group") => SelfGrant::Group,
+                _ => SelfGrant::None,
+            },
+        })
+        .collect();
+
+    let timestamp = now();
+    let mut repaired = 0;
+    // One transaction per batch keeps the locks short while a replica is
+    // serving. The pass is idempotent, so an aborted batch only means those
+    // targets are retried on the next start.
+    for batch in candidates.chunks(ACL_BACKFILL_BATCH) {
+        let mut transaction = store.pool().begin().await.map_err(db)?;
+        // Serialize concurrent pass instances (another replica starting at the
+        // same time) on one key; the lock dies with this batch.
+        sqlx::query("SELECT pg_advisory_xact_lock($1)")
+            .bind(ACL_BACKFILL_LOCK)
+            .execute(&mut *transaction)
+            .await
+            .map_err(db)?;
+        for candidate in batch {
+            match backfill_acl_target(&mut transaction, candidate, &timestamp).await {
+                Ok(true) => repaired += 1,
+                Ok(false) => {}
+                Err(error) => {
+                    // A single bad record stops the start; name it so the
+                    // operator does not have to guess.
+                    tracing::warn!(
+                        target = %candidate.authz_id,
+                        container = candidate.container.as_deref().unwrap_or(""),
+                        repaired,
+                        %error,
+                        "ACL repair failed"
+                    );
+                    return Err(StoreError::Invalid(format!(
+                        "ACL repair for target {} failed: {error}",
+                        candidate.authz_id
+                    )));
+                }
+            }
+        }
+        transaction.commit().await.map_err(db)?;
+    }
+    Ok(repaired)
+}
+
+/// A deadlock aborts the pass; the caller retries it.
+fn is_deadlock(error: &StoreError) -> bool {
+    match error {
+        StoreError::Postgres(message) | StoreError::Invalid(message) => {
+            message.contains("deadlock detected")
+        }
+        _ => false,
+    }
 }
 
 impl PostgresStore {
@@ -1315,103 +1528,22 @@ impl AuthzRepository for PostgresStore {
     }
 
     async fn backfill_inherited_acls(&self) -> Result<u64, StoreError> {
-        let statement = format!(
-            "SELECT c.authz_id, c.org_id, c.entity_type, c.container, c.self_grant
-             FROM ({LEGACY_ACL_TARGETS}) AS c
-             WHERE NOT EXISTS (
-                 SELECT 1 FROM authz_acl_actor a WHERE a.target_authz_id = c.authz_id
-             )
-             AND NOT EXISTS (
-                 SELECT 1 FROM authz_acl_group g WHERE g.target_authz_id = c.authz_id
-             )"
-        );
-        let rows = sqlx::query(AssertSqlSafe(statement))
-            .fetch_all(self.pool())
-            .await
-            .map_err(db)?;
-        let candidates: Vec<LegacyAclTarget> = rows
-            .into_iter()
-            .map(|row| LegacyAclTarget {
-                authz_id: row.get("authz_id"),
-                org_id: row.get("org_id"),
-                entity_type: row.get("entity_type"),
-                container: row.get("container"),
-                self_grant: row.get("self_grant"),
-            })
-            .collect();
-
-        let timestamp = now();
-        let mut transaction = self.pool().begin().await.map_err(db)?;
-        let mut repaired = 0;
-        for candidate in candidates {
-            let container_authz_id: Option<String> = match candidate.org_id.as_deref() {
-                Some(org_id) => sqlx::query_scalar(
-                    "SELECT authz_id FROM containers WHERE org_id = $1 AND name = $2",
-                )
-                .bind(org_id)
-                .bind(&candidate.container)
-                .fetch_optional(&mut *transaction)
-                .await
-                .map_err(db)?,
-                None => {
-                    sqlx::query_scalar("SELECT authz_id FROM global_containers WHERE name = $1")
-                        .bind(&candidate.container)
-                        .fetch_optional(&mut *transaction)
-                        .await
-                        .map_err(db)?
+        // The sweep reads every object table and writes ACL rows in one
+        // transaction, so a server that is already serving can deadlock with
+        // it. A startup repair is idempotent and cheap to repeat.
+        let mut attempt: u32 = 0;
+        loop {
+            attempt += 1;
+            match backfill_inherited_acls_once(self).await {
+                Err(error) if attempt < 3 && is_deadlock(&error) => {
+                    tracing::warn!(attempt, %error, "ACL repair deadlocked, retrying");
+                    // A short backoff is enough; the pass holds no locks
+                    // while it waits.
+                    std::thread::sleep(std::time::Duration::from_millis(50 * u64::from(attempt)));
                 }
-            };
-            // Imported data can lack the container; leave the record alone
-            // instead of failing startup.
-            let Some(container_authz_id) = container_authz_id else {
-                continue;
-            };
-            sqlx::query(
-                "INSERT INTO authz_entities (authz_id, entity_type, org_id, created_at)
-                 VALUES ($1, $2, $3, $4)
-                 ON CONFLICT DO NOTHING",
-            )
-            .bind(&candidate.authz_id)
-            .bind(&candidate.entity_type)
-            .bind(&candidate.org_id)
-            .bind(&timestamp)
-            .execute(&mut *transaction)
-            .await
-            .map_err(db)?;
-            sqlx::query(
-                "INSERT INTO authz_acl_actor (target_authz_id, permission, actor_authz_id)
-                 SELECT $1, permission, actor_authz_id FROM authz_acl_actor
-                 WHERE target_authz_id = $2
-                 ON CONFLICT DO NOTHING",
-            )
-            .bind(&candidate.authz_id)
-            .bind(&container_authz_id)
-            .execute(&mut *transaction)
-            .await
-            .map_err(db)?;
-            sqlx::query(
-                "INSERT INTO authz_acl_group (target_authz_id, permission, group_authz_id)
-                 SELECT $1, permission, group_authz_id FROM authz_acl_group
-                 WHERE target_authz_id = $2
-                 ON CONFLICT DO NOTHING",
-            )
-            .bind(&candidate.authz_id)
-            .bind(&container_authz_id)
-            .execute(&mut *transaction)
-            .await
-            .map_err(db)?;
-            if candidate.self_grant {
-                crate::objects::grant_actor_all(
-                    &mut transaction,
-                    &candidate.authz_id,
-                    &candidate.authz_id,
-                )
-                .await?;
+                result => return result,
             }
-            repaired += 1;
         }
-        transaction.commit().await.map_err(db)?;
-        Ok(repaired)
     }
 
     async fn check_permission(

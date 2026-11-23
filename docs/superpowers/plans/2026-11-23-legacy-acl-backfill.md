@@ -40,7 +40,7 @@
 - Consumes: the ACE-copy statements from `create_acl_object` (`crates/microwave-store/src/objects.rs:805-824`) and `crate::objects::grant_actor_all(&Transaction, &str, &str)` (`crates/microwave-store/src/objects.rs:826`).
 - Produces: `async fn backfill_inherited_acls(&self) -> Result<u64, StoreError>` on `AuthzRepository`, returning the number of repaired targets. Tasks 2 and 3 implement and call the same name and signature.
 
-- [ ] **Step 1: Write the failing tests**
+- [x] **Step 1: Write the failing tests**
 
 In `crates/microwave-store/tests/acl_test.rs` add helpers. The new tests use the synchronous `SqliteStore` methods, so they stay `#[test]` like the rest of the file:
 
@@ -253,12 +253,12 @@ fn backfill_recreates_a_missing_authz_entity() {
 }
 ```
 
-- [ ] **Step 2: Run the tests to verify they fail**
+- [x] **Step 2: Run the tests to verify they fail**
 
 Run: `cargo test -p microwave-store --test acl_test backfill`
 Expected: FAIL with `no method named backfill_inherited_acls found`.
 
-- [ ] **Step 3: Add the contract method**
+- [x] **Step 3: Add the contract method**
 
 In `crates/microwave-store/src/backend.rs`, inside `AuthzRepository` next to `delete_orphan_authz_entities` (line ~377):
 
@@ -271,7 +271,7 @@ In `crates/microwave-store/src/backend.rs`, inside `AuthzRepository` next to `de
 async fn backfill_inherited_acls(&self) -> Result<u64, StoreError>;
 ```
 
-- [ ] **Step 4: Implement it in `crates/microwave-store/src/authz.rs`**
+- [x] **Step 4: Implement it in `crates/microwave-store/src/authz.rs`**
 
 Add a file-level constant. `container` is the container name; `self_grant` is 1 for users and non-validator clients:
 
@@ -311,12 +311,12 @@ pub fn backfill_inherited_acls(&self) -> Result<u64, StoreError>
   5. Count it.
 - Commit and return the count.
 
-- [ ] **Step 5: Run the tests to verify they pass**
+- [x] **Step 5: Run the tests to verify they pass**
 
 Run: `cargo test -p microwave-store --test acl_test`
 Expected: PASS, including all six `backfill_*` tests and the existing suite.
 
-- [ ] **Step 6: Format, lint and commit**
+- [x] **Step 6: Format, lint and commit**
 
 ```bash
 cargo fmt --all && cargo clippy -p microwave-store --all-targets
@@ -336,7 +336,7 @@ git commit -m "feat(store): backfill inherited ACLs for legacy records"
 - Consumes: `backfill_inherited_acls(&self) -> Result<u64, StoreError>` from Task 1 (same name, same behaviour); `microwave_store_postgres::objects::grant_actor_all(&mut Transaction<'_, Postgres>, &str, &str)` at `crates/microwave-store-postgres/src/objects.rs:866`.
 - Produces: nothing new for later tasks; Task 3's startup call works against either backend.
 
-- [ ] **Step 1: Write the failing test**
+- [x] **Step 1: Write the failing test**
 
 Append to `crates/microwave-store-postgres/tests/postgres_integration.rs`, following the file's existing skip pattern and its `suffix()` helper (organizations are not reset between tests):
 
@@ -395,21 +395,21 @@ async fn backfill_repairs_legacy_client_acl_once() {
 }
 ```
 
-- [ ] **Step 2: Run the test to verify it fails**
+- [x] **Step 2: Run the test to verify it fails**
 
 Run: `scripts/run-postgres-tests.sh backfill`
 Expected: FAIL with `no method named backfill_inherited_acls found`. Without Docker the test skips; start the script's database before continuing.
 
-- [ ] **Step 3: Implement `backfill_inherited_acls`**
+- [x] **Step 3: Implement `backfill_inherited_acls`**
 
 Mirror Task 1 with sqlx: the same `LEGACY_ACL_TARGETS` union (the `CASE WHEN validator THEN 0 ELSE 1 END` expression works on a `BOOLEAN` column too) and the same `WHERE NOT EXISTS` guard, `fetch_all` into a `Vec` of a private struct, then one transaction with `INSERT INTO authz_entities ... ON CONFLICT DO NOTHING`, both ACE copies with `ON CONFLICT DO NOTHING`, and `objects::grant_actor_all` for `self_grant`. Skip candidates whose container is missing (`fetch_optional`).
 
-- [ ] **Step 4: Run the test to verify it passes**
+- [x] **Step 4: Run the test to verify it passes**
 
 Run: `scripts/run-postgres-tests.sh backfill`
 Expected: PASS.
 
-- [ ] **Step 5: Format, lint and commit**
+- [x] **Step 5: Format, lint and commit**
 
 ```bash
 cargo fmt --all && cargo clippy -p microwave-store-postgres --all-targets
@@ -431,7 +431,7 @@ git commit -m "feat(store-postgres): backfill inherited ACLs for legacy records"
 - Consumes: `MetadataStore::backfill_inherited_acls` from Tasks 1 and 2.
 - Produces: `pub async fn upgrade_legacy_acls(store: &dyn MetadataStore) -> Result<u64, StoreError>`.
 
-- [ ] **Step 1: Write the failing test**
+- [x] **Step 1: Write the failing test**
 
 Add to `mod tests` in `bin/microwave-server/src/bootstrap.rs`:
 
@@ -478,12 +478,12 @@ async fn upgrade_legacy_acls_repairs_cleared_client_acls() {
 
 `Permission` is already imported at module level for `ensure_platform_acl`; extend the imports if the test scope needs it.
 
-- [ ] **Step 2: Run the test to verify it fails**
+- [x] **Step 2: Run the test to verify it fails**
 
 Run: `cargo test -p microwave-server upgrade_legacy_acls`
 Expected: FAIL with `cannot find function upgrade_legacy_acls`.
 
-- [ ] **Step 3: Implement and wire it**
+- [x] **Step 3: Implement and wire it**
 
 In `bootstrap.rs`, after `ensure_platform_acl`:
 
@@ -508,16 +508,16 @@ In `main.rs`, directly after `bootstrap::ensure_superuser(store.as_ref(), &confi
 bootstrap::upgrade_legacy_acls(store.as_ref()).await?;
 ```
 
-- [ ] **Step 4: Run the test to verify it passes**
+- [x] **Step 4: Run the test to verify it passes**
 
 Run: `cargo test -p microwave-server upgrade_legacy_acls`
 Expected: PASS.
 
-- [ ] **Step 5: Document the upgrade**
+- [x] **Step 5: Document the upgrade**
 
 Under `## 14. Upgrades and rollback` in `docs/deployment.md`, add one sentence: the first start of a new version repairs the ACL of records written by an older version automatically, so nothing has to be run by hand before clients resume key rotation.
 
-- [ ] **Step 6: Full verification and commit**
+- [x] **Step 6: Full verification and commit**
 
 Run: `cargo test --workspace && cargo fmt --all && cargo clippy --workspace --all-targets`
 Expected: no failures, no warnings.
@@ -526,3 +526,36 @@ Expected: no failures, no warnings.
 git add bin/microwave-server/src/bootstrap.rs bin/microwave-server/src/main.rs docs/deployment.md
 git commit -m "feat(server): repair legacy ACLs on startup"
 ```
+
+## Post-review adjustments
+
+The review of `049d7d7..86dd38b` found the items below; all landed before merge.
+
+- The pass now also repairs organizations (from the global `organizations`
+  container) and global groups (self-grant through group ACEs, no container).
+  Both are ACL targets that creation seeds, so leaving them out left legacy
+  rows superuser-only.
+- The union carries `container_global` and `self_grant` markers instead of
+  inferring the container table from `org_id`; organizations are the case where
+  both are set.
+- A re-created entity uses the type creation uses (`group`, `container`,
+  `actor`), not `object`, so group membership keeps working.
+- The repaired count only advances when an ACE or a lost entity is written, so
+  a record whose container is empty does not count on every start.
+- SQLite takes the write lock with `TransactionBehavior::Immediate`, matching
+  `add_group_child`, so a concurrent replica cannot turn the pass into
+  `SQLITE_BUSY`.
+- A failing record is logged and named in the returned error; the count reached
+  before the rollback is logged with it.
+- `upgrade_legacy_acls` revokes `server-admins` from the configured superuser
+  after the pass, because the `users` container re-grants it on a legacy
+  superuser that `ensure_superuser` had just cleared.
+- Tests added: organization and global-group repair, lost-entity type, repeated
+  ACE, and the superuser/`server-admins` case.
+- The sweep is batched (100 records, one transaction each) and ordered by authz
+  id, PostgreSQL takes a transaction-scoped advisory lock per batch and retries
+  a deadlock three times. One database-wide transaction deadlocked against a
+  concurrently serving replica.
+- The PostgreSQL tests are prefixed `postgres_` so libtest does not schedule the
+  sweep inside the schema-setup window, and the shared test connects that only
+  need a pool no longer re-apply the schema.

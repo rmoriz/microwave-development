@@ -134,8 +134,23 @@ async fn ensure_platform_acl(
 /// Runs on every start and is a no-op once every record has an ACL. A client
 /// created by an older build has none, so only the superuser could manage its
 /// keys and it could not rotate its own.
-pub async fn upgrade_legacy_acls(store: &dyn MetadataStore) -> Result<u64, StoreError> {
+///
+/// The pass re-inherits the global `users` container on the superuser, which
+/// carries the `server-admins` grants [`ensure_platform_acl`] just revoked, so
+/// the revoke is re-asserted here.
+pub async fn upgrade_legacy_acls(
+    store: &dyn MetadataStore,
+    config: &Config,
+) -> Result<u64, StoreError> {
     let repaired = store.backfill_inherited_acls().await?;
+    if let (Some(user), Some(server_admins)) = (
+        store.find_user(&config.auth.superuser_name).await?,
+        store.find_global_group("server-admins").await?,
+    ) {
+        store
+            .revoke_group_acl(&user.authz_id, &server_admins.authz_id)
+            .await?;
+    }
     if repaired > 0 {
         tracing::info!(repaired, "repaired ACLs inherited from containers");
     }
@@ -498,6 +513,7 @@ mod tests {
     #[tokio::test]
     async fn upgrade_legacy_acls_repairs_cleared_client_acls() {
         let store = SqliteStore::open_in_memory().unwrap();
+        let config = scratch_config(Path::new("/tmp"));
         let org = store.create_org("acme", "Acme Corp").unwrap();
         let client_container = store.create_container_for_org(&org.id, "clients").unwrap();
         let admins = store.create_group_for_org(&org.id, "admins").unwrap();
@@ -519,8 +535,8 @@ mod tests {
         }
 
         // `upgrade_legacy_acls` takes the store through the async trait.
-        assert!(upgrade_legacy_acls(&store).await.unwrap() >= 1);
-        assert_eq!(upgrade_legacy_acls(&store).await.unwrap(), 0);
+        assert!(upgrade_legacy_acls(&store, &config).await.unwrap() >= 1);
+        assert_eq!(upgrade_legacy_acls(&store, &config).await.unwrap(), 0);
         assert!(store
             .check_permission(&client.authz_id, &client.authz_id, Permission::Update)
             .unwrap());
@@ -750,6 +766,35 @@ mod superuser_tests {
                 .all(|entry| !entry.groups.contains(&"::server-admins".to_string())),
             "the bootstrap superuser must not be manageable by server-admins: {entries:?}"
         );
+    }
+
+    #[tokio::test]
+    async fn upgrade_legacy_acls_keeps_the_superuser_out_of_server_admins() {
+        let data_dir = tempfile::tempdir().unwrap();
+        let config = test_config(&data_dir, "root");
+        let store = SqliteStore::open_in_memory().unwrap();
+        ensure_superuser(&store, &config).await.unwrap();
+        let user = store.find_user("root").unwrap().unwrap();
+        for permission in Permission::ALL {
+            store
+                .set_acl_for_permission(&user.authz_id, permission, &[], &[])
+                .unwrap();
+        }
+
+        upgrade_legacy_acls(&store, &config).await.unwrap();
+
+        let entries = store.get_acl_entries(&user.authz_id).unwrap();
+        assert!(
+            entries
+                .iter()
+                .all(|entry| !entry.groups.contains(&"::server-admins".to_string())),
+            "the repair must leave the superuser outside server-admins: {entries:?}"
+        );
+        // The inherited superuser grants on the platform containers stay.
+        let users = store.find_global_container("users").unwrap().unwrap();
+        assert!(store
+            .check_permission(&user.authz_id, &users.authz_id, Permission::Update)
+            .unwrap());
     }
 
     #[tokio::test]
