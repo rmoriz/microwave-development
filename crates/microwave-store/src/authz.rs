@@ -379,6 +379,32 @@ const ORPHAN_AUTHZ_ENTITY_PREDICATE: &str = "\
         WHERE association.policy_group_authz_id = authz_entities.authz_id\
     )";
 
+/// Targets that predate container ACL inheritance, with the container each
+/// inherits from and whether creation would have granted them self-service.
+const LEGACY_ACL_TARGETS: &str = "
+SELECT authz_id, org_id, 'actor' AS entity_type, 'clients' AS container,
+       CASE WHEN validator THEN 0 ELSE 1 END AS self_grant FROM clients
+UNION ALL SELECT authz_id, org_id, 'object', 'containers', 0 FROM containers
+UNION ALL SELECT authz_id, org_id, 'object', 'groups', 0 FROM groups
+UNION ALL SELECT authz_id, org_id, 'object', 'nodes', 0 FROM nodes
+UNION ALL SELECT authz_id, org_id, 'object', 'roles', 0 FROM roles
+UNION ALL SELECT authz_id, org_id, 'object', 'environments', 0 FROM environments
+UNION ALL SELECT authz_id, org_id, 'object', 'data', 0 FROM data_bags
+UNION ALL SELECT authz_id, org_id, 'object', 'cookbooks', 0 FROM cookbooks
+UNION ALL SELECT authz_id, org_id, 'object', 'cookbook_artifacts', 0 FROM cookbook_artifacts
+UNION ALL SELECT authz_id, org_id, 'object', 'policies', 0 FROM policies
+UNION ALL SELECT authz_id, org_id, 'object', 'policy_groups', 0 FROM policy_groups
+UNION ALL SELECT authz_id, NULL, 'actor', 'users', 1 FROM users
+";
+
+struct LegacyAclTarget {
+    authz_id: String,
+    org_id: Option<String>,
+    entity_type: String,
+    container: String,
+    self_grant: bool,
+}
+
 impl SqliteStore {
     /// Count authorization entities that no identity or object table
     /// references. See [`ORPHAN_AUTHZ_ENTITY_PREDICATE`] for the definition.
@@ -390,6 +416,96 @@ impl SqliteStore {
             |row| row.get(0),
         )?;
         Ok(count as u64)
+    }
+
+    /// Repair records written before object ACLs were inherited at creation.
+    ///
+    /// Only targets with no ACE at all are touched: each gets its container's
+    /// actor and group ACEs and, for users and non-validator clients, every
+    /// permission on itself. Returns the number of repaired targets.
+    pub fn backfill_inherited_acls(&self) -> Result<u64, StoreError> {
+        let mut connection = self.connection();
+        let candidates: Vec<LegacyAclTarget> = {
+            let mut statement = connection.prepare(&format!(
+                "SELECT c.authz_id, c.org_id, c.entity_type, c.container, c.self_grant
+                 FROM ({LEGACY_ACL_TARGETS}) AS c
+                 WHERE NOT EXISTS (
+                     SELECT 1 FROM authz_acl_actor a WHERE a.target_authz_id = c.authz_id
+                 )
+                 AND NOT EXISTS (
+                     SELECT 1 FROM authz_acl_group g WHERE g.target_authz_id = c.authz_id
+                 )"
+            ))?;
+            let rows = statement.query_map([], |row| {
+                Ok(LegacyAclTarget {
+                    authz_id: row.get(0)?,
+                    org_id: row.get(1)?,
+                    entity_type: row.get(2)?,
+                    container: row.get(3)?,
+                    self_grant: row.get(4)?,
+                })
+            })?;
+            rows.collect::<Result<Vec<_>, _>>()?
+        };
+
+        let now = crate::identity::now();
+        let transaction = connection.transaction()?;
+        let mut repaired = 0;
+        for candidate in candidates {
+            let container_authz_id: Option<String> = match candidate.org_id.as_deref() {
+                Some(org_id) => transaction
+                    .query_row(
+                        "SELECT authz_id FROM containers WHERE org_id = ?1 AND name = ?2",
+                        params![org_id, candidate.container],
+                        |row| row.get(0),
+                    )
+                    .optional()?,
+                None => transaction
+                    .query_row(
+                        "SELECT authz_id FROM global_containers WHERE name = ?1",
+                        [&candidate.container],
+                        |row| row.get(0),
+                    )
+                    .optional()?,
+            };
+            // Imported data can lack the container; leave the record alone
+            // instead of failing startup.
+            let Some(container_authz_id) = container_authz_id else {
+                continue;
+            };
+            transaction.execute(
+                "INSERT OR IGNORE INTO authz_entities (authz_id, entity_type, org_id, created_at)
+                 VALUES (?1, ?2, ?3, ?4)",
+                params![
+                    &candidate.authz_id,
+                    &candidate.entity_type,
+                    &candidate.org_id,
+                    now
+                ],
+            )?;
+            transaction.execute(
+                "INSERT OR IGNORE INTO authz_acl_actor (target_authz_id, permission, actor_authz_id)
+                 SELECT ?1, permission, actor_authz_id FROM authz_acl_actor
+                 WHERE target_authz_id = ?2",
+                params![&candidate.authz_id, &container_authz_id],
+            )?;
+            transaction.execute(
+                "INSERT OR IGNORE INTO authz_acl_group (target_authz_id, permission, group_authz_id)
+                 SELECT ?1, permission, group_authz_id FROM authz_acl_group
+                 WHERE target_authz_id = ?2",
+                params![&candidate.authz_id, &container_authz_id],
+            )?;
+            if candidate.self_grant {
+                crate::objects::grant_actor_all(
+                    &transaction,
+                    &candidate.authz_id,
+                    &candidate.authz_id,
+                )?;
+            }
+            repaired += 1;
+        }
+        transaction.commit()?;
+        Ok(repaired)
     }
 
     /// Remove authorization entities that no identity or object table

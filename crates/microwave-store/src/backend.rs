@@ -382,6 +382,13 @@ pub trait AuthzRepository: Send + Sync {
     /// already cleaned the database, so repeated runs are safe.
     async fn delete_orphan_authz_entities(&self) -> Result<u64, StoreError>;
 
+    /// Repair records written before object ACLs were inherited at creation.
+    ///
+    /// Only targets with no ACE at all are touched: each gets its container's
+    /// actor and group ACEs and, for users and non-validator clients, every
+    /// permission on itself. Returns the number of repaired targets.
+    async fn backfill_inherited_acls(&self) -> Result<u64, StoreError>;
+
     async fn check_permission(
         &self,
         actor_authz_id: &str,

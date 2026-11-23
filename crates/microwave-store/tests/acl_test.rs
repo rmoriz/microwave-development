@@ -1,4 +1,4 @@
-use microwave_store::{Permission, SqliteStore};
+use microwave_store::{NewNode, Permission, SqliteStore};
 
 fn user(store: &SqliteStore, name: &str) -> String {
     store
@@ -12,6 +12,24 @@ fn user(store: &SqliteStore, name: &str) -> String {
         )
         .unwrap()
         .authz_id
+}
+
+fn container(store: &SqliteStore, org_id: &str, name: &str) -> String {
+    store
+        .create_container_for_org(org_id, name)
+        .unwrap()
+        .authz_id
+}
+
+/// Clear an ACL the way a record written before container inheritance has it.
+///
+/// `set_acl` only adds ACEs, so the replacing variant is what empties it.
+fn wipe_acl(store: &SqliteStore, target: &str) {
+    for permission in Permission::ALL {
+        store
+            .set_acl_for_permission(target, permission, &[], &[])
+            .unwrap();
+    }
 }
 
 #[test]
@@ -256,4 +274,208 @@ fn global_user_acl_only_accepts_users() {
         )
         .unwrap_err();
     assert!(matches!(error, microwave_store::StoreError::Invalid(_)));
+}
+
+#[test]
+fn backfill_grants_container_aces_and_self_service_to_legacy_clients() {
+    let store = SqliteStore::open_in_memory().unwrap();
+    let org = store.create_org("acme", "Acme Corp").unwrap();
+    let client_container = container(&store, &org.id, "clients");
+    let admins = store.create_group_for_org(&org.id, "admins").unwrap();
+    let alice = user(&store, "alice");
+    store
+        .set_acl(
+            &client_container,
+            Permission::Update,
+            None,
+            Some(&admins.authz_id),
+        )
+        .unwrap();
+    let client = store
+        .create_client_with_acl(&org.id, "web1", false, false, Some(&alice))
+        .unwrap();
+    wipe_acl(&store, &client.authz_id);
+
+    assert!(store.backfill_inherited_acls().unwrap() >= 1);
+
+    let acl = store.get_acl(&client.authz_id).unwrap();
+    let update = acl
+        .iter()
+        .find(|(permission, _, _)| *permission == Permission::Update)
+        .unwrap();
+    assert_eq!(update.1, vec!["web1".to_string()]);
+    assert_eq!(update.2, vec!["admins".to_string()]);
+    assert!(store
+        .check_permission(&client.authz_id, &client.authz_id, Permission::Delete)
+        .unwrap());
+}
+
+#[test]
+fn backfill_leaves_validator_clients_without_self_service() {
+    let store = SqliteStore::open_in_memory().unwrap();
+    let org = store.create_org("acme", "Acme Corp").unwrap();
+    let client_container = container(&store, &org.id, "clients");
+    let admins = store.create_group_for_org(&org.id, "admins").unwrap();
+    store
+        .set_acl(
+            &client_container,
+            Permission::Update,
+            None,
+            Some(&admins.authz_id),
+        )
+        .unwrap();
+    let validator = store
+        .create_client_with_acl(&org.id, "validator", true, false, None)
+        .unwrap();
+    wipe_acl(&store, &validator.authz_id);
+
+    assert!(store.backfill_inherited_acls().unwrap() >= 1);
+
+    assert!(!store
+        .check_permission(&validator.authz_id, &validator.authz_id, Permission::Update)
+        .unwrap());
+    // Groups are not actors, so read the group ACE through the ACL directly.
+    let acl = store.get_acl(&validator.authz_id).unwrap();
+    let update = acl
+        .iter()
+        .find(|(permission, _, _)| *permission == Permission::Update)
+        .unwrap();
+    assert!(update.1.is_empty());
+    assert_eq!(update.2, vec!["admins".to_string()]);
+}
+
+#[test]
+fn backfill_makes_legacy_nodes_writable_by_the_container_grants() {
+    let store = SqliteStore::open_in_memory().unwrap();
+    let org = store.create_org("acme", "Acme Corp").unwrap();
+    let node_container = container(&store, &org.id, "nodes");
+    let alice = user(&store, "alice");
+    let bob = user(&store, "bob");
+    store
+        .set_acl(&node_container, Permission::Update, Some(&bob), None)
+        .unwrap();
+    let node = store
+        .create_node(
+            &org.id,
+            NewNode {
+                name: "web1",
+                body: "{}",
+                environment: "_default",
+                policy_name: None,
+                policy_group: None,
+                creator_authz_id: &alice,
+            },
+        )
+        .unwrap();
+    wipe_acl(&store, &node.authz_id);
+
+    assert!(store.backfill_inherited_acls().unwrap() >= 1);
+
+    assert!(store
+        .check_permission(&bob, &node.authz_id, Permission::Update)
+        .unwrap());
+    // The creator is not recorded on legacy rows, so the pass does not
+    // re-grant it.
+    assert!(!store
+        .check_permission(&alice, &node.authz_id, Permission::Update)
+        .unwrap());
+}
+
+#[test]
+fn backfill_keeps_partial_acls_and_is_idempotent() {
+    let store = SqliteStore::open_in_memory().unwrap();
+    let org = store.create_org("acme", "Acme Corp").unwrap();
+    let node_container = container(&store, &org.id, "nodes");
+    let alice = user(&store, "alice");
+    let bob = user(&store, "bob");
+    store
+        .set_acl(&node_container, Permission::Update, Some(&bob), None)
+        .unwrap();
+    let node = store
+        .create_node(
+            &org.id,
+            NewNode {
+                name: "web1",
+                body: "{}",
+                environment: "_default",
+                policy_name: None,
+                policy_group: None,
+                creator_authz_id: &alice,
+            },
+        )
+        .unwrap();
+    wipe_acl(&store, &node.authz_id);
+    store
+        .set_acl(&node.authz_id, Permission::Read, Some(&alice), None)
+        .unwrap();
+    let before = format!("{:?}", store.get_acl(&node.authz_id).unwrap());
+
+    assert_eq!(store.backfill_inherited_acls().unwrap(), 0);
+    assert_eq!(store.backfill_inherited_acls().unwrap(), 0);
+
+    assert_eq!(
+        format!("{:?}", store.get_acl(&node.authz_id).unwrap()),
+        before
+    );
+    assert!(!store
+        .check_permission(&bob, &node.authz_id, Permission::Update)
+        .unwrap());
+}
+
+#[test]
+fn backfill_skips_targets_without_a_container() {
+    let store = SqliteStore::open_in_memory().unwrap();
+    let org = store.create_org("acme", "Acme Corp").unwrap();
+    let _ = container(&store, &org.id, "clients");
+    let client = store
+        .create_client_with_acl(&org.id, "web1", false, false, None)
+        .unwrap();
+    wipe_acl(&store, &client.authz_id);
+    // An imported organization can lack the container; the pass must skip the
+    // client instead of failing startup.
+    store.delete_container(&org.id, "clients").unwrap();
+
+    assert_eq!(store.backfill_inherited_acls().unwrap(), 0);
+    assert!(store
+        .get_acl(&client.authz_id)
+        .unwrap()
+        .iter()
+        .all(|(_, actors, groups)| actors.is_empty() && groups.is_empty()));
+}
+
+#[test]
+fn backfill_recreates_a_missing_authz_entity() {
+    let store = SqliteStore::open_in_memory().unwrap();
+    let org = store.create_org("acme", "Acme Corp").unwrap();
+    let client_container = container(&store, &org.id, "clients");
+    let admins = store.create_group_for_org(&org.id, "admins").unwrap();
+    store
+        .set_acl(
+            &client_container,
+            Permission::Read,
+            None,
+            Some(&admins.authz_id),
+        )
+        .unwrap();
+    let client = store
+        .create_client_with_acl(&org.id, "web1", false, false, None)
+        .unwrap();
+    wipe_acl(&store, &client.authz_id);
+    // Deleting the entity cascades its ACL rows away; the client row itself has
+    // no foreign key and survives, so the pass has to re-create the entity.
+    store
+        .lock_connection_for_test()
+        .execute(
+            "DELETE FROM authz_entities WHERE authz_id = ?1",
+            [&client.authz_id],
+        )
+        .unwrap();
+
+    assert!(store.backfill_inherited_acls().unwrap() >= 1);
+    let acl = store.get_acl(&client.authz_id).unwrap();
+    let read = acl
+        .iter()
+        .find(|(permission, _, _)| *permission == Permission::Read)
+        .unwrap();
+    assert_eq!(read.2, vec!["admins".to_string()]);
 }

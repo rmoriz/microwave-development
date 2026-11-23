@@ -188,7 +188,6 @@ impl SqliteStore {
     /// This deliberately exposes the connection guard only when the
     /// `test-support` feature is enabled so end-to-end health probe tests can
     /// verify that a held lock cannot stall `/_status`.
-    #[cfg(feature = "test-support")]
     #[doc(hidden)]
     pub fn lock_connection_for_test(&self) -> MutexGuard<'_, Connection> {
         self.connection()

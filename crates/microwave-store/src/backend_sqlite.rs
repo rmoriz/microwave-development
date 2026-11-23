@@ -531,6 +531,10 @@ impl AuthzRepository for SqliteStore {
         self.delete_orphan_authz_entities()
     }
 
+    async fn backfill_inherited_acls(&self) -> Result<u64, StoreError> {
+        self.backfill_inherited_acls()
+    }
+
     async fn check_permission(
         &self,
         actor_authz_id: &str,
