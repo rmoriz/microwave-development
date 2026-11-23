@@ -2630,3 +2630,56 @@ async fn retains_checksums_shared_between_versions() {
         manifest
     );
 }
+
+#[tokio::test]
+async fn backfill_repairs_legacy_client_acl_once() {
+    let Some(store) = test_store().await else {
+        return;
+    };
+    let name = format!("backfill{}", suffix());
+    let org = store.create_org(&name, "Backfill").await.unwrap();
+    let client_container = store
+        .create_container_for_org(&org.id, "clients")
+        .await
+        .unwrap();
+    let admins = store.create_group_for_org(&org.id, "admins").await.unwrap();
+    store
+        .set_acl(
+            &client_container.authz_id,
+            Permission::Update,
+            None,
+            Some(&admins.authz_id),
+        )
+        .await
+        .unwrap();
+    let client = store
+        .create_client_with_acl(&org.id, "web1", false, false, None)
+        .await
+        .unwrap();
+    for permission in Permission::ALL {
+        store
+            .set_acl_for_permission(&client.authz_id, permission, &[], &[])
+            .await
+            .unwrap();
+    }
+
+    assert!(store.backfill_inherited_acls().await.unwrap() >= 1);
+    // Other tests share the database, so only this client proves idempotency.
+    let repaired = format!("{:?}", store.get_acl(&client.authz_id).await.unwrap());
+    store.backfill_inherited_acls().await.unwrap();
+    assert_eq!(
+        format!("{:?}", store.get_acl(&client.authz_id).await.unwrap()),
+        repaired
+    );
+
+    assert!(store
+        .check_permission(&client.authz_id, &client.authz_id, Permission::Delete)
+        .await
+        .unwrap());
+    let acl = store.get_acl(&client.authz_id).await.unwrap();
+    let update = acl
+        .iter()
+        .find(|(permission, _, _)| *permission == Permission::Update)
+        .unwrap();
+    assert_eq!(update.2, vec!["admins".to_string()]);
+}

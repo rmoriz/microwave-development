@@ -383,18 +383,18 @@ const ORPHAN_AUTHZ_ENTITY_PREDICATE: &str = "\
 /// inherits from and whether creation would have granted them self-service.
 const LEGACY_ACL_TARGETS: &str = "
 SELECT authz_id, org_id, 'actor' AS entity_type, 'clients' AS container,
-       CASE WHEN validator THEN 0 ELSE 1 END AS self_grant FROM clients
-UNION ALL SELECT authz_id, org_id, 'object', 'containers', 0 FROM containers
-UNION ALL SELECT authz_id, org_id, 'object', 'groups', 0 FROM groups
-UNION ALL SELECT authz_id, org_id, 'object', 'nodes', 0 FROM nodes
-UNION ALL SELECT authz_id, org_id, 'object', 'roles', 0 FROM roles
-UNION ALL SELECT authz_id, org_id, 'object', 'environments', 0 FROM environments
-UNION ALL SELECT authz_id, org_id, 'object', 'data', 0 FROM data_bags
-UNION ALL SELECT authz_id, org_id, 'object', 'cookbooks', 0 FROM cookbooks
-UNION ALL SELECT authz_id, org_id, 'object', 'cookbook_artifacts', 0 FROM cookbook_artifacts
-UNION ALL SELECT authz_id, org_id, 'object', 'policies', 0 FROM policies
-UNION ALL SELECT authz_id, org_id, 'object', 'policy_groups', 0 FROM policy_groups
-UNION ALL SELECT authz_id, NULL, 'actor', 'users', 1 FROM users
+       NOT validator AS self_grant FROM clients
+UNION ALL SELECT authz_id, org_id, 'object', 'containers', FALSE FROM containers
+UNION ALL SELECT authz_id, org_id, 'object', 'groups', FALSE FROM groups
+UNION ALL SELECT authz_id, org_id, 'object', 'nodes', FALSE FROM nodes
+UNION ALL SELECT authz_id, org_id, 'object', 'roles', FALSE FROM roles
+UNION ALL SELECT authz_id, org_id, 'object', 'environments', FALSE FROM environments
+UNION ALL SELECT authz_id, org_id, 'object', 'data', FALSE FROM data_bags
+UNION ALL SELECT authz_id, org_id, 'object', 'cookbooks', FALSE FROM cookbooks
+UNION ALL SELECT authz_id, org_id, 'object', 'cookbook_artifacts', FALSE FROM cookbook_artifacts
+UNION ALL SELECT authz_id, org_id, 'object', 'policies', FALSE FROM policies
+UNION ALL SELECT authz_id, org_id, 'object', 'policy_groups', FALSE FROM policy_groups
+UNION ALL SELECT authz_id, NULL, 'actor', 'users', TRUE FROM users
 ";
 
 struct LegacyAclTarget {

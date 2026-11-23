@@ -37,6 +37,32 @@ const ORPHAN_AUTHZ_ENTITY_PREDICATE: &str = "\
         WHERE association.policy_group_authz_id = authz_entities.authz_id\
     )";
 
+/// Targets that predate container ACL inheritance, with the container each
+/// inherits from and whether creation would have granted them self-service.
+const LEGACY_ACL_TARGETS: &str = "
+SELECT authz_id, org_id, 'actor' AS entity_type, 'clients' AS container,
+       NOT validator AS self_grant FROM clients
+UNION ALL SELECT authz_id, org_id, 'object', 'containers', FALSE FROM containers
+UNION ALL SELECT authz_id, org_id, 'object', 'groups', FALSE FROM groups
+UNION ALL SELECT authz_id, org_id, 'object', 'nodes', FALSE FROM nodes
+UNION ALL SELECT authz_id, org_id, 'object', 'roles', FALSE FROM roles
+UNION ALL SELECT authz_id, org_id, 'object', 'environments', FALSE FROM environments
+UNION ALL SELECT authz_id, org_id, 'object', 'data', FALSE FROM data_bags
+UNION ALL SELECT authz_id, org_id, 'object', 'cookbooks', FALSE FROM cookbooks
+UNION ALL SELECT authz_id, org_id, 'object', 'cookbook_artifacts', FALSE FROM cookbook_artifacts
+UNION ALL SELECT authz_id, org_id, 'object', 'policies', FALSE FROM policies
+UNION ALL SELECT authz_id, org_id, 'object', 'policy_groups', FALSE FROM policy_groups
+UNION ALL SELECT authz_id, NULL, 'actor', 'users', TRUE FROM users
+";
+
+struct LegacyAclTarget {
+    authz_id: String,
+    org_id: Option<String>,
+    entity_type: String,
+    container: String,
+    self_grant: bool,
+}
+
 impl PostgresStore {
     async fn create_authz_entity(&self, entity_type: &str) -> Result<String, StoreError> {
         let authz_id = new_id();
@@ -1286,6 +1312,106 @@ impl AuthzRepository for PostgresStore {
         .map_err(db)?;
         transaction.commit().await.map_err(db)?;
         Ok(result.rows_affected())
+    }
+
+    async fn backfill_inherited_acls(&self) -> Result<u64, StoreError> {
+        let statement = format!(
+            "SELECT c.authz_id, c.org_id, c.entity_type, c.container, c.self_grant
+             FROM ({LEGACY_ACL_TARGETS}) AS c
+             WHERE NOT EXISTS (
+                 SELECT 1 FROM authz_acl_actor a WHERE a.target_authz_id = c.authz_id
+             )
+             AND NOT EXISTS (
+                 SELECT 1 FROM authz_acl_group g WHERE g.target_authz_id = c.authz_id
+             )"
+        );
+        let rows = sqlx::query(AssertSqlSafe(statement))
+            .fetch_all(self.pool())
+            .await
+            .map_err(db)?;
+        let candidates: Vec<LegacyAclTarget> = rows
+            .into_iter()
+            .map(|row| LegacyAclTarget {
+                authz_id: row.get("authz_id"),
+                org_id: row.get("org_id"),
+                entity_type: row.get("entity_type"),
+                container: row.get("container"),
+                self_grant: row.get("self_grant"),
+            })
+            .collect();
+
+        let timestamp = now();
+        let mut transaction = self.pool().begin().await.map_err(db)?;
+        let mut repaired = 0;
+        for candidate in candidates {
+            let container_authz_id: Option<String> = match candidate.org_id.as_deref() {
+                Some(org_id) => sqlx::query_scalar(
+                    "SELECT authz_id FROM containers WHERE org_id = $1 AND name = $2",
+                )
+                .bind(org_id)
+                .bind(&candidate.container)
+                .fetch_optional(&mut *transaction)
+                .await
+                .map_err(db)?,
+                None => {
+                    sqlx::query_scalar("SELECT authz_id FROM global_containers WHERE name = $1")
+                        .bind(&candidate.container)
+                        .fetch_optional(&mut *transaction)
+                        .await
+                        .map_err(db)?
+                }
+            };
+            // Imported data can lack the container; leave the record alone
+            // instead of failing startup.
+            let Some(container_authz_id) = container_authz_id else {
+                continue;
+            };
+            sqlx::query(
+                "INSERT INTO authz_entities (authz_id, entity_type, org_id, created_at)
+                 VALUES ($1, $2, $3, $4)
+                 ON CONFLICT DO NOTHING",
+            )
+            .bind(&candidate.authz_id)
+            .bind(&candidate.entity_type)
+            .bind(&candidate.org_id)
+            .bind(&timestamp)
+            .execute(&mut *transaction)
+            .await
+            .map_err(db)?;
+            sqlx::query(
+                "INSERT INTO authz_acl_actor (target_authz_id, permission, actor_authz_id)
+                 SELECT $1, permission, actor_authz_id FROM authz_acl_actor
+                 WHERE target_authz_id = $2
+                 ON CONFLICT DO NOTHING",
+            )
+            .bind(&candidate.authz_id)
+            .bind(&container_authz_id)
+            .execute(&mut *transaction)
+            .await
+            .map_err(db)?;
+            sqlx::query(
+                "INSERT INTO authz_acl_group (target_authz_id, permission, group_authz_id)
+                 SELECT $1, permission, group_authz_id FROM authz_acl_group
+                 WHERE target_authz_id = $2
+                 ON CONFLICT DO NOTHING",
+            )
+            .bind(&candidate.authz_id)
+            .bind(&container_authz_id)
+            .execute(&mut *transaction)
+            .await
+            .map_err(db)?;
+            if candidate.self_grant {
+                crate::objects::grant_actor_all(
+                    &mut transaction,
+                    &candidate.authz_id,
+                    &candidate.authz_id,
+                )
+                .await?;
+            }
+            repaired += 1;
+        }
+        transaction.commit().await.map_err(db)?;
+        Ok(repaired)
     }
 
     async fn check_permission(

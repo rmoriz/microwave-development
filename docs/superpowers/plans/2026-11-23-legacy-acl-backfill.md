@@ -373,15 +373,13 @@ async fn backfill_repairs_legacy_client_acl_once() {
             .unwrap();
     }
 
-    let before = format!("{:?}", store.get_acl(&client.authz_id).await.unwrap());
     assert!(store.backfill_inherited_acls().await.unwrap() >= 1);
     // Other tests share the database, so only this client proves idempotency.
-    let after = format!("{:?}", store.get_acl(&client.authz_id).await.unwrap());
-    assert_eq!(after, before);
-    assert!(store.backfill_inherited_acls().await.unwrap() >= 1);
+    let repaired = format!("{:?}", store.get_acl(&client.authz_id).await.unwrap());
+    store.backfill_inherited_acls().await.unwrap();
     assert_eq!(
         format!("{:?}", store.get_acl(&client.authz_id).await.unwrap()),
-        before
+        repaired
     );
 
     assert!(store
