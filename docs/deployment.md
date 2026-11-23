@@ -2708,7 +2708,10 @@ configuration.
 4. Replace `/usr/local/bin/microwave-*`, `chef-server-ctl`, and the unit file if
    it changed; run `systemctl daemon-reload`.
 5. Start the service. Schema migrations run automatically and idempotently
-   when the database is opened.
+   when the database is opened, and the start repairs the ACLs of records
+   written by an older version (clients, nodes, containers and other objects
+   that predate container ACL inheritance), so key rotation and converges work
+   again without a manual step.
 6. Verify `/_status`, `microwave-ctl status`, `check-config`, and a signed API
    request.
 7. Return traffic.

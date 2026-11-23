@@ -129,6 +129,19 @@ async fn ensure_platform_acl(
     Ok(())
 }
 
+/// Repair records that predate container ACL inheritance.
+///
+/// Runs on every start and is a no-op once every record has an ACL. A client
+/// created by an older build has none, so only the superuser could manage its
+/// keys and it could not rotate its own.
+pub async fn upgrade_legacy_acls(store: &dyn MetadataStore) -> Result<u64, StoreError> {
+    let repaired = store.backfill_inherited_acls().await?;
+    if repaired > 0 {
+        tracing::info!(repaired, "repaired ACLs inherited from containers");
+    }
+    Ok(repaired)
+}
+
 fn write_private_file(path: &Path, contents: &str) -> Result<(), std::io::Error> {
     write_materialized_file(path, contents, 0o600)
 }
@@ -480,6 +493,43 @@ mod tests {
         config.paths.data_dir = data_dir.to_string_lossy().into_owned();
         config.object_store.secret = None;
         config
+    }
+
+    #[tokio::test]
+    async fn upgrade_legacy_acls_repairs_cleared_client_acls() {
+        let store = SqliteStore::open_in_memory().unwrap();
+        let org = store.create_org("acme", "Acme Corp").unwrap();
+        let client_container = store.create_container_for_org(&org.id, "clients").unwrap();
+        let admins = store.create_group_for_org(&org.id, "admins").unwrap();
+        store
+            .set_acl(
+                &client_container.authz_id,
+                Permission::Update,
+                None,
+                Some(&admins.authz_id),
+            )
+            .unwrap();
+        let client = store
+            .create_client_with_acl(&org.id, "web1", false, false, None)
+            .unwrap();
+        for permission in Permission::ALL {
+            store
+                .set_acl_for_permission(&client.authz_id, permission, &[], &[])
+                .unwrap();
+        }
+
+        // `upgrade_legacy_acls` takes the store through the async trait.
+        assert!(upgrade_legacy_acls(&store).await.unwrap() >= 1);
+        assert_eq!(upgrade_legacy_acls(&store).await.unwrap(), 0);
+        assert!(store
+            .check_permission(&client.authz_id, &client.authz_id, Permission::Update)
+            .unwrap());
+        let acl = store.get_acl(&client.authz_id).unwrap();
+        let update = acl
+            .iter()
+            .find(|(permission, _, _)| *permission == Permission::Update)
+            .unwrap();
+        assert_eq!(update.2, vec!["admins".to_string()]);
     }
 
     #[tokio::test]

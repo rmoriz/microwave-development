@@ -155,6 +155,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     }
                 };
             bootstrap::ensure_superuser(store.as_ref(), &config).await?;
+            bootstrap::upgrade_legacy_acls(store.as_ref()).await?;
             let webui_key = bootstrap::ensure_webui_key(&config, store.as_ref()).await?;
             // Configuration and environment win over the stored header
             // secret; loading it here fails startup when the stored value is
