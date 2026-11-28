@@ -756,7 +756,10 @@ async fn authenticate_path(
     // The org-scoped user key resources are read-only. Upstream reports 405
     // before attempting authentication, so a request with an unsupported
     // method must not fail signature verification first.
-    if is_org_user_keys_path(path) && request.method() != axum::http::Method::GET {
+    if is_org_user_keys_path(path)
+        && request.method() != axum::http::Method::GET
+        && request.method() != axum::http::Method::HEAD
+    {
         let response = next.run(request).await;
         return with_version_header(
             response,

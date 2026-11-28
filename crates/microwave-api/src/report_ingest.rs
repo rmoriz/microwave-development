@@ -55,12 +55,12 @@ pub(crate) fn prepare_node_run(body: &[u8]) -> Result<Option<PreparedNodeRun>, A
         })
         .unwrap_or(0)
         .max(0);
-    let error_count = (object.get("error").is_some_and(|value| !value.is_null()) as i64)
+    let error_count = (object.get("error").is_some_and(has_error) as i64)
         + resources
             .map(|items| {
                 items
                     .iter()
-                    .filter(|item| item.get("error").is_some_and(|value| !value.is_null()))
+                    .filter(|item| item.get("error").is_some_and(has_error))
                     .count() as i64
             })
             .unwrap_or(0);
@@ -80,6 +80,21 @@ pub(crate) fn prepare_node_run(body: &[u8]) -> Result<Option<PreparedNodeRun>, A
         error_count,
         report,
     }))
+}
+
+/// True when an `error` member carries an actual failure.
+///
+/// Chef's data collector always emits the top-level `error` key and sends an
+/// empty object for a successful run, so presence alone is not a failure.
+fn has_error(value: &Value) -> bool {
+    match value {
+        Value::Null => false,
+        Value::Object(map) => !map.is_empty(),
+        Value::Array(items) => !items.is_empty(),
+        Value::String(text) => !text.trim().is_empty(),
+        Value::Bool(present) => *present,
+        Value::Number(_) => true,
+    }
 }
 
 fn required_string(value: Option<&Value>, field: &str) -> Result<String, ApiError> {
@@ -199,5 +214,23 @@ mod tests {
         ] {
             assert!(prepare_node_run(body).is_err(), "body should be rejected");
         }
+    }
+
+    #[test]
+    fn an_empty_error_member_is_not_a_failure() {
+        let run = prepare_node_run(
+            br#"{"message_type":"run_converge","node_name":"web1","run_id":"1",
+                 "status":"success","error":{},"resources":[
+                    {"status":"updated","error":{}}
+                 ]}"#,
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(run.error_count, 0);
+
+        assert!(!has_error(&Value::Null));
+        assert!(!has_error(&serde_json::json!("  ")));
+        assert!(has_error(&serde_json::json!({"class":"RuntimeError"})));
+        assert!(has_error(&serde_json::json!("boom")));
     }
 }

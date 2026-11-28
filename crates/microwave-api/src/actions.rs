@@ -714,7 +714,7 @@ fn organization_entity(meta: &RequestMeta, data: Option<&Value>, parts: &[&str])
     // `acl_state` in `oc_chef_action.erl`.
     if let Some(position) = parts.iter().position(|part| *part == "_acl") {
         let permission = parts.get(position + 1)?;
-        let parent = if parts.get(2) == Some(&"organizations") {
+        let parent = if position == 2 {
             ("organization", org.to_string())
         } else {
             let object_type = parts.get(2)?;
