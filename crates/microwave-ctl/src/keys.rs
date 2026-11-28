@@ -4,7 +4,7 @@ use crate::{
     CtlError,
 };
 use chrono::{DateTime, SecondsFormat, Utc};
-use microwave_crypto::{generate_rsa_keypair, parse_public_key_pem, public_key_fingerprint};
+use microwave_crypto::{generate_rsa_keypair, public_key_fingerprint};
 use microwave_store::{ActorType, StoreError};
 use std::path::Path;
 
@@ -71,12 +71,20 @@ fn add_key(
                 ))
             })?;
             let public_key = public_key.trim().to_string();
-            parse_public_key_pem(&public_key).map_err(|_| {
+            // `parse_public_key_pem` enforces the 2048-bit floor on the
+            // private-key path only, so check the imported public half here.
+            let bits = microwave_crypto::public_key_bits(&public_key).map_err(|error| {
                 CtlError::message(format!(
-                    "public key at {} is not a valid PEM public key",
+                    "public key at {} is not a usable PEM public key: {error}",
                     path.display()
                 ))
             })?;
+            if bits < 2048 {
+                return Err(CtlError::message(format!(
+                    "public key at {} is only {bits} bits; Chef keys must be at least 2048",
+                    path.display()
+                )));
+            }
             (public_key, None)
         }
         None => {

@@ -257,3 +257,11 @@ mod tests {
         assert!(derived.contains("BEGIN PUBLIC KEY"));
     }
 }
+
+/// Modulus size of a PEM public key in bits.
+///
+/// Used by callers that import a public half directly; the private-key parsers
+/// already enforce the 2048-bit floor.
+pub fn public_key_bits(pem: &str) -> Result<usize, CryptoError> {
+    Ok(parse_public_key_pem(pem)?.n().bits())
+}
