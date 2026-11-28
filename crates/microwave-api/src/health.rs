@@ -298,6 +298,10 @@ fn search_error_detail(error: &SearchError) -> String {
 }
 
 /// Remove `user:password@` from any URL-shaped text before exposing it.
+///
+/// The scan deliberately runs to the next whitespace instead of stopping at
+/// `/` or `?`: a raw DSN can contain those unencoded inside the password, and
+/// over-redacting is safe while leaking is not.
 fn redact_credentials(input: &str) -> String {
     let mut output = String::with_capacity(input.len());
     let mut rest = input;
@@ -305,9 +309,7 @@ fn redact_credentials(input: &str) -> String {
         let (head, tail) = rest.split_at(index + 3);
         output.push_str(head);
         let authority_end = tail
-            .find(|character: char| {
-                matches!(character, '/' | '?' | '#' | ')') || character.is_whitespace()
-            })
+            .find(|character: char| character.is_whitespace() || matches!(character, '"' | '\''))
             .unwrap_or(tail.len());
         let authority = &tail[..authority_end];
         if let Some(at) = authority.rfind('@') {
@@ -429,6 +431,14 @@ mod tests {
             "search backend returned status 401 for https://***@example.test/chef"
         );
         assert!(!redact_credentials(detail).contains("secret"));
+    }
+
+    #[test]
+    fn redacts_a_dsn_whose_password_contains_a_slash() {
+        assert_eq!(
+            redact_credentials("connect postgres://chef:pa/ss@db/chef failed"),
+            "connect postgres://***@db/chef failed"
+        );
     }
 
     #[test]
