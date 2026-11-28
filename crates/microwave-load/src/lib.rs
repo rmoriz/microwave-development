@@ -290,7 +290,14 @@ fn run_load(args: RunArgs) -> Result<(), LoadError> {
         .iter()
         .filter(|entry| entry.kind == KeyKind::Client)
     {
-        let signer = superuser.as_ref().unwrap_or(entry);
+        // `--superuser` asks for every target to sign as the fixture's
+        // superuser. Without it the client key itself must be exercised, or
+        // the report claims a client run while every request was superuser.
+        let signer = if args.superuser {
+            superuser.as_ref().expect("checked above")
+        } else {
+            entry
+        };
         targets.push(sequence::Target {
             node: entry.name.replacen("load-client-", "load-node-", 1),
             client: NodeClient::new(

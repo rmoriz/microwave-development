@@ -253,14 +253,13 @@ async fn converge(binary: &Path, target: &Target, server_url: &str, limit: Durat
         }
     };
     let stderr = match reader {
-        // A killed child's grandchild may still hold the pipe; do not block the
-        // run on it.
-        Some(reader) if timed_out => timeout(STDERR_GRACE, reader)
+        // A converged child can leave a grandchild (a daemon it started)
+        // holding the inherited pipe, so neither arm may wait forever.
+        Some(reader) => timeout(STDERR_GRACE, reader)
             .await
             .ok()
             .and_then(Result::ok)
             .unwrap_or_default(),
-        Some(reader) => reader.await.unwrap_or_default(),
         None => String::new(),
     };
     let stderr = tail(&stderr, STDERR_TAIL);
