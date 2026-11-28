@@ -450,27 +450,22 @@ fn store_compression(compression: StorageCompression) -> Compression {
 
 /// Hide credentials before printing configuration.
 fn redact_config_for_output(config: &mut Config) {
-    config.database.url = config.database.url.as_deref().map(redact_database_url);
-    config.data_collector.token = config
-        .data_collector
-        .token
-        .as_ref()
-        .map(|_| "***".to_string());
-    config.object_store.secret = config
-        .object_store
-        .secret
-        .as_ref()
-        .map(|_| "***".to_string());
-    config.object_store.access_key = config
-        .object_store
-        .access_key
-        .as_ref()
-        .map(|_| "***".to_string());
-    config.object_store.secret_key = config
-        .object_store
-        .secret_key
-        .as_ref()
-        .map(|_| "***".to_string());
+    config.database.url = config.database.url.as_deref().map(redact_url_credentials);
+    config.search.url = config.search.url.as_deref().map(redact_url_credentials);
+    config.data_collector.token = masked(&config.data_collector.token);
+    config.stats.password = masked(&config.stats.password);
+    config.compliance_proxy.token = masked(&config.compliance_proxy.token);
+    config.compliance_proxy.url = config
+        .compliance_proxy
+        .url
+        .as_deref()
+        .map(redact_url_credentials);
+    config.object_store.secret = masked(&config.object_store.secret);
+    config.object_store.access_key = masked(&config.object_store.access_key);
+    config.object_store.secret_key = masked(&config.object_store.secret_key);
+    for organization in config.mcp.organizations.values_mut() {
+        organization.token = masked(&organization.token);
+    }
     config.otel.headers = config
         .otel
         .headers
@@ -482,21 +477,70 @@ fn redact_config_for_output(config: &mut Config) {
         .collect();
 }
 
-/// Hide the password in a database URL before printing configuration.
+/// Replace a present secret with a fixed marker, keeping `None` as `None`.
+fn masked(secret: &Option<String>) -> Option<String> {
+    secret.as_ref().map(|_| "***".to_string())
+}
+
+/// Hide the userinfo password and secret-bearing query parameters of a URL.
 ///
-/// `postgres://user:secret@host/db` becomes `postgres://user:***@host/db`.
-/// URLs without credentials are returned unchanged.
-fn redact_database_url(url: &str) -> String {
+/// A URL that cannot be parsed falls back to masking the userinfo by hand, so
+/// a malformed value never prints its credentials.
+fn redact_url_credentials(url: &str) -> String {
+    let Ok(mut parsed) = url::Url::parse(url) else {
+        return redact_url_userinfo(url);
+    };
+    if parsed.password().is_some() {
+        let _ = parsed.set_password(Some("***"));
+    }
+    if parsed.query().is_some() {
+        let mut query = url::form_urlencoded::Serializer::new(String::new());
+        for (key, value) in parsed.query_pairs() {
+            if is_secret_query_key(&key) {
+                query.append_pair(&key, "***");
+            } else {
+                query.append_pair(&key, &value);
+            }
+        }
+        parsed.set_query(Some(&query.finish()));
+    }
+    parsed.to_string()
+}
+
+/// Query parameters that carry a credential, including libpq `options`, which
+/// can embed `password=` itself.
+fn is_secret_query_key(key: &str) -> bool {
+    matches!(
+        key.to_ascii_lowercase().as_str(),
+        "password"
+            | "sslpassword"
+            | "passwd"
+            | "pwd"
+            | "secret"
+            | "token"
+            | "api_key"
+            | "apikey"
+            | "access_key"
+            | "secret_key"
+            | "options"
+    )
+}
+
+fn redact_url_userinfo(url: &str) -> String {
     let Some((scheme, rest)) = url.split_once("://") else {
         return url.to_string();
     };
-    let Some((userinfo, host)) = rest.rsplit_once('@') else {
-        return url.to_string();
+    let (authority, tail) = match rest.find(['/', '?', '#']) {
+        Some(index) => rest.split_at(index),
+        None => (rest, ""),
     };
-    let Some((user, _password)) = userinfo.split_once(':') else {
-        return url.to_string();
-    };
-    format!("{scheme}://{user}:***@{host}")
+    match authority.rsplit_once('@') {
+        Some((userinfo, host)) => match userinfo.split_once(':') {
+            Some((user, _password)) => format!("{scheme}://{user}:***@{host}{tail}"),
+            None => url.to_string(),
+        },
+        None => url.to_string(),
+    }
 }
 
 fn listener_scheme(config: &Config) -> &'static str {
@@ -823,7 +867,7 @@ async fn reload_tls(
 mod tests {
     use super::{
         build_object_store, build_timed_object_store, local_object_store_base_url,
-        object_store_backend_label, redact_config_for_output, redact_database_url,
+        object_store_backend_label, redact_config_for_output, redact_url_credentials,
         spawn_gauge_refresh, warn_implicit_mcp_superuser, PoolGauges,
     };
     use microwave_api::AppState;
@@ -1083,6 +1127,17 @@ mod tests {
         config.object_store.secret = Some("bookshelf-secret".to_string());
         config.object_store.access_key = Some("access-key".to_string());
         config.object_store.secret_key = Some("secret-key".to_string());
+        config.stats.password = Some("stats-secret".to_string());
+        config.compliance_proxy.token = Some("compliance-token".to_string());
+        config.compliance_proxy.url = Some("https://ops:hunter2@automate.example.com/api".into());
+        config.search.url = Some("https://elastic:hunter2@search.example.com/".into());
+        config.mcp.organizations.insert(
+            "acme".to_string(),
+            microwave_config::McpOrgConfig {
+                token: Some("mcp-token".to_string()),
+                ..Default::default()
+            },
+        );
 
         redact_config_for_output(&mut config);
 
@@ -1094,6 +1149,47 @@ mod tests {
         assert_eq!(config.object_store.secret.as_deref(), Some("***"));
         assert_eq!(config.object_store.access_key.as_deref(), Some("***"));
         assert_eq!(config.object_store.secret_key.as_deref(), Some("***"));
+        assert_eq!(config.stats.password.as_deref(), Some("***"));
+        assert_eq!(config.compliance_proxy.token.as_deref(), Some("***"));
+        assert_eq!(
+            config.compliance_proxy.url.as_deref(),
+            Some("https://ops:***@automate.example.com/api")
+        );
+        assert_eq!(
+            config.search.url.as_deref(),
+            Some("https://elastic:***@search.example.com/")
+        );
+        assert_eq!(
+            config.mcp.organizations["acme"].token.as_deref(),
+            Some("***")
+        );
+    }
+
+    #[test]
+    fn keeps_none_secrets_none() {
+        let mut config = Config::default();
+        config.stats.password = None;
+
+        redact_config_for_output(&mut config);
+
+        assert_eq!(config.stats.password, None);
+    }
+
+    #[test]
+    fn redacts_secret_query_parameters() {
+        assert_eq!(
+            redact_url_credentials("postgres://user@db/app?password=s3cr3t&sslmode=require"),
+            "postgres://user@db/app?password=***&sslmode=require"
+        );
+        assert_eq!(
+            redact_url_credentials("postgres://db/app?options=-c%20password%3Ds3cr3t"),
+            "postgres://db/app?options=***"
+        );
+        // An `@` in the query must not swallow the real host and path.
+        assert_eq!(
+            redact_url_credentials("postgres://user:s3cr3t@db/app?application_name=a@b"),
+            "postgres://user:***@db/app?application_name=a%40b"
+        );
     }
 
     #[test]
@@ -1116,11 +1212,11 @@ mod tests {
     #[test]
     fn redacts_the_password_from_a_database_url() {
         assert_eq!(
-            redact_database_url("postgres://microwave:s3cr3t@db.example.com/microwave"),
+            redact_url_credentials("postgres://microwave:s3cr3t@db.example.com/microwave"),
             "postgres://microwave:***@db.example.com/microwave"
         );
         assert_eq!(
-            redact_database_url("postgresql://user:p:a@ss@db/microwave"),
+            redact_url_credentials("postgresql://user:p:a@ss@db/microwave"),
             "postgresql://user:***@db/microwave"
         );
     }
@@ -1128,11 +1224,11 @@ mod tests {
     #[test]
     fn leaves_credential_free_urls_unchanged() {
         assert_eq!(
-            redact_database_url("sqlite:///var/lib/microwave/microwave.db"),
+            redact_url_credentials("sqlite:///var/lib/microwave/microwave.db"),
             "sqlite:///var/lib/microwave/microwave.db"
         );
         assert_eq!(
-            redact_database_url("postgres://db.example.com/microwave"),
+            redact_url_credentials("postgres://db.example.com/microwave"),
             "postgres://db.example.com/microwave"
         );
     }
