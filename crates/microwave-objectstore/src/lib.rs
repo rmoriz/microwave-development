@@ -39,6 +39,21 @@ type HmacSha256 = Hmac<Sha256>;
 const HEALTH_PROBE_PREFIX: &str = ".microwave-health-";
 /// Monotonic suffix that keeps concurrent health probes from sharing a path.
 static HEALTH_PROBE_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+static PART_FILE_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+
+/// A temp path no other writer picks. Process id, a per-process counter and a
+/// nanosecond timestamp keep concurrent uploads of the same checksum apart.
+fn unique_part_path(path: &Path) -> PathBuf {
+    let sequence = PART_FILE_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+    let timestamp = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|elapsed| elapsed.as_nanos())
+        .unwrap_or_default();
+    path.with_extension(format!(
+        "part-{}-{sequence}-{timestamp}",
+        std::process::id()
+    ))
+}
 /// Probe files older than this are leftovers from a crashed process.
 const HEALTH_PROBE_SWEEP_AGE: Duration = Duration::from_secs(3_600);
 /// Minimum interval between orphan sweeps, even on repeated health checks.
@@ -288,9 +303,48 @@ impl ObjectStore for LocalObjectStore {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        let temporary = path.with_extension("part");
-        std::fs::write(&temporary, data)?;
-        std::fs::rename(&temporary, &path)?;
+        // The blob is content-addressed, so concurrent writers of the same
+        // checksum hold identical bytes. They must still not share one temp
+        // file: writer B truncating the inode writer A is about to publish can
+        // expose a partial blob, and the loser's rename would fail with ENOENT.
+        let (temporary, mut file) = {
+            let mut attempt = 0u32;
+            loop {
+                let temporary = unique_part_path(&path);
+                match std::fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&temporary)
+                {
+                    Ok(file) => break (temporary, file),
+                    Err(error)
+                        if error.kind() == std::io::ErrorKind::AlreadyExists && attempt < 8 =>
+                    {
+                        attempt += 1;
+                    }
+                    Err(error) => return Err(error.into()),
+                }
+            }
+        };
+        {
+            use std::io::Write;
+            let written = file.write_all(data).and_then(|()| file.sync_all());
+            if let Err(error) = written {
+                drop(file);
+                let _ = std::fs::remove_file(&temporary);
+                return Err(error.into());
+            }
+        }
+        drop(file);
+        if let Err(error) = std::fs::rename(&temporary, &path) {
+            let _ = std::fs::remove_file(&temporary);
+            // Another writer published the same checksum first. The bytes are
+            // identical, so the object is present and the upload succeeded.
+            if path.is_file() {
+                return Ok(());
+            }
+            return Err(error.into());
+        }
         Ok(())
     }
 
