@@ -13,35 +13,48 @@ pub struct SmtpMailer {
     enabled: bool,
 }
 
+/// The normalized values validation approved.
+///
+/// `from_config` must build the transport from exactly these values: a padded
+/// host or credential passes the trimmed validation and then fails at connect
+/// or AUTH.
+pub struct ValidatedMail {
+    host: String,
+    username: Option<String>,
+    password: Option<String>,
+    tls_ca_path: Option<String>,
+    hello_name: Option<String>,
+}
+
 impl SmtpMailer {
-    pub fn validate_mail_config(config: &MailConfig) -> Result<(), MailError> {
+    pub fn validate_mail_config(config: &MailConfig) -> Result<Option<ValidatedMail>, MailError> {
         if !config.is_enabled() {
-            return Ok(());
+            return Ok(None);
         }
 
         let host = config
             .host
             .as_deref()
-            .ok_or_else(|| MailError::Configuration("mail.host is required".into()))?;
-        if host.trim().is_empty() {
-            return Err(MailError::Configuration("mail.host is required".into()));
-        }
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .ok_or_else(|| MailError::Configuration("mail.host is required".into()))?
+            .to_string();
 
-        if config
+        let from = config
             .from
             .as_deref()
             .map(str::trim)
-            .filter(|v| !v.is_empty())
-            .is_none()
+            .filter(|value| !value.is_empty())
+            .ok_or_else(|| MailError::Configuration("mail.from is required".into()))?;
+        let _: lettre::message::Mailbox = from
+            .parse()
+            .map_err(|_| MailError::Configuration("mail.from must be a valid mailbox".into()))?;
+        if let Some(reply_to) = config
+            .reply_to
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
         {
-            return Err(MailError::Configuration("mail.from is required".into()));
-        }
-        let from: lettre::message::Mailbox =
-            config.from.as_deref().unwrap().parse().map_err(|_| {
-                MailError::Configuration("mail.from must be a valid mailbox".into())
-            })?;
-        let _ = from;
-        if let Some(reply_to) = &config.reply_to {
             let _: lettre::message::Mailbox = reply_to.parse().map_err(|_| {
                 MailError::Configuration("mail.reply_to must be a valid mailbox".into())
             })?;
@@ -58,16 +71,19 @@ impl SmtpMailer {
             ));
         }
 
+        // Everything is trimmed once here and reused by `from_config`.
         let username = config
             .username
             .as_deref()
             .map(str::trim)
-            .filter(|value| !value.is_empty());
+            .filter(|value| !value.is_empty())
+            .map(str::to_string);
         let password = config
             .password
             .as_deref()
             .map(str::trim)
-            .filter(|value| !value.is_empty());
+            .filter(|value| !value.is_empty())
+            .map(str::to_string);
 
         match config.auth {
             MailAuth::None => {
@@ -99,18 +115,37 @@ impl SmtpMailer {
 
         if config.security == MailSecurity::None
             && username.is_some()
-            && !Self::is_loopback_host(host)
+            && !Self::is_loopback_host(&host)
         {
             return Err(MailError::Configuration(
                 "mail.security = \"none\" with credentials requires a loopback host; use starttls or tls for remote relays".into(),
             ));
         }
 
+        let tls_ca_path = config
+            .tls_ca_path
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_string);
+        let hello_name = config
+            .hello_name
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_string);
+
         if matches!(config.security, MailSecurity::Starttls | MailSecurity::Tls) {
-            Self::build_tls_parameters(host, config.tls_ca_path.as_deref())?;
+            Self::build_tls_parameters(&host, tls_ca_path.as_deref())?;
         }
 
-        Ok(())
+        Ok(Some(ValidatedMail {
+            host,
+            username,
+            password,
+            tls_ca_path,
+            hello_name,
+        }))
     }
 
     pub fn from_config(config: &MailConfig) -> Result<Self, MailError> {
@@ -118,12 +153,9 @@ impl SmtpMailer {
             return Err(MailError::Configuration("Mail is disabled".into()));
         }
 
-        Self::validate_mail_config(config)?;
-
-        let host = config
-            .host
-            .as_deref()
-            .ok_or_else(|| MailError::Configuration("mail.host is required".into()))?;
+        let validated = Self::validate_mail_config(config)?
+            .ok_or_else(|| MailError::Configuration("Mail is disabled".into()))?;
+        let host = validated.host.as_str();
 
         // Determine port based on security if not specified
         let port = config.port.unwrap_or(match config.security {
@@ -132,32 +164,19 @@ impl SmtpMailer {
             MailSecurity::None => 25,
         });
 
-        // Validate configured mailboxes at startup so malformed sender
-        // addresses fail `check-config`/startup instead of every delivery.
-        let from: lettre::message::Mailbox = config
-            .from
-            .as_deref()
-            .ok_or_else(|| MailError::Configuration("mail.from is required".into()))?
-            .parse()
-            .map_err(|_| MailError::Configuration("mail.from must be a valid mailbox".into()))?;
-        if let Some(reply_to) = &config.reply_to {
-            let _: lettre::message::Mailbox = reply_to.parse().map_err(|_| {
-                MailError::Configuration("mail.reply_to must be a valid mailbox".into())
-            })?;
-        }
-        let _ = from;
-
         // Build TLS parameters based on security mode
         let builder = match config.security {
             MailSecurity::Starttls => {
-                let tls_params = Self::build_tls_parameters(host, config.tls_ca_path.as_deref())?;
+                let tls_params =
+                    Self::build_tls_parameters(host, validated.tls_ca_path.as_deref())?;
                 AsyncSmtpTransport::<Tokio1Executor>::builder_dangerous(host)
                     .port(port)
                     .timeout(Some(Duration::from_millis(config.timeout_ms)))
                     .tls(Tls::Required(tls_params))
             }
             MailSecurity::Tls => {
-                let tls_params = Self::build_tls_parameters(host, config.tls_ca_path.as_deref())?;
+                let tls_params =
+                    Self::build_tls_parameters(host, validated.tls_ca_path.as_deref())?;
                 AsyncSmtpTransport::<Tokio1Executor>::builder_dangerous(host)
                     .port(port)
                     .timeout(Some(Duration::from_millis(config.timeout_ms)))
@@ -165,7 +184,7 @@ impl SmtpMailer {
             }
             MailSecurity::None => {
                 // Security check: reject credentials with security=None for non-loopback hosts
-                if config.username.is_some() && !Self::is_loopback_host(host) {
+                if validated.username.is_some() && !Self::is_loopback_host(host) {
                     return Err(MailError::Configuration(
                         "Credentials with security=none are only allowed for loopback hosts".into(),
                     ));
@@ -178,37 +197,35 @@ impl SmtpMailer {
         };
 
         // Set HELLO name if configured
-        let builder = if let Some(ref hello_name) = config.hello_name {
+        let builder = if let Some(hello_name) = &validated.hello_name {
             builder.hello_name(ClientId::Domain(hello_name.clone()))
         } else {
             builder
         };
 
-        // Configure authentication
-        let has_credentials = config.username.is_some() && config.password.is_some();
-        let builder = if has_credentials {
-            let username = config.username.as_ref().unwrap();
-            let password = config.password.as_ref().unwrap();
-            let credentials = Credentials::new(username.clone(), password.clone());
-            let builder = builder.credentials(credentials);
+        // Configure authentication from the normalized credentials.
+        let builder =
+            if let (Some(username), Some(password)) = (&validated.username, &validated.password) {
+                let credentials = Credentials::new(username.clone(), password.clone());
+                let builder = builder.credentials(credentials);
 
-            // Set authentication mechanism
-            match config.auth {
-                MailAuth::Plain => builder.authentication(vec![Mechanism::Plain]),
-                MailAuth::Login => builder.authentication(vec![Mechanism::Login]),
-                MailAuth::Auto => builder, // Let the transport auto-negotiate
-                MailAuth::None => {
-                    return Err(MailError::Configuration(
-                        "auth=none cannot be combined with credentials".into(),
-                    ));
+                // Set authentication mechanism
+                match config.auth {
+                    MailAuth::Plain => builder.authentication(vec![Mechanism::Plain]),
+                    MailAuth::Login => builder.authentication(vec![Mechanism::Login]),
+                    MailAuth::Auto => builder, // Let the transport auto-negotiate
+                    MailAuth::None => {
+                        return Err(MailError::Configuration(
+                            "auth=none cannot be combined with credentials".into(),
+                        ));
+                    }
                 }
-            }
-        } else if config.auth == MailAuth::None {
-            // Explicitly disable authentication
-            builder.authentication(vec![])
-        } else {
-            builder
-        };
+            } else if config.auth == MailAuth::None {
+                // Explicitly disable authentication
+                builder.authentication(vec![])
+            } else {
+                builder
+            };
 
         let transport = builder.build();
 
@@ -323,5 +340,38 @@ impl Mailer for SmtpMailer {
                 Err(MailError::Transport(format!("SMTP error: {error}")))
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validation_normalizes_whitespace_so_construction_matches() {
+        let config = MailConfig {
+            enabled: true,
+            host: Some("  smtp.example.com  ".into()),
+            from: Some("  chef@example.com ".into()),
+            security: MailSecurity::Starttls,
+            username: Some(" chef ".into()),
+            password: Some(" s3cr3t ".into()),
+            auth: MailAuth::Plain,
+            ..Default::default()
+        };
+
+        let validated = SmtpMailer::validate_mail_config(&config)
+            .unwrap()
+            .expect("enabled config is validated");
+
+        assert_eq!(validated.host, "smtp.example.com");
+        assert_eq!(validated.username.as_deref(), Some("chef"));
+        assert_eq!(validated.password.as_deref(), Some("s3cr3t"));
+    }
+
+    #[test]
+    fn a_disabled_config_yields_no_normalized_values() {
+        let config = MailConfig::default();
+        assert!(SmtpMailer::validate_mail_config(&config).unwrap().is_none());
     }
 }
