@@ -181,7 +181,7 @@ pub async fn token(
         .find_oauth_application_by_uid(&client_id)
         .await?
         .ok_or_else(|| OAuthError::invalid_client("unknown client"))?;
-    if application.confidential && client_secret.as_deref() != Some(application.secret.as_str()) {
+    if application.confidential && !secret_matches(&application.secret, client_secret.as_deref()) {
         return Err(OAuthError::invalid_client("invalid client secret"));
     }
 
@@ -319,7 +319,7 @@ pub async fn revoke(
     request: Request,
 ) -> Result<Response, OAuthError> {
     let params = parse_params(request).await?;
-    let (client_id, _) = client_credentials(&headers, &params)?;
+    let (client_id, client_secret) = client_credentials(&headers, &params)?;
     let token = params
         .get("token")
         .ok_or_else(|| OAuthError::invalid_request("token is required"))?;
@@ -330,6 +330,13 @@ pub async fn revoke(
             .find_oauth_application_by_uid(&client_id)
             .await?
             .ok_or_else(|| OAuthError::invalid_client("unknown client"))?;
+        // RFC 7009 section 2.1: a confidential client authenticates for a
+        // revocation request, exactly like it does on the token endpoint.
+        if application.confidential
+            && !secret_matches(&application.secret, client_secret.as_deref())
+        {
+            return Err(OAuthError::invalid_client("invalid client secret"));
+        }
         if let Some(access) = state.store.find_oauth_access_token(&token).await? {
             if access.application_id == Some(application.id) {
                 state.store.revoke_oauth_access_token(&token).await?;
@@ -403,6 +410,7 @@ async fn validate_authorization(
         .map(ToString::to_string)
         .or_else(|| (!application.scopes.is_empty()).then(|| application.scopes.clone()))
         .unwrap_or_else(|| "read".to_string());
+    validate_scope(&application.scopes, &scope)?;
 
     Ok(AuthorizationRequest {
         application,
@@ -410,6 +418,47 @@ async fn validate_authorization(
         scope,
         state: state_value,
     })
+}
+
+/// Compare a client secret without leaking its content through timing.
+///
+/// Length is not secret (secrets are fixed-size random strings).
+fn secret_matches(expected: &str, provided: Option<&str>) -> bool {
+    let Some(provided) = provided else {
+        return false;
+    };
+    let (expected, provided) = (expected.as_bytes(), provided.as_bytes());
+    if expected.len() != provided.len() {
+        return false;
+    }
+    expected
+        .iter()
+        .zip(provided)
+        .fold(0u8, |difference, (a, b)| difference | (a ^ b))
+        == 0
+}
+
+/// Reject a requested scope the application did not register.
+///
+/// An application that registered no scopes keeps the historical behaviour of
+/// accepting the requested (or default) scope; the OAuth application form
+/// leaves `scopes` empty unless the operator fills it in.
+fn validate_scope(registered: &str, requested: &str) -> Result<(), OAuthError> {
+    if registered.trim().is_empty() {
+        return Ok(());
+    }
+    let registered: std::collections::HashSet<&str> = registered.split_whitespace().collect();
+    if let Some(unknown) = requested
+        .split_whitespace()
+        .find(|scope| !registered.contains(scope))
+    {
+        return Err(OAuthError::new(
+            StatusCode::BAD_REQUEST,
+            "invalid_scope",
+            format!("scope {unknown:?} is not registered for this client"),
+        ));
+    }
+    Ok(())
 }
 
 fn client_credentials(

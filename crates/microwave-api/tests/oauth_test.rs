@@ -1218,3 +1218,69 @@ async fn signout_clears_the_identity_session() {
         "/id/signin"
     );
 }
+
+#[tokio::test]
+async fn authorization_rejects_a_scope_the_client_did_not_register() {
+    let fixture = fixture().await;
+    let app = app(&fixture);
+    let application = fixture
+        .state
+        .sqlite()
+        .create_oauth_application("ReadOnly", "https://readonly.example/cb", "read", false)
+        .unwrap();
+
+    let path = format!(
+        "/id/oauth/authorize?client_id={}&redirect_uri={}&response_type=code&scope=write",
+        application.uid, "https://readonly.example/cb"
+    );
+    let response = request(&app, "GET", &path, "", "", &[]).await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(body_json(response).await["error"], "invalid_scope");
+}
+
+#[tokio::test]
+async fn confidential_client_must_authenticate_to_revoke() {
+    let fixture = fixture().await;
+    let app = app(&fixture);
+    let application = fixture
+        .state
+        .sqlite()
+        .create_oauth_application(
+            "Supermarket",
+            "https://supermarket.example/cb",
+            "read",
+            true,
+        )
+        .unwrap();
+
+    let body = format!(
+        "token=whatever&client_id={}&client_secret=wrong",
+        application.uid
+    );
+    let response = request(
+        &app,
+        "POST",
+        "/id/oauth/revoke",
+        &body,
+        "application/x-www-form-urlencoded",
+        &[],
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(body_json(response).await["error"], "invalid_client");
+
+    let body = format!(
+        "token=whatever&client_id={}&client_secret={}",
+        application.uid, application.secret
+    );
+    let response = request(
+        &app,
+        "POST",
+        "/id/oauth/revoke",
+        &body,
+        "application/x-www-form-urlencoded",
+        &[],
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+}
