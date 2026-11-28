@@ -260,9 +260,13 @@ fn value_matches(pattern: &str, candidate: &str, bare: bool, fuzzy: Option<&str>
         // Upstream evaluates bare terms against the whitespace-tokenized
         // `content` field. Match whole tokens only, so `bar` does not match
         // the `foo-bar` token (Chef's `foo* AND NOT bar` case).
-        candidate
+        let token_match = candidate
             .split_whitespace()
-            .any(|token| term_matches(pattern, token, fuzzy))
+            .any(|token| term_matches(pattern, token, fuzzy));
+        // A bare phrase spans several tokens, so comparing it against single
+        // tokens can never match; compare against the whole value as well.
+        token_match
+            || (pattern.chars().any(char::is_whitespace) && term_matches(pattern, candidate, fuzzy))
     } else {
         term_matches(pattern, candidate, fuzzy)
     }
@@ -943,6 +947,9 @@ mod tests {
             ("*:ubuntu", true),
             ("hello", true),
             ("apache", false),
+            // A bare phrase spans tokens and must still match.
+            ("\"hello world\"", true),
+            ("\"hello there\"", false),
         ];
 
         for (query, expected) in cases {

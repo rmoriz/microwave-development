@@ -626,7 +626,8 @@ fn validate_cookbook_versions(versions: &Map<String, Value>) -> Result<(), ApiEr
 }
 
 /// Upstream's `parse_constraint/1` requires exactly one space between an
-/// operator and the version, and a version with two or three numeric parts.
+/// operator and the version, and a version with one to three numeric parts
+/// (`parse_constraint` normalizes a single component to `X.0.0`).
 fn valid_constraint(value: &str) -> bool {
     // Upstream treats a version without an operator as an implied `=`.
     let version = ["<= ", ">= ", "~> ", "= ", "< ", "> "]
@@ -634,7 +635,7 @@ fn valid_constraint(value: &str) -> bool {
         .find_map(|operator| value.strip_prefix(operator))
         .unwrap_or(value);
     let parts: Vec<&str> = version.split('.').collect();
-    (2..=3).contains(&parts.len())
+    (1..=3).contains(&parts.len())
         && parts.iter().all(|part| {
             !part.is_empty()
                 && part.chars().all(|c| c.is_ascii_digit())
@@ -654,4 +655,19 @@ fn valid_name(value: &str) -> bool {
         && value
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+}
+
+#[cfg(test)]
+mod constraint_tests {
+    use super::valid_constraint;
+
+    #[test]
+    fn accepts_one_component_versions_like_upstream() {
+        for value in ["1", "= 1", "~> 1", ">= 1", "1.2", "1.2.3"] {
+            assert!(valid_constraint(value), "{value} should be valid");
+        }
+        for value in ["", "x", "1.2.3.4", "1..2", "-1"] {
+            assert!(!valid_constraint(value), "{value} should be rejected");
+        }
+    }
 }

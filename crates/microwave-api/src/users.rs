@@ -273,11 +273,12 @@ async fn update_user(
             ))
         }
     };
-    let external_auth = external_authentication_uid
-        .clone()
-        .flatten()
-        .or_else(|| current.external_authentication_uid.clone())
-        .is_some();
+    // A cleared UID must not fall back to the stored one: that would keep
+    // `external_auth` true and later accept a user with neither UID nor email.
+    let external_auth = match &external_authentication_uid {
+        Some(value) => value.is_some(),
+        None => current.external_authentication_uid.is_some(),
+    };
 
     let email = match optional_string(body, "email")? {
         Some(email) if !email.is_empty() => {

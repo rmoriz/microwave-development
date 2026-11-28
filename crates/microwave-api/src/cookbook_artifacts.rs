@@ -156,14 +156,17 @@ async fn put_artifact_version(
         .await
         .map_err(ApiError::from)?;
 
+    let uri = format!(
+        "{}/organizations/{}/cookbook_artifacts/{name}/{identifier}",
+        base_url(&headers, &state),
+        org.name
+    );
     Ok((
         StatusCode::CREATED,
-        location_headers(&format!(
-            "{}/organizations/{}/cookbook_artifacts/{name}/{identifier}",
-            base_url(&headers, &state),
-            org.name
-        ))?,
-        Json(body),
+        location_headers(&uri)?,
+        // Chef clients expect the created-resource envelope here, not an echo
+        // of the request body (upstream `create_from_json/5`).
+        Json(json!({ "uri": uri })),
     ))
 }
 
@@ -182,15 +185,18 @@ async fn delete_artifact_version(
         .ok_or_else(not_found)?;
     require_permission(&state, &auth, &artifact.authz_id, Permission::Delete).await?;
 
-    let (deleted, removed) = state
+    // Render before mutating: the manifest is already in hand, and a rendering
+    // failure must not turn a committed delete into a 5xx the client retries.
+    let mut manifest = render_manifest(&artifact.manifest, api_version, Some(&state), &org.id)?;
+    remove_json_class(&mut manifest);
+
+    let (_, removed) = state
         .store
         .delete_cookbook_artifact_version(&org.id, &name, &identifier)
         .await
         .map_err(ApiError::from)?;
     delete_blobs(&state, &org.id, &removed);
 
-    let mut manifest = render_manifest(&deleted.manifest, api_version, Some(&state), &org.id)?;
-    remove_json_class(&mut manifest);
     Ok(Json(manifest))
 }
 
