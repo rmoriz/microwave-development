@@ -161,7 +161,7 @@ struct Crawler {
     seen_acl_actor: HashSet<(String, String, String)>,
     seen_acl_group: HashSet<(String, String, String)>,
     seen_checksums: HashSet<(String, String)>,
-    seen_cookbook_versions: HashSet<(String, String)>,
+    seen_cookbook_versions: HashSet<(String, String, String)>,
     pending_acls: Vec<AclRequest>,
     bookshelf_dir: Option<PathBuf>,
     bookshelf: Option<LocalObjectStore>,
@@ -859,10 +859,10 @@ impl Crawler {
             }
 
             for (version, version_url) in cookbook_versions(&value) {
-                if !self
-                    .seen_cookbook_versions
-                    .insert((name.clone(), version.clone()))
-                {
+                // Rows, checksums and blobs are organization-scoped, so the
+                // same name/version in two orgs is two versions.
+                let key = (org.id.clone(), name.clone(), version.clone());
+                if self.seen_cookbook_versions.contains(&key) {
                     continue;
                 }
                 let version_path = version_url.unwrap_or_else(|| {
@@ -876,9 +876,11 @@ impl Crawler {
                 let version_url = self.fetcher.resolve(&version_path);
                 let Some((version_value, raw)) = self.fetcher.get_optional_raw(&version_url)?
                 else {
+                    // A transient 404 must not mark the version as imported.
                     continue;
                 };
                 self.push_cookbook_version(org, &name, cookbook_id, &version, &version_value, raw);
+                self.seen_cookbook_versions.insert(key);
             }
 
             self.queue_acl(
