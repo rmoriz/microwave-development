@@ -5,6 +5,7 @@ use super::{LimitPermit, Rejection, Scope};
 use crate::bookshelf::{authorized, TokenQuery};
 use crate::middleware::{is_static_asset_path, serves_landing_page};
 use crate::{AppState, Metrics};
+use axum::body::{Body, Bytes};
 use axum::extract::{Query, Request, State};
 use axum::http::{header::RETRY_AFTER, HeaderValue, StatusCode};
 use axum::middleware::Next;
@@ -210,8 +211,51 @@ pub async fn bookshelf_org_gate(
         }
     };
     let response = next.run(request).await;
-    drop(permit);
-    response
+    // The permit bounds time-to-last-byte, not time-to-first-byte: a streamed
+    // download must keep holding it until the body ends or is dropped.
+    hold_until_body_ends(response, vec![permit])
+}
+
+/// Keep admission permits alive for as long as the response body streams.
+///
+/// Axum drops the future returned by `next.run` as soon as the response head
+/// exists, so a plain `drop(permit)` after that call only bounds the handler,
+/// not the transfer.
+fn hold_until_body_ends(response: Response, permits: Vec<LimitPermit>) -> Response {
+    let (parts, body) = response.into_parts();
+    Response::from_parts(
+        parts,
+        Body::new(HeldBody {
+            inner: body,
+            _permits: permits,
+        }),
+    )
+}
+
+struct HeldBody {
+    inner: Body,
+    _permits: Vec<LimitPermit>,
+}
+
+impl http_body::Body for HeldBody {
+    type Data = Bytes;
+    type Error = axum::Error;
+
+    fn poll_frame(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Result<http_body::Frame<Self::Data>, Self::Error>>> {
+        let this = self.get_mut();
+        std::pin::Pin::new(&mut this.inner).poll_frame(cx)
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.inner.is_end_stream()
+    }
+
+    fn size_hint(&self) -> http_body::SizeHint {
+        self.inner.size_hint()
+    }
 }
 
 /// Global admission and the pre-auth source bucket.
@@ -257,7 +301,6 @@ pub async fn admission(
     };
 
     let response = next.run(request).await;
-    drop(source);
-    drop(global);
-    response
+    let permits = source.into_iter().chain(std::iter::once(global)).collect();
+    hold_until_body_ends(response, permits)
 }

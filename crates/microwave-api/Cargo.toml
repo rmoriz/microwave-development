@@ -22,6 +22,7 @@ microwave-objectstore = { path = "../microwave-objectstore" }
 microwave-oauth = { path = "../microwave-oauth" }
 microwave-store = { path = "../microwave-store" }
 http.workspace = true
+http-body.workspace = true
 rmcp.workspace = true
 reqwest.workspace = true
 schemars.workspace = true
