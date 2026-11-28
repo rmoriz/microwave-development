@@ -21,7 +21,7 @@ pub fn base_url(headers: &HeaderMap, state: &AppState) -> String {
                 .get("host")
                 .and_then(|value| value.to_str().ok())
                 .map(str::trim)
-                .filter(|value| !value.is_empty())
+                .and_then(valid_host)
         })
         .unwrap_or(state.config.server.bind.as_str());
     // A reverse proxy that terminates TLS advertises the original scheme.
@@ -65,13 +65,33 @@ fn valid_host(value: &str) -> Option<&str> {
 /// newly created (or renamed) resource. Handlers must keep their JSON body
 /// unchanged and only attach this header.
 pub fn location_headers(uri: &str) -> Result<HeaderMap, ApiError> {
-    // Resource names are not restricted to ASCII everywhere (data bag names
-    // accept Unicode alphanumerics), so permit obs-text bytes rather than
-    // failing the whole create with a 500.
-    let value = HeaderValue::from_bytes(uri.as_bytes()).map_err(|_| ApiError::internal())?;
+    // RFC 7231 defines `Location` as a URI-reference, i.e. ASCII. Data bag
+    // names may contain Unicode, so percent-encode anything outside the URI
+    // character set instead of emitting raw UTF-8 for strict clients.
+    let value =
+        HeaderValue::from_str(&encode_uri_reference(uri)).map_err(|_| ApiError::internal())?;
     let mut headers = HeaderMap::new();
     headers.insert(header::LOCATION, value);
     Ok(headers)
+}
+
+/// Percent-encode every byte a URI reference cannot carry unencoded.
+fn encode_uri_reference(uri: &str) -> String {
+    let mut encoded = String::with_capacity(uri.len());
+    for byte in uri.bytes() {
+        // `%` is kept so an already-encoded value is not double-encoded.
+        let allowed = byte.is_ascii_graphic()
+            && !matches!(
+                byte,
+                b'"' | b'<' | b'>' | b'\\' | b'^' | b'`' | b'{' | b'|' | b'}'
+            );
+        if allowed {
+            encoded.push(byte as char);
+        } else {
+            encoded.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    encoded
 }
 
 pub async fn container_authz(
@@ -254,5 +274,31 @@ mod tests {
             HeaderValue::from_static("chef.example.com"),
         );
         assert_eq!(base_url(&headers, &state(true)), "https://chef.example.com");
+    }
+}
+
+#[cfg(test)]
+mod header_tests {
+    use super::{encode_uri_reference, location_headers};
+
+    #[test]
+    fn location_percent_encodes_unicode_and_keeps_existing_escapes() {
+        let headers = location_headers("http://chef.example/data/ünicode%20name").unwrap();
+        assert_eq!(
+            headers.get("location").unwrap().to_str().unwrap(),
+            "http://chef.example/data/%C3%BCnicode%20name"
+        );
+    }
+
+    #[test]
+    fn ascii_paths_and_queries_are_unchanged() {
+        assert_eq!(
+            encode_uri_reference("http://chef.example/organizations/acme/nodes/web1"),
+            "http://chef.example/organizations/acme/nodes/web1"
+        );
+        assert_eq!(
+            encode_uri_reference("http://chef.example/a?b=c&d=e"),
+            "http://chef.example/a?b=c&d=e"
+        );
     }
 }
