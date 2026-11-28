@@ -117,7 +117,28 @@ fn rotate_group(store: &StoreHandle, group: &str, names: &[&str]) -> Result<(), 
         store_rotated_secret(store, group, name, &generated_value(group, name))?;
     }
 
+    // The per-org names are not in the static table.
+    for name in dynamic_names(store, group)? {
+        store_rotated_secret(store, group, &name, &generated_value(group, &name))?;
+    }
+
     Ok(())
+}
+
+/// Per-organization credential names for a group, read from the org table.
+fn dynamic_names(store: &StoreHandle, group: &str) -> Result<Vec<String>, CtlError> {
+    if !matches!(group, "object_store" | "mcp") {
+        return Ok(Vec::new());
+    }
+    let organizations: Vec<String> = store
+        .run(store.store().list_orgs())?
+        .into_iter()
+        .map(|organization| organization.name)
+        .collect();
+    Ok(crate::secrets::dynamic_credential_names(
+        group,
+        &organizations,
+    ))
 }
 
 /// Return the credential names for a known service group.

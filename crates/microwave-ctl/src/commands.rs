@@ -1,6 +1,6 @@
 use crate::{
     context::{Context, StoreHandle},
-    secrets::KNOWN_CREDENTIALS,
+    secrets::{dynamic_credential_names, KNOWN_CREDENTIALS},
     CtlError,
 };
 use microwave_authz::create_organization;
@@ -433,9 +433,10 @@ fn print_tenant_guidance(organization: &str, issues: &[TenantIssue]) {
         eprintln!("Set the missing credentials:");
         eprintln!();
         for field in missing_fields {
+            // The store and `validate_credential` know the underscore form;
+            // the printed remediation must use the same name.
             eprintln!(
-                "  microwave-ctl set-secret {OBJECT_STORE_SECRET_GROUP} {organization}.{field} <{}>",
-                field.replace('_', "-")
+                "  microwave-ctl set-secret {OBJECT_STORE_SECRET_GROUP} {organization}.{field} <value>"
             );
         }
         eprintln!();
@@ -803,11 +804,20 @@ pub(crate) fn find_org(store: &StoreHandle, name: &str) -> Result<Org, CtlError>
 /// set are printed.
 pub fn show_service_credentials(context: &Context) -> Result<(), CtlError> {
     let store = context.open_metadata_store()?;
+    let organizations: Vec<String> = store
+        .run(store.store().list_orgs())?
+        .into_iter()
+        .map(|organization| organization.name)
+        .collect();
     let mut printed = false;
     for &(group, names) in KNOWN_CREDENTIALS {
         let mut values = Vec::new();
-        for &name in names {
-            if let Some(value) = store.run(store.store().get_secret(group, name))? {
+        for name in names
+            .iter()
+            .map(|name| name.to_string())
+            .chain(dynamic_credential_names(group, &organizations))
+        {
+            if let Some(value) = store.run(store.store().get_secret(group, &name))? {
                 values.push((name, value));
             }
         }

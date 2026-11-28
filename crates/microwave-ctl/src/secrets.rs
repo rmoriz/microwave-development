@@ -60,6 +60,27 @@ pub(crate) const EXTRA_CREDENTIALS: &[(&str, &[&str])] = &[(
     &[WEBUI_PRIVATE_KEY_NAME, WEBUI_PUBLIC_KEY_NAME],
 )];
 
+/// Per-organization credential names that are not fixed in
+/// `KNOWN_CREDENTIALS`.
+///
+/// `object_store` holds the per-org S3 key pair and `mcp` the per-org bearer
+/// token, both named after the organization.
+pub(crate) fn dynamic_credential_names(group: &str, organizations: &[String]) -> Vec<String> {
+    match group {
+        "object_store" => organizations
+            .iter()
+            .flat_map(|organization| {
+                [
+                    format!("{organization}.access_key"),
+                    format!("{organization}.secret_key"),
+                ]
+            })
+            .collect(),
+        "mcp" => organizations.to_vec(),
+        _ => Vec::new(),
+    }
+}
+
 /// Store a secret. The value is never echoed back to the terminal.
 pub fn set_secret(context: &Context, group: &str, name: &str, value: &str) -> Result<(), CtlError> {
     validate_credential(group, name)?;
@@ -263,6 +284,25 @@ mod tests {
     use crate::context::Context;
     use microwave_store::{SecretsRepository, SqliteStore, StoreError};
     use std::path::Path;
+
+    #[test]
+    fn dynamic_names_cover_per_org_credentials() {
+        let organizations = vec!["acme".to_string(), "beta".to_string()];
+        assert_eq!(
+            super::dynamic_credential_names("mcp", &organizations),
+            vec!["acme", "beta"]
+        );
+        assert_eq!(
+            super::dynamic_credential_names("object_store", &organizations),
+            vec![
+                "acme.access_key",
+                "acme.secret_key",
+                "beta.access_key",
+                "beta.secret_key"
+            ]
+        );
+        assert!(super::dynamic_credential_names("otel", &organizations).is_empty());
+    }
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     /// Delegates to a real store but fails the second `set_secret` call, which
