@@ -39,7 +39,9 @@ impl SharedTarget {
     fn new(config: &ObjectStoreConfig) -> Result<Self, ObjectStoreError> {
         Ok(Self {
             endpoint: required(config.endpoint.as_ref(), "object_store.endpoint")?,
-            region: config.region.clone(),
+            // The region reaches the SigV4 credential scope verbatim, so a
+            // padded value would break every signature.
+            region: config.region.trim().to_string(),
             access_key: required(config.access_key.as_ref(), "object_store.access_key")?,
             secret_key: required(config.secret_key.as_ref(), "object_store.secret_key")?,
             path_style: config.path_style,
@@ -68,25 +70,34 @@ impl SharedTarget {
         path_style: Option<bool>,
         credentials: Option<&OrgCredentials>,
     ) -> Result<S3ObjectStore, ObjectStoreError> {
-        let access_key = credentials
-            .map(|credentials| credentials.access_key.trim())
-            .filter(|key| !key.is_empty())
-            .map(str::to_string)
-            .unwrap_or_else(|| self.access_key.clone());
-        let secret_key = credentials
-            .map(|credentials| credentials.secret_key.trim())
-            .filter(|key| !key.is_empty())
-            .map(str::to_string)
-            .unwrap_or_else(|| self.secret_key.clone());
+        // A per-organization credential pair is only usable as a whole: mixing
+        // one half with the shared half signs for the wrong tenant. If either
+        // half is blank, both fall back to the shared credentials.
+        let (access_key, secret_key) = match credentials {
+            Some(credentials) => {
+                let access_key = credentials.access_key.trim();
+                let secret_key = credentials.secret_key.trim();
+                if access_key.is_empty() || secret_key.is_empty() {
+                    (self.access_key.clone(), self.secret_key.clone())
+                } else {
+                    (access_key.to_string(), secret_key.to_string())
+                }
+            }
+            None => (self.access_key.clone(), self.secret_key.clone()),
+        };
         // Validation only sees the trimmed endpoint, so trim here too: a
         // padded value would otherwise reach the request URL unchanged.
         let endpoint = endpoint
             .map(|endpoint| endpoint.trim())
             .filter(|endpoint| !endpoint.is_empty());
+        // The region is written into the SigV4 credential scope verbatim.
+        let region = region
+            .map(|region| region.trim())
+            .filter(|region| !region.is_empty());
         let mut config = S3Config::new(
             endpoint.map_or(self.endpoint.as_str(), |endpoint| endpoint),
             bucket,
-            region.map_or(self.region.as_str(), String::as_str),
+            region.unwrap_or(self.region.as_str()),
             access_key,
             secret_key,
         );
