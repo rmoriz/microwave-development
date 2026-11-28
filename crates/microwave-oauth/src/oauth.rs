@@ -206,10 +206,13 @@ pub async fn token(
                     "authorization code belongs to another client",
                 ));
             }
-            if let Some(redirect_uri) = params.get("redirect_uri") {
-                if redirect_uri != grant.redirect_uri {
-                    return Err(OAuthError::invalid_grant("redirect_uri does not match"));
-                }
+            // RFC 6749 4.1.3: the redirect URI is mandatory here because it
+            // was present in the authorization request where it got bound.
+            let redirect_uri = params
+                .get("redirect_uri")
+                .ok_or_else(|| OAuthError::invalid_request("redirect_uri is required"))?;
+            if redirect_uri != grant.redirect_uri {
+                return Err(OAuthError::invalid_grant("redirect_uri does not match"));
             }
             // The conditional update is the exchange: exactly one caller can
             // consume the code, even under concurrent requests.

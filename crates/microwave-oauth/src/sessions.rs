@@ -149,6 +149,9 @@ pub async fn create_session(
     let location = params
         .get("return_to")
         .or_else(|| query.get("return_to").cloned())
+        // Browsers treat `\` like `/` for special schemes, so `/\evil.com`
+        // passes a single-slash check and then becomes protocol-relative.
+        .map(|value| value.replace('\\', "/"))
         .filter(|value| value.starts_with('/') && !value.starts_with("//"))
         .unwrap_or_else(|| "/id/oauth/authorized_applications".to_string());
     let mut response = redirect(&location);

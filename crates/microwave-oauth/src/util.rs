@@ -231,7 +231,10 @@ pub fn secure_cookies(state: &crate::state::OAuthState, headers: &HeaderMap) -> 
         || headers
             .get("x-forwarded-proto")
             .and_then(|value| value.to_str().ok())
-            .is_some_and(|value| value.eq_ignore_ascii_case("https"))
+            // Proxies commonly append to the chain (`https, http`); the first
+            // hop is the one the client used.
+            .and_then(|value| value.split(',').next())
+            .is_some_and(|value| value.trim().eq_ignore_ascii_case("https"))
 }
 
 pub fn redirect(location: &str) -> Response {

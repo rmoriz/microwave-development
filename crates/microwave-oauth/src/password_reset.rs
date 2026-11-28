@@ -183,14 +183,8 @@ async fn apply_update(
     let token = params
         .get("token")
         .ok_or_else(|| OAuthError::invalid_request("token is required"))?;
-    let ttl_seconds = state.config.auth.password_reset_ttl_seconds as i64;
-    let Some(username) = state
-        .store
-        .consume_password_reset_token(&token, ttl_seconds)
-        .await?
-    else {
-        return Err(OAuthError::forbidden("reset token is invalid or expired"));
-    };
+    // Validate the local form fields before consuming the single-use token, so
+    // a typo does not burn the link and force a new reset email.
     let password = params.get("password").unwrap_or_default();
     let confirmation = params.get("password_confirmation").unwrap_or_default();
     if password.is_empty() {
@@ -207,6 +201,15 @@ async fn apply_update(
             "passwords do not match",
         ));
     }
+
+    let ttl_seconds = state.config.auth.password_reset_ttl_seconds as i64;
+    let Some(username) = state
+        .store
+        .consume_password_reset_token(&token, ttl_seconds)
+        .await?
+    else {
+        return Err(OAuthError::forbidden("reset token is invalid or expired"));
+    };
 
     let hash = hash_password(&password)
         .map_err(|_| OAuthError::invalid_request("password must not be empty"))?;
