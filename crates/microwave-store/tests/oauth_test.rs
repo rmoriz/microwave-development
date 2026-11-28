@@ -145,16 +145,26 @@ fn issues_access_and_refresh_tokens() {
         .unwrap()
         .revoked_at
         .is_some());
+    // The paired refresh token dies with the access token.
+    assert!(store
+        .find_oauth_access_token_by_refresh(&refresh_token)
+        .unwrap()
+        .is_none());
 
     let second = store
         .create_oauth_access_token(&user_id, application_id, "read", Some(7200), false)
         .unwrap();
     assert!(second.refresh_token.is_none());
+
+    let third = store
+        .create_oauth_access_token(&user_id, application_id, "read", Some(7200), true)
+        .unwrap();
+    let third_refresh = third.refresh_token.clone().unwrap();
     store
-        .revoke_oauth_access_token_by_refresh(&refresh_token)
+        .revoke_oauth_access_token_by_refresh(&third_refresh)
         .unwrap();
     assert!(store
-        .find_oauth_access_token_by_refresh(&refresh_token)
+        .find_oauth_access_token_by_refresh(&third_refresh)
         .unwrap()
         .unwrap()
         .revoked_at

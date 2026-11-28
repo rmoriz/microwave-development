@@ -1979,6 +1979,23 @@ fn import_all(
         )?;
     }
 
+    // A redacted export carries `secret = ""`. Importing it into an empty
+    // target leaves the application unable to authenticate, while an update of
+    // an existing row keeps its secret. Report the post-import state instead of
+    // leaving the operator with a silently dead client.
+    let blank_secrets: i64 = transaction.query_row(
+        "SELECT COUNT(*) FROM oauth_applications WHERE confidential = 1 AND secret = ''",
+        [],
+        |row| row.get(0),
+    )?;
+    if blank_secrets > 0 {
+        tracing::warn!(
+            applications = blank_secrets,
+            "imported confidential OAuth applications without a client secret; export with \
+             secrets or re-register these applications before their clients can authenticate"
+        );
+    }
+
     for row in &snapshot.oauth_access_grants {
         transaction.execute(
             "INSERT INTO oauth_access_grants
