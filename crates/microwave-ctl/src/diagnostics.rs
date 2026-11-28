@@ -124,7 +124,11 @@ fn collect_config(context: &Context) -> Collected {
     match config.search.backend {
         SearchBackend::Embedded => checks.push("search embedded".to_string()),
         backend => match non_empty(config.search.url.as_deref()) {
-            Some(url) => checks.push(format!("search {} {url}", search_backend_name(backend))),
+            Some(url) => checks.push(format!(
+                "search {} {}",
+                search_backend_name(backend),
+                microwave_config::redact_url_credentials(url)
+            )),
             None => problems.push(format!(
                 "search.url is required for the {} backend",
                 search_backend_name(backend)
@@ -335,7 +339,7 @@ fn collect_config(context: &Context) -> Collected {
 
     if config.mail.is_enabled() {
         match SmtpMailer::validate_mail_config(&config.mail) {
-            Ok(()) => checks.push("mail smtp".to_string()),
+            Ok(_) => checks.push("mail smtp".to_string()),
             Err(error) => problems.push(format!("mail configuration: {error}")),
         }
     }
