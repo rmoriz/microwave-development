@@ -550,7 +550,13 @@ fn api_message(status: u16, body: &str) -> String {
     }
     let mut message = body.replace(['\n', '\r'], " ");
     if message.len() > 500 {
-        message.truncate(500);
+        // Server errors are often localized, so a fixed byte offset can split a
+        // multi-byte character and `truncate` would panic.
+        let mut end = 500;
+        while end > 0 && !message.is_char_boundary(end) {
+            end -= 1;
+        }
+        message.truncate(end);
         message.push_str("...");
     }
     message
