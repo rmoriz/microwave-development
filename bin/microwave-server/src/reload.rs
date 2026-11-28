@@ -15,6 +15,7 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
+use uuid::Uuid;
 
 /// What asked for the reload. Only used for logging and the status line.
 ///
@@ -127,19 +128,25 @@ impl Reloader {
             Ok(()) => ("ok", None),
             Err(error) => ("rejected", Some(error.to_string())),
         };
-        if let Err(error) = self.write_status(
+        let wrote_status = match self.write_status(
             echo.as_deref(),
             &trigger.to_string(),
             outcome,
             message.as_deref(),
         ) {
-            tracing::error!(%error, "failed to write the object store reload status");
-        }
+            Ok(()) => true,
+            Err(error) => {
+                tracing::error!(%error, "failed to write the object store reload status");
+                false
+            }
+        };
         // Compare-and-delete: a request file rewritten meanwhile stays for the
-        // queued reload. A read token is consumed even on rejection so the ctl
-        // never reads a stale answer from a later request.
-        if let Some(token) = taken {
-            consume_token(&self.request_path(), &token);
+        // queued reload. Only consume once an answer was published; otherwise
+        // the ctl would wait for a token that no longer exists anywhere.
+        if wrote_status {
+            if let Some(token) = taken {
+                consume_token(&self.request_path(), &token);
+            }
         }
 
         match result {
@@ -181,12 +188,13 @@ impl Reloader {
         let quotas = crate::quotas::resolve(&config, self.store.as_ref())
             .await
             .map_err(rejected)?;
-        self.router.install(snapshot);
+        // Every supporting handle first, then the router: the new snapshot
+        // signs local bookshelf URLs with `secret` and enforces `quotas`, so it
+        // must not go live before both are in place.
         self.quotas_config.store(Arc::new(config.quotas.clone()));
         self.store.set_quotas(quotas);
-        // Only meaningful for the local backend, where the verifier shares the
-        // key with the store we just installed.
         self.local_secret.store(Arc::new(secret));
+        self.router.install(snapshot);
         Ok(())
     }
 
@@ -319,16 +327,24 @@ fn take_token(path: &Path) -> Option<String> {
 /// A token written while the reload was running stays in place for the queued
 /// reload instead of being answered by the wrong status.
 fn consume_token(path: &Path, token: &str) {
-    let still = std::fs::read_to_string(path).ok();
-    if still.as_deref().map(str::trim) != Some(token) {
+    // Claim the file atomically: a plain read-then-remove can delete a newer
+    // token `microwave-ctl` wrote between the two calls.
+    let claimed = path.with_extension(format!("claimed-{}", Uuid::new_v4().simple()));
+    if let Err(error) = std::fs::rename(path, &claimed) {
+        if error.kind() != std::io::ErrorKind::NotFound {
+            tracing::warn!(%error, "failed to claim the object store reload request");
+        }
         return;
     }
-    match std::fs::remove_file(path) {
-        Ok(()) => {}
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-        Err(error) => {
-            tracing::warn!(%error, "failed to remove the object store reload request")
-        }
+    let contents = std::fs::read_to_string(&claimed).unwrap_or_default();
+    if contents.trim() == token {
+        let _ = std::fs::remove_file(&claimed);
+        return;
+    }
+    // A newer request arrived in the window: put it back for the queued reload.
+    if let Err(error) = std::fs::rename(&claimed, path) {
+        tracing::warn!(%error, "failed to restore the queued object store reload request");
+        let _ = std::fs::remove_file(&claimed);
     }
 }
 
