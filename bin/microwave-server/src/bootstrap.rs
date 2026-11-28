@@ -36,11 +36,23 @@ pub async fn ensure_superuser(
         None => {
             if !store.list_users().await?.is_empty() {
                 return Err(format!(
-                    "configured superuser {superuser:?} does not exist; create it with                      `microwave-ctl user-create {superuser}` or change auth.superuser_name"
+                    "configured superuser {superuser:?} does not exist; create it with \
+                     `microwave-ctl user-create {superuser}` or change auth.superuser_name"
                 )
                 .into());
             }
-            let password = format!("mw-{}", Uuid::new_v4().simple());
+            // The file is the only record of the generated password, so it is
+            // written before the account exists. Reusing an existing file also
+            // keeps a retry after a failed create on the same password.
+            let password_path = data_dir.join(format!("{superuser}.password"));
+            let password = match std::fs::read_to_string(&password_path) {
+                Ok(existing) if !existing.trim().is_empty() => existing.trim().to_string(),
+                _ => {
+                    let password = format!("mw-{}", Uuid::new_v4().simple());
+                    write_private_file(&password_path, &password)?;
+                    password
+                }
+            };
             let hash = hash_password(&password)?;
             let created = store
                 .create_user(
@@ -53,10 +65,7 @@ pub async fn ensure_superuser(
                 )
                 .await;
             match created {
-                Ok(user) => {
-                    write_private_file(&data_dir.join(format!("{superuser}.password")), &password)?;
-                    user
-                }
+                Ok(user) => user,
                 Err(StoreError::Conflict(_)) => store
                     .find_user(&superuser)
                     .await?
@@ -68,15 +77,47 @@ pub async fn ensure_superuser(
 
     let keys = store.find_actor_keys(&user.id, ActorType::User).await?;
     if keys.is_empty() {
-        let (private_key, public_key) = generate_rsa_keypair()?;
+        // A committed public key without a materialized private half can never
+        // be recovered, so the file is written before the row. An existing file
+        // wins: its public half is what gets registered, keeping the two in
+        // sync after a failed earlier start or a concurrent replica.
+        let key_path = data_dir.join(format!("{superuser}.pem"));
+        let (private_key, wrote_file) = match std::fs::read_to_string(&key_path) {
+            Ok(existing) if !existing.trim().is_empty() => (existing, false),
+            _ => {
+                let (private_key, _public_key) = generate_rsa_keypair()?;
+                write_private_file(&key_path, &private_key)?;
+                (private_key, true)
+            }
+        };
+        let public_key = public_key_pem_from_private(&private_key)?;
         match store
             .add_actor_key(&user.id, ActorType::User, "default", &public_key)
             .await
         {
-            Ok(()) => write_private_file(&data_dir.join(format!("{superuser}.pem")), &private_key)?,
+            Ok(()) => {}
             // Another replica already created the default key.
-            Err(StoreError::Conflict(_)) => {}
-            Err(error) => return Err(error.into()),
+            Err(StoreError::Conflict(_)) => {
+                let stored = store.find_actor_keys(&user.id, ActorType::User).await?;
+                if !stored
+                    .iter()
+                    .any(|key| key.public_key.trim() == public_key.trim())
+                {
+                    tracing::warn!(
+                        path = %key_path.display(),
+                        "another replica registered a different default key; the materialized \
+                         private key does not belong to it"
+                    );
+                }
+            }
+            Err(error) => {
+                // Only drop material we wrote ourselves; an operator-supplied
+                // file must survive a store failure.
+                if wrote_file {
+                    let _ = std::fs::remove_file(&key_path);
+                }
+                return Err(error.into());
+            }
         }
     }
 
@@ -185,8 +226,15 @@ fn write_materialized_file(path: &Path, contents: &str, mode: u32) -> Result<(),
     }
     let mut file = options.open(&temp)?;
     use std::io::Write;
-    file.write_all(contents.as_bytes())?;
-    file.sync_all()?;
+    let written = (|| -> std::io::Result<()> {
+        file.write_all(contents.as_bytes())?;
+        file.sync_all()
+    })();
+    if let Err(error) = written {
+        drop(file);
+        let _ = std::fs::remove_file(&temp);
+        return Err(error);
+    }
     drop(file);
     // The creation-time mode above is masked by the process umask, and the
     // shipped units set `UMask=0077`. Set the exact mode before publishing the
@@ -194,9 +242,21 @@ fn write_materialized_file(path: &Path, contents: &str, mode: u32) -> Result<(),
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(&temp, std::fs::Permissions::from_mode(mode))?;
+        if let Err(error) = std::fs::set_permissions(&temp, std::fs::Permissions::from_mode(mode)) {
+            let _ = std::fs::remove_file(&temp);
+            return Err(error);
+        }
     }
-    std::fs::rename(&temp, path)?;
+    if let Err(error) = std::fs::rename(&temp, path) {
+        let _ = std::fs::remove_file(&temp);
+        return Err(error);
+    }
+    // Fsync the directory so the rename itself survives a crash, not only the
+    // file contents that were synced above.
+    #[cfg(unix)]
+    if let Ok(directory) = std::fs::File::open(parent) {
+        let _ = directory.sync_all();
+    }
     Ok(())
 }
 
@@ -388,7 +448,15 @@ pub async fn ensure_object_store_secret(
                 &candidate,
             )
             .await?;
-        candidate
+        // Another replica may heal the same row concurrently. The stored value
+        // is authoritative, so read it back instead of assuming ours won.
+        match store
+            .get_secret(OBJECT_STORE_SECRET_GROUP, OBJECT_STORE_SECRET_NAME)
+            .await?
+        {
+            Some(stored) if !stored.trim().is_empty() => stored,
+            _ => return Err("object-store secret disappeared after healing".into()),
+        }
     } else {
         if secret != candidate {
             tracing::info!(
@@ -922,6 +990,51 @@ mod superuser_tests {
             .unwrap_err()
             .to_string();
         assert!(error.contains("configured superuser"), "{error}");
+    }
+
+    #[tokio::test]
+    async fn reuses_a_materialized_private_key_instead_of_orphaning_it() {
+        let data_dir = tempfile::tempdir().unwrap();
+        let config = test_config(&data_dir, "root");
+        let store = SqliteStore::open_in_memory().unwrap();
+        let (private_key, public_key) = generate_rsa_keypair().unwrap();
+        std::fs::write(data_dir.path().join("root.pem"), &private_key).unwrap();
+
+        ensure_superuser(&store, &config).await.unwrap();
+
+        let user = store.find_user("root").unwrap().unwrap();
+        let keys = store.find_actor_keys(&user.id, ActorType::User).unwrap();
+        assert_eq!(keys.len(), 1);
+        assert_eq!(keys[0].public_key.trim(), public_key.trim());
+        assert_eq!(
+            std::fs::read_to_string(data_dir.path().join("root.pem")).unwrap(),
+            private_key
+        );
+    }
+
+    #[tokio::test]
+    async fn reuses_the_materialized_password_when_creating_the_superuser() {
+        let data_dir = tempfile::tempdir().unwrap();
+        let config = test_config(&data_dir, "root");
+        let store = SqliteStore::open_in_memory().unwrap();
+        std::fs::write(data_dir.path().join("root.password"), "preset-password").unwrap();
+
+        ensure_superuser(&store, &config).await.unwrap();
+
+        let user = store.find_user("root").unwrap().unwrap();
+        let stored = microwave_crypto::PasswordHash {
+            hash: user.password_hash.clone(),
+            salt: user.password_salt.clone(),
+            hash_type: user.hash_type.clone(),
+        };
+        assert!(microwave_crypto::verify_password(
+            "preset-password",
+            &stored
+        ));
+        assert_eq!(
+            std::fs::read_to_string(data_dir.path().join("root.password")).unwrap(),
+            "preset-password"
+        );
     }
 }
 
