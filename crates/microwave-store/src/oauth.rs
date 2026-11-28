@@ -408,8 +408,11 @@ impl SqliteStore {
 
     pub fn revoke_oauth_access_token(&self, token: &str) -> Result<(), StoreError> {
         let connection = self.connection();
+        // The refresh token issued by the same grant dies with the access
+        // token; otherwise a revoked token can still be rotated.
         connection.execute(
-            "UPDATE oauth_access_tokens SET revoked_at = COALESCE(revoked_at, ?2)
+            "UPDATE oauth_access_tokens SET revoked_at = COALESCE(revoked_at, ?2),
+                    refresh_token = NULL
              WHERE token = ?1",
             params![token, now()],
         )?;

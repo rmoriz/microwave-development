@@ -453,7 +453,8 @@ impl OAuthRepository for PostgresStore {
 
     async fn revoke_oauth_access_token(&self, token: &str) -> Result<(), StoreError> {
         sqlx::query(
-            "UPDATE oauth_access_tokens SET revoked_at = COALESCE(revoked_at, $2)
+            "UPDATE oauth_access_tokens SET revoked_at = COALESCE(revoked_at, $2),
+                    refresh_token = NULL
              WHERE token = $1",
         )
         .bind(token)

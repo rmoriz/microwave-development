@@ -2641,6 +2641,18 @@ mod suite {
             .expect("token still exists")
             .revoked_at
             .is_some());
+        // Revoking the access token also invalidates the refresh token of the
+        // same grant, so it cannot be rotated into a fresh pair.
+        assert!(store
+            .find_oauth_access_token_by_refresh(&refresh)
+            .await
+            .expect("find revoked refresh token")
+            .is_none());
+        assert!(store
+            .rotate_oauth_access_token(&refresh, Some(3600))
+            .await
+            .expect("rotate revoked refresh token")
+            .is_none());
 
         let second = store
             .create_oauth_access_token(&owner.id, app.id, "read", None, false)
@@ -2648,12 +2660,19 @@ mod suite {
             .expect("create token without refresh");
         assert!(second.refresh_token.is_none());
         assert!(second.expires_in.is_none());
+
+        // Revoking by refresh token still marks the row.
+        let third = store
+            .create_oauth_access_token(&owner.id, app.id, "read", Some(3600), true)
+            .await
+            .expect("create token for refresh revocation");
+        let third_refresh = third.refresh_token.clone().expect("refresh token");
         store
-            .revoke_oauth_access_token_by_refresh(&refresh)
+            .revoke_oauth_access_token_by_refresh(&third_refresh)
             .await
             .expect("revoke token by refresh");
         assert!(store
-            .find_oauth_access_token_by_refresh(&refresh)
+            .find_oauth_access_token_by_refresh(&third_refresh)
             .await
             .expect("find token revoked by refresh")
             .expect("token still exists")
