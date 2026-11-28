@@ -23,7 +23,7 @@ macro_rules! histogram_series {
         $(#[$meta:meta])*
         $name:ident {
             $($field:ident : $ty:ty),+ $(,)?
-        } collapsed: $collapsed:ident with $overflow:expr
+        } collapsed: $($collapsed:ident with $overflow:expr),+ $(,)?
     ) => {
         $(#[$meta])*
         #[derive(Debug, Clone)]
@@ -69,7 +69,7 @@ macro_rules! histogram_series {
         impl HistogramKey for $name {
             fn collapsed(&self) -> Self {
                 Self {
-                    $collapsed: $overflow.to_string(),
+                    $($collapsed: $overflow.to_string(),)+
                     ..self.clone()
                 }
             }
@@ -82,7 +82,7 @@ macro_rules! counter_series {
         $(#[$meta:meta])*
         $name:ident {
             $($field:ident : $ty:ty),+ $(,)?
-        } collapsed: $collapsed:ident with $overflow:expr
+        } collapsed: $($collapsed:ident with $overflow:expr),+ $(,)?
     ) => {
         $(#[$meta])*
         #[derive(Debug, Clone)]
@@ -108,7 +108,7 @@ macro_rules! counter_series {
         impl HistogramKey for $name {
             fn collapsed(&self) -> Self {
                 Self {
-                    $collapsed: $overflow.to_string(),
+                    $($collapsed: $overflow.to_string(),)+
                     ..self.clone()
                 }
             }
@@ -124,7 +124,7 @@ histogram_series! {
         method: String,
         org: String,
         status: u16,
-    } collapsed: route with OVERFLOW_ROUTE
+    } collapsed: route with OVERFLOW_ROUTE, org with OVERFLOW_LABEL
 }
 
 histogram_series! {
@@ -133,7 +133,7 @@ histogram_series! {
         tool: String,
         org: String,
         outcome: String,
-    } collapsed: tool with OVERFLOW_LABEL
+    } collapsed: tool with OVERFLOW_LABEL, org with OVERFLOW_LABEL
 }
 
 histogram_series! {
@@ -177,7 +177,7 @@ counter_series! {
         scope: String,
         org: String,
         outcome: String,
-    } collapsed: scope with OVERFLOW_LABEL
+    } collapsed: scope with OVERFLOW_LABEL, org with OVERFLOW_LABEL
 }
 
 /// Keygen cache gauges, mirroring `microwave_crypto::KeygenStatus`.
@@ -776,6 +776,27 @@ mod tests {
         let series = metrics.http_series();
         assert!(series.len() <= REQUEST_SERIES_LIMIT + 1);
         assert!(series.iter().any(|entry| entry.route == OVERFLOW_ROUTE));
+    }
+
+    #[test]
+    fn collapses_unbounded_org_labels_at_the_cap() {
+        let metrics = Metrics::new();
+        for index in 0..=REQUEST_SERIES_LIMIT {
+            metrics.record_http(
+                "/organizations/:org/nodes",
+                "GET",
+                &format!("org{index}"),
+                200,
+                Duration::from_millis(1),
+            );
+        }
+        let series = metrics.http_series();
+        // The fresh org must not create a new series once route is collapsed:
+        // the org label is unbounded and has to collapse with it.
+        assert!(series.len() <= REQUEST_SERIES_LIMIT + 1, "{}", series.len());
+        assert!(series
+            .iter()
+            .any(|entry| entry.org == OVERFLOW_LABEL && entry.route == OVERFLOW_ROUTE));
     }
 
     #[test]
