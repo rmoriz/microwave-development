@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 use thiserror::Error;
 
 /// Top-level configuration for Microwave Server.
-#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+#[derive(Clone, Default, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct Config {
     pub server: ServerConfig,
@@ -32,10 +32,53 @@ pub struct Config {
 impl Config {
     /// Parse configuration from a TOML string.
     pub fn from_toml_str(input: &str) -> Result<Self, ConfigError> {
-        let mut config: Self = toml::from_str(input).map_err(ConfigError::Parse)?;
-        config.mcp.clamp_bounds();
+        let config = Self::parse_toml(input)?;
         config.validate()?;
         Ok(config)
+    }
+
+    /// Parse without validating.
+    ///
+    /// [`Config::load`] uses this so an environment override can complete a
+    /// file that is only valid once the override is applied; the merged result
+    /// is validated once at the end.
+    fn parse_toml(input: &str) -> Result<Self, ConfigError> {
+        let mut config: Self = toml::from_str(input).map_err(ConfigError::Parse)?;
+        config.mcp.clamp_bounds();
+        Ok(config)
+    }
+
+    /// Replace every credential with a fixed marker, in place.
+    ///
+    /// Used before printing or logging a configuration. The output keeps the
+    /// field names and the presence of a secret, never its value.
+    pub fn redact_secrets(&mut self) {
+        self.database.url = self.database.url.as_deref().map(redact_url_credentials);
+        self.search.url = self.search.url.as_deref().map(redact_url_credentials);
+        self.data_collector.token = masked(&self.data_collector.token);
+        self.stats.password = masked(&self.stats.password);
+        self.mail.password = masked(&self.mail.password);
+        self.compliance_proxy.token = masked(&self.compliance_proxy.token);
+        self.compliance_proxy.url = self
+            .compliance_proxy
+            .url
+            .as_deref()
+            .map(redact_url_credentials);
+        self.object_store.secret = masked(&self.object_store.secret);
+        self.object_store.access_key = masked(&self.object_store.access_key);
+        self.object_store.secret_key = masked(&self.object_store.secret_key);
+        for organization in self.mcp.organizations.values_mut() {
+            organization.token = masked(&organization.token);
+        }
+        self.otel.headers = self
+            .otel
+            .headers
+            .iter()
+            .map(|header| match header.split_once(':') {
+                Some((name, _)) => format!("{name}: ***"),
+                None => header.clone(),
+            })
+            .collect();
     }
 
     /// Validate cross-field bounds that TOML types alone cannot express.
@@ -235,7 +278,9 @@ impl Config {
                     path: path.display().to_string(),
                     source,
                 })?;
-                Self::from_toml_str(&input)?
+                // Deliberately unvalidated: `MW_*` overrides below may supply
+                // the values the file is missing (for example mail.host).
+                Self::parse_toml(&input)?
             }
             None => Self::default(),
         };
@@ -2344,4 +2389,155 @@ pub enum ConfigError {
     Parse(#[from] toml::de::Error),
     #[error("invalid value for {key}: {value}")]
     InvalidValue { key: String, value: String },
+}
+
+/// Replace a present secret with a fixed marker, keeping `None` as `None`.
+fn masked(secret: &Option<String>) -> Option<String> {
+    secret.as_ref().map(|_| "***".to_string())
+}
+
+/// Hide the userinfo password and secret-bearing query parameters of a URL.
+///
+/// A URL that cannot be parsed falls back to masking the userinfo by hand, so
+/// a malformed value never prints its credentials.
+pub fn redact_url_credentials(url: &str) -> String {
+    let Ok(mut parsed) = url::Url::parse(url) else {
+        return redact_url_userinfo(url);
+    };
+    if parsed.password().is_some() {
+        let _ = parsed.set_password(Some("***"));
+    }
+    if parsed.query().is_some() {
+        let mut query = url::form_urlencoded::Serializer::new(String::new());
+        for (key, value) in parsed.query_pairs() {
+            if is_secret_query_key(&key) {
+                query.append_pair(&key, "***");
+            } else {
+                query.append_pair(&key, &value);
+            }
+        }
+        parsed.set_query(Some(&query.finish()));
+    }
+    parsed.to_string()
+}
+
+/// Query parameters that carry a credential, including libpq `options`, which
+/// can embed `password=` itself.
+fn is_secret_query_key(key: &str) -> bool {
+    matches!(
+        key.to_ascii_lowercase().as_str(),
+        "password"
+            | "sslpassword"
+            | "passwd"
+            | "pwd"
+            | "secret"
+            | "token"
+            | "api_key"
+            | "apikey"
+            | "access_key"
+            | "secret_key"
+            | "options"
+    )
+}
+
+fn redact_url_userinfo(url: &str) -> String {
+    let Some((scheme, rest)) = url.split_once("://") else {
+        return url.to_string();
+    };
+    let (authority, tail) = match rest.find(['/', '?', '#']) {
+        Some(index) => rest.split_at(index),
+        None => (rest, ""),
+    };
+    match authority.rsplit_once('@') {
+        Some((userinfo, host)) => match userinfo.split_once(':') {
+            Some((user, _password)) => format!("{scheme}://{user}:***@{host}{tail}"),
+            None => url.to_string(),
+        },
+        None => url.to_string(),
+    }
+}
+
+impl std::fmt::Debug for Config {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let mut redacted = self.clone();
+        redacted.redact_secrets();
+        match serde_json::to_string_pretty(&redacted) {
+            Ok(json) => formatter.write_str(&json),
+            Err(_) => formatter.write_str("Config { <not serializable> }"),
+        }
+    }
+}
+
+#[cfg(test)]
+mod parse_tests {
+    use super::Config;
+
+    #[test]
+    fn parsing_does_not_validate_so_an_env_override_can_complete_the_file() {
+        let input = "[server]\npublic_url = \"https://chef.example.com\"\n[mail]\nenabled = true\n";
+        // Without a host the file alone is invalid; `load` lets MW_MAIL__HOST
+        // fill it in, so parsing must not reject it first.
+        assert!(Config::from_toml_str(input).is_err());
+        assert!(Config::parse_toml(input).is_ok());
+    }
+}
+
+#[cfg(test)]
+mod redaction_tests {
+    use super::{redact_url_credentials, Config};
+
+    #[test]
+    fn redacts_the_userinfo_password_and_secret_query_parameters() {
+        assert_eq!(
+            redact_url_credentials("postgres://microwave:s3cr3t@db.example.com/microwave"),
+            "postgres://microwave:***@db.example.com/microwave"
+        );
+        assert_eq!(
+            redact_url_credentials("postgresql://user:p:a@ss@db/microwave"),
+            "postgresql://user:***@db/microwave"
+        );
+        assert_eq!(
+            redact_url_credentials("postgres://user@db/app?password=s3cr3t&sslmode=require"),
+            "postgres://user@db/app?password=***&sslmode=require"
+        );
+        assert_eq!(
+            redact_url_credentials("postgres://db/app?options=-c%20password%3Ds3cr3t"),
+            "postgres://db/app?options=***"
+        );
+        // An `@` in the query must not swallow the real host and path.
+        assert_eq!(
+            redact_url_credentials("postgres://user:s3cr3t@db/app?application_name=a@b"),
+            "postgres://user:***@db/app?application_name=a%40b"
+        );
+    }
+
+    #[test]
+    fn leaves_credential_free_urls_unchanged() {
+        assert_eq!(
+            redact_url_credentials("sqlite:///var/lib/microwave/microwave.db"),
+            "sqlite:///var/lib/microwave/microwave.db"
+        );
+        assert_eq!(
+            redact_url_credentials("postgres://db.example.com/microwave"),
+            "postgres://db.example.com/microwave"
+        );
+    }
+
+    #[test]
+    fn debug_never_prints_a_secret() {
+        let mut config = Config::default();
+        config.database.url = Some("postgres://microwave:s3cr3t@db.example.com/microwave".into());
+        config.stats.password = Some("stats-s3cr3t".into());
+        config.mail.password = Some("mail-s3cr3t".into());
+        config.otel.headers = vec!["Authorization: Bearer otel-s3cr3t".into()];
+
+        let rendered = format!("{config:?}");
+
+        for secret in ["s3cr3t", "stats-s3cr3t", "mail-s3cr3t", "otel-s3cr3t"] {
+            assert!(!rendered.contains(secret), "{secret} leaked: {rendered}");
+        }
+        assert!(rendered.contains("***"));
+        // The Debug output still looks like a configuration.
+        assert!(rendered.contains("\"stats\""));
+    }
 }
