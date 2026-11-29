@@ -47,7 +47,16 @@ pub(crate) fn client_ip(request: &Request, trusted: &[String]) -> Option<IpAddr>
     if !peer_is_trusted(peer, trusted) {
         return Some(peer.ip());
     }
-    let forwarded = request.headers().get("x-forwarded-for")?.to_str().ok()?;
+    let Some(forwarded) = request
+        .headers()
+        .get("x-forwarded-for")
+        .and_then(|value| value.to_str().ok())
+    else {
+        // A trusted proxy that sends no header would otherwise switch the
+        // bucket off entirely; limit the proxy address instead. Every client
+        // behind it shares that bucket, which is the safe direction.
+        return Some(peer.ip());
+    };
     for entry in forwarded.rsplit(',').map(str::trim) {
         let Some(address) = hop_address(entry) else {
             return Some(peer.ip());
@@ -105,6 +114,28 @@ mod tests {
             client(peer, Some("1.2.3.4, 127.0.0.1"), &trusted),
             Some("1.2.3.4".parse().unwrap())
         );
+    }
+
+    #[test]
+    fn a_trusted_peer_without_a_forwarded_header_is_limited_by_its_own_address() {
+        let peer: IpAddr = "127.0.0.1".parse().unwrap();
+        let trusted = vec!["127.0.0.1".to_string()];
+        assert_eq!(client(peer, None, &trusted), Some(peer));
+    }
+
+    #[test]
+    fn an_unreadable_forwarded_header_falls_back_to_the_peer() {
+        let peer: IpAddr = "127.0.0.1".parse().unwrap();
+        let trusted = vec!["127.0.0.1".to_string()];
+        let mut request = Request::builder().uri("/").body(Body::empty()).unwrap();
+        request
+            .extensions_mut()
+            .insert(ConnectInfo(SocketAddr::new(peer, 1234)));
+        request.headers_mut().insert(
+            HeaderName::from_static("x-forwarded-for"),
+            axum::http::HeaderValue::from_bytes(&[0x80, b'1']).unwrap(),
+        );
+        assert_eq!(client_ip(&request, &trusted), Some(peer));
     }
 
     #[test]
