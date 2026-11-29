@@ -2017,6 +2017,8 @@ fn apply_private_restore(mut staged: StagedPrivateRestore) -> Result<usize, CtlE
         }
 
         #[cfg(windows)]
+        let mut removed_target = false;
+        #[cfg(windows)]
         if target.exists() {
             if let Err(error) = std::fs::remove_file(&target) {
                 return Err(private_apply_error(
@@ -2027,14 +2029,23 @@ fn apply_private_restore(mut staged: StagedPrivateRestore) -> Result<usize, CtlE
                     &mut staged.entries[..index],
                 ));
             }
+            removed_target = true;
         }
         if let Err(error) = std::fs::rename(&temporary, &target) {
+            // On Windows the target was unlinked before the rename, so the
+            // failing entry no longer has any content and its backup must be
+            // part of the rollback. On Unix the failing rename leaves the old
+            // target untouched, so only earlier entries are restored.
+            #[cfg(windows)]
+            let rollback_end = if removed_target { index + 1 } else { index };
+            #[cfg(not(windows))]
+            let rollback_end = index;
             return Err(private_apply_error(
                 index,
                 total,
                 &target,
                 &error,
-                &mut staged.entries[..index],
+                &mut staged.entries[..rollback_end],
             ));
         }
         #[cfg(debug_assertions)]
