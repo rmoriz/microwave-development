@@ -148,9 +148,13 @@ impl SqliteStore {
 
         let old_checksums = version_checksums(&tx, &version_id)?;
         tx.execute(
+            // The flag is monotonic on this path: a concurrent PUT that
+            // already froze the version must not be undone by a writer that
+            // read `frozen = false` before it committed.
             "UPDATE cookbook_versions
-             SET serialized_object = ?2, frozen = ?3, updated_at = ?4,
-                 last_updated_by = ?5, meta_deps = ?6
+             SET serialized_object = ?2,
+                 frozen = CASE WHEN frozen <> 0 THEN 1 ELSE ?3 END,
+                 updated_at = ?4, last_updated_by = ?5, meta_deps = ?6
              WHERE id = ?1",
             params![
                 version_id,

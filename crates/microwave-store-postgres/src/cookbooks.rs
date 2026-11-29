@@ -256,7 +256,7 @@ impl CookbookRepository for PostgresStore {
 
         sqlx::query(
             "UPDATE cookbook_versions
-             SET serialized_object = $2, frozen = $3, updated_at = $4, last_updated_by = $5,
+             SET serialized_object = $2, frozen = CASE WHEN frozen THEN TRUE ELSE $3 END, updated_at = $4, last_updated_by = $5,
                  meta_deps = $6
              WHERE id = $1",
         )
