@@ -327,7 +327,9 @@ impl MembershipRepository for PostgresStore {
 
     async fn accept_invitation(&self, id: &str) -> Result<Invitation, StoreError> {
         let mut transaction = self.pool().begin().await.map_err(db)?;
-        let invitation = invitation_by_id(&mut transaction, id)
+        // The row lock serializes a concurrent accept/reject of the same
+        // invitation; without it both transactions see the row and both commit.
+        let invitation = invitation_by_id_locked(&mut transaction, id)
             .await?
             .ok_or_else(|| StoreError::NotFound(format!("association request {id}")))?;
         let users_group = org_group(&mut transaction, &invitation.org_id, "users").await?;
@@ -358,25 +360,31 @@ impl MembershipRepository for PostgresStore {
         .await?;
         crate::authz::add_org_read_access_ace(&mut transaction, &invitation.org_id, &user_authz_id)
             .await?;
-        sqlx::query("DELETE FROM org_user_invites WHERE id = $1")
+        let removed = sqlx::query("DELETE FROM org_user_invites WHERE id = $1")
             .bind(id)
             .execute(&mut *transaction)
             .await
             .map_err(db)?;
+        if removed.rows_affected() == 0 {
+            return Err(StoreError::NotFound(format!("association request {id}")));
+        }
         transaction.commit().await.map_err(db)?;
         Ok(invitation)
     }
 
     async fn reject_invitation(&self, id: &str) -> Result<Invitation, StoreError> {
         let mut transaction = self.pool().begin().await.map_err(db)?;
-        let invitation = invitation_by_id(&mut transaction, id)
+        let invitation = invitation_by_id_locked(&mut transaction, id)
             .await?
             .ok_or_else(|| StoreError::NotFound(format!("association request {id}")))?;
-        sqlx::query("DELETE FROM org_user_invites WHERE id = $1")
+        let removed = sqlx::query("DELETE FROM org_user_invites WHERE id = $1")
             .bind(id)
             .execute(&mut *transaction)
             .await
             .map_err(db)?;
+        if removed.rows_affected() == 0 {
+            return Err(StoreError::NotFound(format!("association request {id}")));
+        }
         transaction.commit().await.map_err(db)?;
         Ok(invitation)
     }
@@ -545,6 +553,23 @@ async fn invitation_by_id(
 ) -> Result<Option<Invitation>, StoreError> {
     let row = sqlx::query(sqlx::AssertSqlSafe(format!(
         "SELECT {INVITATION_COLUMNS} {INVITATION_JOINS} WHERE i.id = $1"
+    )))
+    .bind(id)
+    .fetch_optional(&mut **transaction)
+    .await
+    .map_err(db)?;
+    row.map(|row| invitation_from_row(&row))
+        .transpose()
+        .map_err(db)
+}
+
+/// Like [`invitation_by_id`], but takes a row lock for a consuming update.
+async fn invitation_by_id_locked(
+    transaction: &mut Transaction<'_, Postgres>,
+    id: &str,
+) -> Result<Option<Invitation>, StoreError> {
+    let row = sqlx::query(sqlx::AssertSqlSafe(format!(
+        "SELECT {INVITATION_COLUMNS} {INVITATION_JOINS} WHERE i.id = $1 FOR UPDATE OF i"
     )))
     .bind(id)
     .fetch_optional(&mut **transaction)

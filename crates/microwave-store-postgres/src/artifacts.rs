@@ -230,6 +230,16 @@ impl ArtifactRepository for PostgresStore {
         let created_at: String = row.try_get(4).map_err(db)?;
         let created_by: String = row.try_get(5).map_err(db)?;
 
+        // Serialize with concurrent deletes and version creators. The count
+        // below must not miss a row another transaction is adding or removing;
+        // inserting a child row takes a key-share lock on this parent row.
+        sqlx::query("SELECT id FROM cookbook_artifacts WHERE id = $1 FOR UPDATE")
+            .bind(artifact_id)
+            .fetch_optional(&mut *transaction)
+            .await
+            .map_err(db)?
+            .ok_or_else(|| StoreError::NotFound(format!("cookbook_artifact {name}")))?;
+
         let checksums: Vec<String> = sqlx::query_scalar(
             "SELECT checksum FROM cookbook_artifact_version_checksums
              WHERE cookbook_artifact_version_id = $1 ORDER BY checksum",
