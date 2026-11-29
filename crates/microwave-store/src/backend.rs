@@ -94,6 +94,13 @@ pub trait IdentityRepository: Send + Sync {
         admin: Option<bool>,
     ) -> Result<User, StoreError>;
 
+    /// Create a user with its profile, ACL, recovery flag and default key in
+    /// one transaction.
+    async fn create_user_provisioned(
+        &self,
+        spec: &crate::NewUserProvision<'_>,
+    ) -> Result<User, StoreError>;
+
     async fn update_user_patch(
         &self,
         username: &str,

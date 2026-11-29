@@ -237,6 +237,40 @@ impl IdentityRepository for PostgresStore {
         admin: bool,
         profile: &UserProfile,
     ) -> Result<User, StoreError> {
+        self.create_user_provisioned(&microwave_store::NewUserProvision {
+            username,
+            email,
+            hash_type,
+            password_hash,
+            password_salt,
+            admin,
+            profile,
+            creator_authz_id: None,
+            public_key: None,
+            recovery_authentication_enabled: false,
+        })
+        .await
+    }
+
+    async fn create_user_provisioned(
+        &self,
+        spec: &microwave_store::NewUserProvision<'_>,
+    ) -> Result<User, StoreError> {
+        let microwave_store::NewUserProvision {
+            username,
+            email,
+            hash_type,
+            password_hash,
+            password_salt,
+            admin,
+            profile,
+            creator_authz_id,
+            public_key,
+            recovery_authentication_enabled,
+        } = spec;
+        let (username, hash_type, password_hash, password_salt) =
+            (*username, *hash_type, *password_hash, *password_salt);
+        let (admin, recovery) = (*admin, *recovery_authentication_enabled);
         let id = new_id();
         let authz_id = new_id();
         let timestamp = now();
@@ -269,7 +303,7 @@ impl IdentityRepository for PostgresStore {
              (id, authz_id, username, email, password_hash, password_salt, hash_type,
               admin, recovery_authentication_enabled, external_authentication_uid,
               display_name, first_name, middle_name, last_name, created_at, updated_at)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, FALSE, $9, $10, $11, $12, $13, $14, $14)",
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $15)",
         )
         .bind(&id)
         .bind(&authz_id)
@@ -279,6 +313,7 @@ impl IdentityRepository for PostgresStore {
         .bind(password_salt)
         .bind(hash_type)
         .bind(admin)
+        .bind(recovery)
         .bind(&profile.external_authentication_uid)
         .bind(&profile.display_name)
         .bind(&profile.first_name)
@@ -338,6 +373,23 @@ impl IdentityRepository for PostgresStore {
             .await
             .map_err(db)?;
         }
+        if let Some(creator) = creator_authz_id {
+            crate::objects::grant_actor_all(&mut transaction, &authz_id, creator).await?;
+        }
+        if let Some(public_key) = public_key {
+            sqlx::query(
+                "INSERT INTO actor_keys
+                 (actor_id, actor_type, key_name, public_key, key_version, expires_at,
+                  last_updated_by, created_at, updated_at)
+                 VALUES ($1, 'user', 'default', $2, 1, 'infinity', '', $3, $3)",
+            )
+            .bind(&id)
+            .bind(public_key)
+            .bind(&timestamp)
+            .execute(&mut *transaction)
+            .await
+            .map_err(db)?;
+        }
 
         transaction.commit().await.map_err(db)?;
         Ok(User {
@@ -349,7 +401,7 @@ impl IdentityRepository for PostgresStore {
             password_salt: password_salt.into(),
             hash_type: hash_type.into(),
             admin,
-            recovery_authentication_enabled: false,
+            recovery_authentication_enabled: recovery,
             external_authentication_uid: profile.external_authentication_uid.clone(),
             display_name: profile.display_name.clone(),
             first_name: profile.first_name.clone(),

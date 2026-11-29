@@ -48,6 +48,22 @@ pub struct User {
     pub updated_at: String,
 }
 
+/// Everything needed to create a user in one transaction.
+pub struct NewUserProvision<'a> {
+    pub username: &'a str,
+    pub email: Option<&'a str>,
+    pub hash_type: &'a str,
+    pub password_hash: &'a str,
+    pub password_salt: &'a str,
+    pub admin: bool,
+    pub profile: &'a UserProfile,
+    /// Actor that receives every permission on the new account (the creator).
+    pub creator_authz_id: Option<&'a str>,
+    /// PEM of the default key to install, when the request asks for one.
+    pub public_key: Option<&'a str>,
+    pub recovery_authentication_enabled: bool,
+}
+
 /// Profile fields stored alongside a user. Missing values are omitted from
 /// the serialized user document.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -262,6 +278,41 @@ impl SqliteStore {
         admin: bool,
         profile: &UserProfile,
     ) -> Result<User, StoreError> {
+        self.create_user_provisioned(&NewUserProvision {
+            username,
+            email,
+            hash_type,
+            password_hash,
+            password_salt,
+            admin,
+            profile,
+            creator_authz_id: None,
+            public_key: None,
+            recovery_authentication_enabled: false,
+        })
+    }
+
+    /// Create a user with its profile, ACL, recovery flag and default key in
+    /// one transaction.
+    ///
+    /// The API must not leave a half-created account behind when a follow-up
+    /// step (grant, flag, key) fails.
+    pub fn create_user_provisioned(&self, spec: &NewUserProvision<'_>) -> Result<User, StoreError> {
+        let NewUserProvision {
+            username,
+            email,
+            hash_type,
+            password_hash,
+            password_salt,
+            admin,
+            profile,
+            creator_authz_id,
+            public_key,
+            recovery_authentication_enabled,
+        } = spec;
+        let (username, hash_type, password_hash, password_salt) =
+            (*username, *hash_type, *password_hash, *password_salt);
+        let (admin, recovery) = (*admin, *recovery_authentication_enabled);
         let id = new_id();
         let authz_id = new_id();
         let now = now();
@@ -294,7 +345,7 @@ impl SqliteStore {
                  (id, authz_id, username, email, password_hash, password_salt, hash_type,
                   admin, recovery_authentication_enabled, external_authentication_uid,
                   display_name, first_name, middle_name, last_name, created_at, updated_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, 0, ?9, ?10, ?11, ?12, ?13, ?14, ?14)",
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?15)",
                 params![
                     id,
                     authz_id,
@@ -304,6 +355,7 @@ impl SqliteStore {
                     password_salt,
                     hash_type,
                     admin as i64,
+                    recovery as i64,
                     profile.external_authentication_uid,
                     profile.display_name,
                     profile.first_name,
@@ -347,6 +399,18 @@ impl SqliteStore {
                 params![server_admins.authz_id, authz_id],
             )?;
         }
+        if let Some(creator) = creator_authz_id {
+            crate::objects::grant_actor_all(&transaction, &authz_id, creator)?;
+        }
+        if let Some(public_key) = public_key {
+            transaction.execute(
+                "INSERT INTO actor_keys
+                 (actor_id, actor_type, key_name, public_key, key_version, expires_at,
+                  last_updated_by, created_at, updated_at)
+                 VALUES (?1, 'user', 'default', ?2, 1, 'infinity', '', ?3, ?3)",
+                params![id, public_key, now],
+            )?;
+        }
         transaction.commit()?;
 
         Ok(User {
@@ -358,7 +422,7 @@ impl SqliteStore {
             password_salt: password_salt.into(),
             hash_type: hash_type.into(),
             admin,
-            recovery_authentication_enabled: false,
+            recovery_authentication_enabled: recovery,
             external_authentication_uid: profile.external_authentication_uid.clone(),
             display_name: profile.display_name.clone(),
             first_name: profile.first_name.clone(),

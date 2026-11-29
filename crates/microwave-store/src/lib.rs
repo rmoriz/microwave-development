@@ -36,7 +36,9 @@ pub use compression::{
 };
 pub use cookbooks::{parse_version, StoredCookbookVersion};
 pub use derivations::{cookbook_dependencies, environment_constraints};
-pub use identity::{ActorKey, ActorType, Client, Org, Principal, User, UserPatch, UserProfile};
+pub use identity::{
+    ActorKey, ActorType, Client, NewUserProvision, Org, Principal, User, UserPatch, UserProfile,
+};
 pub use maintenance::MAINTENANCE_KV_KEY;
 pub use membership::Invitation;
 pub use migration::*;

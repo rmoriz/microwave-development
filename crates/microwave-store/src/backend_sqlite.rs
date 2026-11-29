@@ -92,6 +92,13 @@ impl IdentityRepository for SqliteStore {
         )
     }
 
+    async fn create_user_provisioned(
+        &self,
+        spec: &crate::NewUserProvision<'_>,
+    ) -> Result<User, StoreError> {
+        self.create_user_provisioned(spec)
+    }
+
     async fn find_user(&self, username: &str) -> Result<Option<User>, StoreError> {
         self.find_user(username)
     }

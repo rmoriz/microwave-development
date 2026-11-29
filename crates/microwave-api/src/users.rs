@@ -126,48 +126,10 @@ async fn create_user(
     let admin = optional_bool(body, "admin")?.unwrap_or(false);
 
     let key = prepare_create_key(body, api_version)?;
+    let recovery = optional_bool(body, "recovery_authentication_enabled")?.unwrap_or(false);
 
-    let profile = UserProfile {
-        external_authentication_uid,
-        display_name: Some(display_name),
-        first_name,
-        middle_name,
-        last_name,
-    };
-    let user = state
-        .store
-        .create_user_with_profile(
-            &username,
-            email.as_deref(),
-            &password_hash.hash_type,
-            &password_hash.hash,
-            &password_hash.salt,
-            admin,
-            &profile,
-        )
-        .await
-        .map_err(ApiError::from)?;
-
-    // The account service gives the creating superuser every permission on a
-    // new user's actor ACL (the user itself is added by the store).
-    state
-        .store
-        .grant_actor_all(&user.authz_id, &auth.principal.authz_id)
-        .await
-        .map_err(ApiError::from)?;
-
-    if optional_bool(body, "recovery_authentication_enabled")?.unwrap_or(false) {
-        state
-            .store
-            .set_recovery_authentication_enabled(&username, true)
-            .await
-            .map_err(ApiError::from)?;
-    }
-
-    let base = base_url(&headers, &state);
-    let uri = format!("{base}/users/{username}");
-    let mut response = json!({ "uri": uri });
-
+    // Key material is generated before the store call; generation is async and
+    // the account, ACL, flag and key must be written in one transaction.
     let (public_key, private_key) = match key {
         CreateKey::None => (None, None),
         CreateKey::Supplied(public_key) => (Some(public_key), None),
@@ -179,13 +141,34 @@ async fn create_user(
             (Some(public_key), Some(private_key))
         }
     };
-    if let Some(public_key) = public_key.as_deref() {
-        state
-            .store
-            .add_actor_key(&user.id, ActorType::User, "default", public_key)
-            .await
-            .map_err(ApiError::from)?;
-    }
+
+    let profile = UserProfile {
+        external_authentication_uid,
+        display_name: Some(display_name),
+        first_name,
+        middle_name,
+        last_name,
+    };
+    state
+        .store
+        .create_user_provisioned(&microwave_store::NewUserProvision {
+            username: &username,
+            email: email.as_deref(),
+            hash_type: &password_hash.hash_type,
+            password_hash: &password_hash.hash,
+            password_salt: &password_hash.salt,
+            admin,
+            profile: &profile,
+            creator_authz_id: Some(&auth.principal.authz_id),
+            public_key: public_key.as_deref(),
+            recovery_authentication_enabled: recovery,
+        })
+        .await
+        .map_err(ApiError::from)?;
+
+    let base = base_url(&headers, &state);
+    let uri = format!("{base}/users/{username}");
+    let mut response = json!({ "uri": uri });
 
     if api_version == 0 {
         if let Some(private_key) = private_key {
