@@ -1111,32 +1111,6 @@ impl SqliteStore {
                 params![authz_id, permission.as_str(), creator_authz_id],
             )?;
         }
-        // Match the model `backfill_inherited_acls` repairs legacy rows to: a
-        // container also carries the organization's `containers` container
-        // ACL, so an org admin can manage it without a per-object grant.
-        let inherited: Option<String> = transaction
-            .query_row(
-                "SELECT authz_id FROM containers WHERE org_id = ?1 AND name = 'containers'",
-                [org_id],
-                |row| row.get(0),
-            )
-            .optional()?;
-        if let Some(source) = inherited {
-            transaction.execute(
-                "INSERT OR IGNORE INTO authz_acl_actor
-                 (target_authz_id, permission, actor_authz_id)
-                 SELECT ?1, permission, actor_authz_id
-                 FROM authz_acl_actor WHERE target_authz_id = ?2",
-                params![authz_id, source],
-            )?;
-            transaction.execute(
-                "INSERT OR IGNORE INTO authz_acl_group
-                 (target_authz_id, permission, group_authz_id)
-                 SELECT ?1, permission, group_authz_id
-                 FROM authz_acl_group WHERE target_authz_id = ?2",
-                params![authz_id, source],
-            )?;
-        }
         transaction
             .execute(
                 "INSERT INTO containers (id, org_id, authz_id, name, created_at, updated_at)

@@ -437,39 +437,6 @@ impl AuthzRepository for PostgresStore {
             .await
             .map_err(db)?;
         }
-        // Match the SQLite backend and the ACL backfill: the new container also
-        // carries the organization's `containers` container ACL.
-        let inherited: Option<String> = sqlx::query_scalar(
-            "SELECT authz_id FROM containers WHERE org_id = $1 AND name = 'containers'",
-        )
-        .bind(org_id)
-        .fetch_optional(&mut *transaction)
-        .await
-        .map_err(db)?;
-        if let Some(source) = inherited {
-            sqlx::query(
-                "INSERT INTO authz_acl_actor (target_authz_id, permission, actor_authz_id)
-                 SELECT $1, permission, actor_authz_id FROM authz_acl_actor
-                 WHERE target_authz_id = $2
-                 ON CONFLICT DO NOTHING",
-            )
-            .bind(&authz_id)
-            .bind(&source)
-            .execute(&mut *transaction)
-            .await
-            .map_err(db)?;
-            sqlx::query(
-                "INSERT INTO authz_acl_group (target_authz_id, permission, group_authz_id)
-                 SELECT $1, permission, group_authz_id FROM authz_acl_group
-                 WHERE target_authz_id = $2
-                 ON CONFLICT DO NOTHING",
-            )
-            .bind(&authz_id)
-            .bind(&source)
-            .execute(&mut *transaction)
-            .await
-            .map_err(db)?;
-        }
         sqlx::query(
             "INSERT INTO containers (id, org_id, authz_id, name, created_at, updated_at)
              VALUES ($1, $2, $3, $4, $5, $5)",
