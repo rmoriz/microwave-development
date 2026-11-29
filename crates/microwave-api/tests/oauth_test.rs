@@ -581,6 +581,23 @@ async fn authorization_code_token_refresh_and_revoke_flow() {
     )
     .await;
     assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+
+    // Revoking the access token also kills the refresh token of its grant.
+    let revoked_refresh = refreshed["refresh_token"].as_str().unwrap().to_string();
+    let body = format!(
+        "grant_type=refresh_token&refresh_token={revoked_refresh}&client_id={}&client_secret={}",
+        application.uid, application.secret
+    );
+    let response = request(
+        &app,
+        "POST",
+        "/id/oauth/token",
+        &body,
+        "application/x-www-form-urlencoded",
+        &[],
+    )
+    .await;
+    assert_eq!(body_json(response).await["error"], "invalid_grant");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
