@@ -1,7 +1,7 @@
 use crate::chef_json::ChefJson;
 use crate::error::object_store_failure;
 use crate::helpers::{
-    base_url, container_authz, location_headers, organization, require_permission,
+    base_url, container_authz, is_superuser, location_headers, organization, require_permission,
 };
 use crate::{ApiError, ApiVersion, AppState, AuthContext};
 use axum::extract::{Path, Query, State};
@@ -91,7 +91,7 @@ async fn list_cookbooks(
     require_permission(&state, &auth, &container, Permission::Read).await?;
     let num_versions = parse_num_versions(query.get("num_versions"), NumVersions::Count(1))?;
     Ok(Json(
-        cookbook_map(&state, org, &headers, &num_versions, None).await?,
+        cookbook_map(&state, &auth, org, &headers, &num_versions, None).await?,
     ))
 }
 
@@ -106,10 +106,14 @@ async fn get_cookbook(
     require_permission(&state, &auth, &container, Permission::Read).await?;
 
     if name == "_latest" {
-        return Ok(Json(latest_cookbook_map(&state, org, &headers).await?));
+        return Ok(Json(
+            latest_cookbook_map(&state, &auth, org, &headers).await?,
+        ));
     }
     if name == "_recipes" {
-        return Ok(Json(Value::Array(recipes_from_latest(&state, org).await?)));
+        return Ok(Json(Value::Array(
+            recipes_from_latest(&state, &auth, org).await?,
+        )));
     }
 
     let versions = state
@@ -117,6 +121,7 @@ async fn get_cookbook(
         .list_cookbook_versions(&org.id)
         .await
         .map_err(ApiError::from)?;
+    let versions = readable_versions(&state, &auth, versions).await?;
     let versions: Vec<_> = versions
         .into_iter()
         .filter(|version| version.name == name)
@@ -323,6 +328,7 @@ async fn universe(
         .list_cookbook_versions(&org.id)
         .await
         .map_err(ApiError::from)?;
+    let versions = readable_versions(&state, &auth, versions).await?;
     let mut cookbooks: BTreeMap<String, BTreeMap<String, Value>> = BTreeMap::new();
     for version in versions {
         let manifest: Value =
@@ -639,6 +645,7 @@ pub(crate) async fn resolve_version(
 
 async fn cookbook_map(
     state: &AppState,
+    auth: &AuthContext,
     org: &Org,
     headers: &HeaderMap,
     num_versions: &NumVersions,
@@ -649,6 +656,7 @@ async fn cookbook_map(
         .list_cookbook_versions(&org.id)
         .await
         .map_err(ApiError::from)?;
+    let versions = readable_versions(state, auth, versions).await?;
     let base = base_url(headers, state);
 
     // The store returns versions ordered by name, so one pass is enough to
@@ -679,6 +687,7 @@ async fn cookbook_map(
 
 async fn latest_cookbook_map(
     state: &AppState,
+    auth: &AuthContext,
     org: &Org,
     headers: &HeaderMap,
 ) -> Result<Value, ApiError> {
@@ -687,6 +696,7 @@ async fn latest_cookbook_map(
         .list_cookbook_versions(&org.id)
         .await
         .map_err(ApiError::from)?;
+    let versions = readable_versions(state, auth, versions).await?;
     let base = base_url(headers, state);
     let mut latest: BTreeMap<String, StoredCookbookVersion> = BTreeMap::new();
     for version in versions {
@@ -712,12 +722,17 @@ async fn latest_cookbook_map(
     Ok(Value::Object(map))
 }
 
-async fn recipes_from_latest(state: &AppState, org: &Org) -> Result<Vec<Value>, ApiError> {
+async fn recipes_from_latest(
+    state: &AppState,
+    auth: &AuthContext,
+    org: &Org,
+) -> Result<Vec<Value>, ApiError> {
     let versions = state
         .store
         .list_cookbook_versions(&org.id)
         .await
         .map_err(ApiError::from)?;
+    let versions = readable_versions(state, auth, versions).await?;
     let mut latest: BTreeMap<String, StoredCookbookVersion> = BTreeMap::new();
     for version in versions {
         latest
@@ -1011,6 +1026,37 @@ fn annotate_files(
         }
     }
     Ok(())
+}
+
+/// Drop versions the principal may not read.
+///
+/// The listing endpoints used to check only the `cookbooks` container, so a
+/// version whose object ACL was narrowed below the container grant stayed
+/// enumerable here while a direct GET answered 403.
+async fn readable_versions(
+    state: &AppState,
+    auth: &AuthContext,
+    versions: Vec<StoredCookbookVersion>,
+) -> Result<Vec<StoredCookbookVersion>, ApiError> {
+    if is_superuser(auth) {
+        return Ok(versions);
+    }
+    let mut readable = Vec::with_capacity(versions.len());
+    for version in versions {
+        if state
+            .store
+            .check_permission(
+                &auth.principal.authz_id,
+                &version.authz_id,
+                Permission::Read,
+            )
+            .await
+            .map_err(ApiError::from)?
+        {
+            readable.push(version);
+        }
+    }
+    Ok(readable)
 }
 
 pub(crate) fn delete_blobs(state: &AppState, org_id: &str, checksums: &[String]) {
