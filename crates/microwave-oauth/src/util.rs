@@ -294,47 +294,6 @@ pub fn csrf_token() -> String {
     uuid::Uuid::new_v4().simple().to_string()
 }
 
-/// Derive the CSRF token bound to a session token.
-///
-/// The session cookie is HttpOnly and high-entropy, so a third party cannot
-/// compute this value and no server-side storage is needed.
-pub fn csrf_token_for_session(session: &str) -> String {
-    use sha2::{Digest, Sha256};
-    let mut hasher = Sha256::new();
-    hasher.update(b"microwave-csrf:");
-    hasher.update(session.as_bytes());
-    hasher
-        .finalize()
-        .iter()
-        .map(|byte| format!("{byte:02x}"))
-        .collect()
-}
-
-/// The CSRF token for the request's session, when it has one.
-pub fn session_csrf_token(headers: &HeaderMap) -> Option<String> {
-    session_token(headers).map(|session| csrf_token_for_session(&session))
-}
-
-/// Reject a state-changing form post whose token does not match the session.
-///
-/// Forms rendered before a session exists (sign-in) keep the random token;
-/// cross-site browser requests are still rejected by the same-origin check.
-pub fn require_csrf(headers: &HeaderMap, params: &Params) -> Result<(), OAuthError> {
-    // JSON API clients cannot be CSRF'd by a browser form (and a cross-origin
-    // preflight is required); only HTML form posts carry the token.
-    if params.is_json() || wants_json(headers) {
-        return Ok(());
-    }
-    let Some(expected) = session_csrf_token(headers) else {
-        return Ok(());
-    };
-    let provided = params.get("authenticity_token").unwrap_or_default();
-    if expected != provided {
-        return Err(OAuthError::forbidden("invalid authenticity token"));
-    }
-    Ok(())
-}
-
 /// Render a page with a caller-supplied CSRF token so the meta tag and any
 /// hidden `authenticity_token` input share the same value.
 ///
@@ -431,19 +390,5 @@ mod tests {
             params.get_path(&["user", "email"]).as_deref(),
             Some("bob@example.com")
         );
-    }
-}
-
-#[cfg(test)]
-mod csrf_tests {
-    use super::csrf_token_for_session;
-
-    #[test]
-    fn a_session_token_derives_a_stable_bound_token() {
-        let first = csrf_token_for_session("session-a");
-        assert_eq!(first, csrf_token_for_session("session-a"));
-        assert_ne!(first, csrf_token_for_session("session-b"));
-        assert_eq!(first.len(), 64);
-        assert!(first.chars().all(|character| character.is_ascii_hexdigit()));
     }
 }

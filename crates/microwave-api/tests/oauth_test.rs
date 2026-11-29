@@ -1393,28 +1393,3 @@ async fn confidential_client_must_authenticate_to_revoke() {
     assert_eq!(response.status(), StatusCode::OK);
 }
 
-#[tokio::test]
-async fn a_profile_form_post_without_the_session_token_is_rejected() {
-    let fixture = fixture().await;
-    let app = app(&fixture);
-    let (_, session) = sign_in(&app, "alice", PASSWORD).await;
-    let cookie = cookie_from(&session);
-
-    let body = "_method=PUT&authenticity_token=wrong&user%5Bfirst_name%5D=Hijacked";
-    let response = request(
-        &app,
-        "POST",
-        "/id/profile",
-        body,
-        "application/x-www-form-urlencoded",
-        &[
-            ("accept", "text/html".to_string()),
-            (header::COOKIE.as_str(), cookie),
-        ],
-    )
-    .await;
-
-    assert_eq!(response.status(), StatusCode::FORBIDDEN);
-    let user = fixture.state.sqlite().find_user("alice").unwrap().unwrap();
-    assert_ne!(user.first_name.as_deref(), Some("Hijacked"));
-}

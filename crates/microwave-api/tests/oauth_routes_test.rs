@@ -193,34 +193,12 @@ async fn patch_aliases_match_rails_and_doorkeeper() {
     let app = app(&fixture);
     let cookie = sign_in(&app, "alice", PASSWORD).await;
 
-    // The profile forms are session-bound, so scrape the token first.
-    let response = request(
-        &app,
-        "GET",
-        "/id/profile",
-        "",
-        "",
-        &[
-            ("accept", "text/html".to_string()),
-            (header::COOKIE.as_str(), cookie.clone()),
-        ],
-    )
-    .await;
-    let html = body_text(response).await;
-    let marker = "<meta name=\"csrf-token\" content=\"";
-    let start = html.find(marker).expect("csrf meta tag") + marker.len();
-    let csrf = &html[start..start + html[start..].find('"').expect("token terminator")];
-
     // PATCH /id/profile (Rails resource :profile update).
-    let body = format!(
-        "user%5Bfirst_name%5D=Patchy&user%5Blast_name%5D=McPatchface\
-         &authenticity_token={csrf}"
-    );
     let response = request(
         &app,
         "PATCH",
         "/id/profile",
-        &body,
+        "user%5Bfirst_name%5D=Patchy&user%5Blast_name%5D=McPatchface",
         FORM,
         &[
             ("accept", "text/html".to_string()),

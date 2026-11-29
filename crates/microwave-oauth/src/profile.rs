@@ -1,8 +1,8 @@
 use crate::error::OAuthError;
 use crate::state::OAuthState;
 use crate::util::{
-    csrf_token, escape_html, page, page_with_token, parse_params, redirect, require_csrf,
-    require_user, session_csrf_token, user_json, wants_json,
+    csrf_token, escape_html, page, page_with_token, parse_params, redirect, require_user,
+    user_json, wants_json,
 };
 use axum::extract::{Request, State};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
@@ -23,7 +23,7 @@ pub async fn show(
         return Ok(Json(user_json(&state, &user).await).into_response());
     }
 
-    let csrf = session_csrf_token(&headers).unwrap_or_else(csrf_token);
+    let csrf = csrf_token();
     let body = format!(
         "<h1>Profile</h1>\
          <p>Signed in as: {username}</p>\
@@ -78,10 +78,6 @@ pub async fn update(
         }
         return Ok(redirect("/id/signin"));
     };
-
-    // The profile forms are session-bound: a cross-site post cannot know the
-    // token derived from the HttpOnly session cookie.
-    require_csrf(&headers, &params)?;
 
     // Upstream's profile form only exposes the name fields. The email field is
     // present but an address change goes through a verification link, so the
@@ -163,7 +159,6 @@ pub async fn change_password(
 ) -> Result<Response, OAuthError> {
     let user = require_user(&state, &headers).await?;
     let params = parse_params(request).await?;
-    require_csrf(&headers, &params)?;
     let current_password = params.get("current_password").unwrap_or_default();
     let new_password = params.get("new_password").unwrap_or_default();
     let confirmation = params.get("password_confirmation").unwrap_or_default();
@@ -223,11 +218,8 @@ pub async fn email(
 pub async fn regen_key(
     State(state): State<OAuthState>,
     headers: HeaderMap,
-    request: Request,
 ) -> Result<Response, OAuthError> {
     let user = require_user(&state, &headers).await?;
-    let params = parse_params(request).await?;
-    require_csrf(&headers, &params)?;
     let (private_key, public_key) = state.generate_keypair().await?;
 
     match state
