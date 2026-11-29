@@ -475,7 +475,16 @@ fn safe_export_redacts_secrets_and_include_secrets_round_trips_them() {
     }
     let document: Value = serde_json::from_str(&safe_text).unwrap();
     assert_eq!(document["secrets_included"], false);
-    assert_eq!(document["data"]["kvpair"], serde_json::json!([]));
+    // The maintenance flag is functional state and survives; every other row
+    // (custom data, secrets, sessions) is dropped.
+    assert_eq!(
+        document["data"]["kvpair"],
+        serde_json::json!([{
+            "key": "maintenance:enabled",
+            "value": "true",
+            "updated_at": document["data"]["kvpair"][0]["updated_at"],
+        }])
+    );
     assert_eq!(
         document["data"]["oauth_access_grants"],
         serde_json::json!([])
@@ -496,7 +505,9 @@ fn safe_export_redacts_secrets_and_include_secrets_round_trips_them() {
         .unwrap()
         .is_none());
     assert!(imported.get_kv("custom:flag").unwrap().is_none());
-    assert!(!imported.maintenance_enabled().unwrap());
+    // The maintenance flag is functional state, not a credential, so a safe
+    // migration keeps it instead of silently re-enabling the server.
+    assert!(imported.maintenance_enabled().unwrap());
     assert!(imported
         .find_oauth_access_grant(&grant.token)
         .unwrap()

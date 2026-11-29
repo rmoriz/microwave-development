@@ -87,17 +87,11 @@ impl StoreSnapshot {
     /// keys, and ACLs, so it remains sensitive; it simply no longer contains
     /// long-lived bearer tokens or operator secret values.
     pub fn redact_secrets(&mut self) {
-        // Session and password-reset keys are bearer tokens: drop the whole
-        // row. `secret:*` rows keep their (non-secret) name with no value, and
-        // everything else (e.g. `maintenance:enabled`) survives the round-trip.
-        self.kvpair.retain(|row| {
-            !(row.key.starts_with("id_session:") || row.key.starts_with("id_password_reset:"))
-        });
-        for row in &mut self.kvpair {
-            if row.key.starts_with("secret:") {
-                row.value = None;
-            }
-        }
+        // Only known functional state survives a safe export. Session and
+        // password-reset keys are bearer tokens, `secret:` keys carry operator
+        // credentials, and arbitrary keys may carry either; all are dropped.
+        self.kvpair
+            .retain(|row| row.key == crate::maintenance::MAINTENANCE_KV_KEY);
         self.oauth_access_grants.clear();
         self.oauth_access_tokens.clear();
         for application in &mut self.oauth_applications {
