@@ -588,7 +588,10 @@ BEGIN
             ADD CONSTRAINT cookbook_artifact_versions_cookbook_artifact_id_fkey
             FOREIGN KEY (cookbook_artifact_id)
             REFERENCES cookbook_artifacts (id)
-            ON DELETE RESTRICT;
+            ON DELETE RESTRICT
+            -- Legacy/imported orphans must not stop startup; new rows are
+            -- still checked, and a later VALIDATE can confirm the backlog.
+            NOT VALID;
     END IF;
 END;
 $$;
@@ -607,7 +610,8 @@ BEGIN
             ADD CONSTRAINT prpga_association_policy_group_name_fkey
             FOREIGN KEY (org_id, policy_group_authz_id, policy_group_name)
             REFERENCES policy_groups (org_id, authz_id, name)
-            ON UPDATE CASCADE ON DELETE CASCADE;
+            ON UPDATE CASCADE ON DELETE CASCADE
+            NOT VALID;
     END IF;
 
     IF NOT EXISTS (
@@ -618,7 +622,8 @@ BEGIN
             ADD CONSTRAINT prpga_policy_name_revision_id_fkey
             FOREIGN KEY (org_id, policy_revision_name, policy_revision_revision_id)
             REFERENCES policy_revisions (org_id, name, revision_id)
-            ON UPDATE CASCADE ON DELETE CASCADE;
+            ON UPDATE CASCADE ON DELETE CASCADE
+            NOT VALID;
     END IF;
 END;
 $$;
