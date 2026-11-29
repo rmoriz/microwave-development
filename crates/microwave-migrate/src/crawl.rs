@@ -333,10 +333,19 @@ pub(crate) fn parse_collection(value: Value) -> (Vec<CollectionEntry>, Option<St
                     pagination_link(&map),
                 );
             }
-            // A single resource object rather than a name -> URL map.
-            if map.contains_key("name")
-                || map.contains_key("username")
-                || map.contains_key("clientname")
+            // A single resource object rather than a name -> URL map. A map
+            // whose values are URLs is a collection even when one entry happens
+            // to be called `name`, `username` or `clientname`.
+            let has_url_field = map.contains_key("url") || map.contains_key("uri");
+            let any_url_like = map.values().any(|value| {
+                value
+                    .as_str()
+                    .is_some_and(|text| text.starts_with('/') || text.starts_with("http"))
+            });
+            if (has_url_field || !any_url_like)
+                && (map.contains_key("name")
+                    || map.contains_key("username")
+                    || map.contains_key("clientname"))
             {
                 if let Some(entry) = map_entry_for_object(&map) {
                     return (vec![entry], None);
@@ -627,6 +636,28 @@ mod tests {
         assert_eq!(entries.len(), 2);
         assert!(entries.iter().any(|entry| entry.name == "web1"));
         assert!(entries.iter().any(|entry| entry.name == "next"));
+    }
+
+    #[test]
+    fn a_collection_entry_named_name_is_not_a_single_resource() {
+        let (entries, next) = parse_collection(json!({
+            "name": "/nodes/name",
+            "web1": "/nodes/web1",
+        }));
+        assert_eq!(next, None);
+        assert_eq!(entries.len(), 2);
+        assert!(entries.iter().any(|entry| entry.name == "name"));
+        assert!(entries.iter().any(|entry| entry.name == "web1"));
+    }
+
+    #[test]
+    fn a_single_resource_with_a_url_field_stays_one_entry() {
+        let (entries, _) = parse_collection(json!({
+            "name": "web1",
+            "url": "/nodes/web1",
+        }));
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].name, "web1");
     }
 
     #[test]
