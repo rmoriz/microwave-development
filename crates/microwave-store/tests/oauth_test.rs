@@ -268,3 +268,19 @@ fn rejects_a_redirect_uri_that_is_not_an_absolute_http_url() {
         .create_oauth_application("app", "https://example.test/cb", "read", true)
         .is_ok());
 }
+
+#[test]
+fn deleting_a_users_sessions_leaves_other_users_signed_in() {
+    let store = SqliteStore::open_in_memory().unwrap();
+    let first = store.create_id_session("alice").unwrap();
+    let second = store.create_id_session("alice").unwrap();
+    let other = store.create_id_session("bob").unwrap();
+
+    assert_eq!(store.delete_id_sessions_for("alice").unwrap(), 2);
+    assert_eq!(store.find_id_session(&first).unwrap(), None);
+    assert_eq!(store.find_id_session(&second).unwrap(), None);
+    assert_eq!(
+        store.find_id_session(&other).unwrap(),
+        Some("bob".to_string())
+    );
+}

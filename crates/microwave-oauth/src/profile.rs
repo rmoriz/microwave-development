@@ -196,6 +196,8 @@ pub async fn change_password(
             None,
         )
         .await?;
+    // Sessions established with the old password must not survive the change.
+    state.store.delete_id_sessions_for(&user.username).await?;
 
     if params.is_json() || wants_json(&headers) {
         return Ok(Json(json!({ "status": "ok" })).into_response());

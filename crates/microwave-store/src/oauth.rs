@@ -470,6 +470,20 @@ impl SqliteStore {
         Ok(())
     }
 
+    /// Drop every browser session of a user.
+    ///
+    /// Sessions established with the old password must not outlive a password
+    /// change or reset.
+    pub fn delete_id_sessions_for(&self, username: &str) -> Result<u64, StoreError> {
+        let connection = self.connection();
+        let removed = connection.execute(
+            "DELETE FROM kvpair
+             WHERE substr(key, 1, length('id_session:')) = 'id_session:' AND value = ?1",
+            [username],
+        )?;
+        Ok(removed as u64)
+    }
+
     /// Create a single-use password reset token for a user.
     pub fn create_password_reset_token(&self, username: &str) -> Result<String, StoreError> {
         let token = random_token();

@@ -526,6 +526,18 @@ impl OAuthRepository for PostgresStore {
         Ok(())
     }
 
+    async fn delete_id_sessions_for(&self, username: &str) -> Result<u64, StoreError> {
+        let removed = sqlx::query(
+            "DELETE FROM kvpair
+             WHERE substr(key, 1, length('id_session:')) = 'id_session:' AND value = $1",
+        )
+        .bind(username)
+        .execute(self.pool())
+        .await
+        .map_err(db)?;
+        Ok(removed.rows_affected())
+    }
+
     async fn create_password_reset_token(&self, username: &str) -> Result<String, StoreError> {
         let token = random_token();
         sqlx::query("INSERT INTO kvpair (key, value, updated_at) VALUES ($1, $2, $3)")

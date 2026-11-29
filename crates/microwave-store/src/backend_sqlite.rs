@@ -1388,6 +1388,10 @@ impl OAuthRepository for SqliteStore {
         self.delete_id_session(token)
     }
 
+    async fn delete_id_sessions_for(&self, username: &str) -> Result<u64, StoreError> {
+        self.delete_id_sessions_for(username)
+    }
+
     async fn create_password_reset_token(&self, username: &str) -> Result<String, StoreError> {
         self.create_password_reset_token(username)
     }

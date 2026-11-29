@@ -843,8 +843,29 @@ async fn changes_password_and_regenerates_a_key() {
     .await;
     assert_eq!(response.status(), StatusCode::OK);
 
-    let (status, _) = sign_in(&app, "alice", "new-password").await;
+    // The session opened with the old password is gone.
+    let response = request(
+        &app,
+        "GET",
+        "/id/profile",
+        "",
+        "",
+        &[
+            ("accept", "text/html".to_string()),
+            (header::COOKIE.as_str(), cookie.clone()),
+        ],
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::FOUND);
+    assert_eq!(
+        response.headers().get(header::LOCATION).unwrap(),
+        "/id/signin"
+    );
+
+    let (status, session) = sign_in(&app, "alice", "new-password").await;
     assert_eq!(status, StatusCode::OK);
+    // The old session is gone, so the key reset runs as the new session.
+    let cookie = cookie_from(&session);
 
     let response = request(
         &app,
@@ -1213,8 +1234,26 @@ async fn pedant_signin_profile_show_update_password_and_key_reset_flow() {
         response.headers().get(header::LOCATION).unwrap(),
         "/id/profile"
     );
-    let (status, _) = sign_in(&app, "alice", "barfoo").await;
+    let (status, session) = sign_in(&app, "alice", "barfoo").await;
     assert_eq!(status, StatusCode::OK);
+    // The password change invalidated the old session.
+    let cookie = cookie_from(&session);
+
+    // The new session has its own CSRF token; scrape it before the reset.
+    let response = request(
+        &app,
+        "GET",
+        "/id/profile",
+        "",
+        "",
+        &[
+            ("accept", "text/html".to_string()),
+            (header::COOKIE.as_str(), cookie.clone()),
+        ],
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let profile_csrf = csrf_token_from(&body_text(response).await);
 
     // POST /id/profile/regen_key returns a fresh PEM attachment.
     let response = request(

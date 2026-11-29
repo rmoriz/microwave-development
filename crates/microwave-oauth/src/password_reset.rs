@@ -222,6 +222,8 @@ async fn apply_update(
             None,
         )
         .await?;
+    // A reset invalidates every existing browser session of the account.
+    state.store.delete_id_sessions_for(&username).await?;
 
     if wants_json(headers) || params.is_json() {
         return Ok(Json(json!({ "status": "ok" })).into_response());

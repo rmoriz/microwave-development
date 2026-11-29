@@ -919,6 +919,8 @@ pub trait OAuthRepository: Send + Sync {
     async fn create_id_session(&self, username: &str) -> Result<String, StoreError>;
     async fn find_id_session(&self, token: &str) -> Result<Option<String>, StoreError>;
     async fn delete_id_session(&self, token: &str) -> Result<(), StoreError>;
+    /// Drop every browser session of a user, e.g. after a password change.
+    async fn delete_id_sessions_for(&self, username: &str) -> Result<u64, StoreError>;
 
     async fn create_password_reset_token(&self, username: &str) -> Result<String, StoreError>;
     async fn find_password_reset_token(
