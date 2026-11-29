@@ -1251,9 +1251,10 @@ fn result_count(result: &CallToolResult) -> usize {
 /// become stable short strings; other client errors keep their message.
 fn api_error_result(error: ApiError) -> CallToolResult {
     let message = if error.status == StatusCode::FORBIDDEN {
-        // Quota rejections carry a useful fixed text (`node limit of 1
-        // reached`); a plain permission failure keeps the terse form.
-        if error.message.contains(" limit of ") && error.message.ends_with(" reached") {
+        // A quota rejection keeps its fixed text (`node limit of 1 reached`);
+        // a plain permission failure stays terse. The flag comes from the store
+        // error, not from matching the message.
+        if error.quota {
             error.message
         } else {
             "forbidden".to_string()

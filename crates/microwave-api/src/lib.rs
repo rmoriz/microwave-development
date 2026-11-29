@@ -764,6 +764,7 @@ fn stats_not_acceptable() -> ApiError {
         message: "Not Acceptable".into(),
         not_found_kind: None,
         error_as_string: false,
+        quota: false,
     }
 }
 

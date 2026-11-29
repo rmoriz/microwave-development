@@ -14,6 +14,9 @@ pub struct ApiError {
     /// When set, `error` is emitted as a plain string rather than a one-element
     /// array. Some upstream resources (notably key self-modification) do this.
     pub error_as_string: bool,
+    /// Set for a quota rejection, so callers do not have to match the message
+    /// text (`node limit of 1 reached`).
+    pub quota: bool,
 }
 
 impl ApiError {
@@ -23,6 +26,7 @@ impl ApiError {
             message: message.into(),
             not_found_kind: None,
             error_as_string: false,
+            quota: false,
         }
     }
 
@@ -32,6 +36,7 @@ impl ApiError {
             message: "Failed to authenticate".into(),
             not_found_kind: None,
             error_as_string: false,
+            quota: false,
         }
     }
 
@@ -41,6 +46,7 @@ impl ApiError {
             message: message.into(),
             not_found_kind: None,
             error_as_string: false,
+            quota: false,
         }
     }
 
@@ -50,6 +56,7 @@ impl ApiError {
             message: "missing permission".into(),
             not_found_kind: None,
             error_as_string: false,
+            quota: false,
         }
     }
 
@@ -59,6 +66,7 @@ impl ApiError {
             message: message.into(),
             not_found_kind: None,
             error_as_string: false,
+            quota: false,
         }
     }
 
@@ -69,6 +77,7 @@ impl ApiError {
             message: message.into(),
             not_found_kind: None,
             error_as_string: true,
+            quota: false,
         }
     }
 
@@ -78,6 +87,7 @@ impl ApiError {
             message: message.into(),
             not_found_kind: None,
             error_as_string: false,
+            quota: false,
         }
     }
 
@@ -89,6 +99,7 @@ impl ApiError {
             message: message.into(),
             not_found_kind: Some(kind.into()),
             error_as_string: false,
+            quota: false,
         }
     }
 
@@ -98,6 +109,7 @@ impl ApiError {
             message: message.into(),
             not_found_kind: None,
             error_as_string: false,
+            quota: false,
         }
     }
 
@@ -107,6 +119,7 @@ impl ApiError {
             message: message.into(),
             not_found_kind: None,
             error_as_string: false,
+            quota: false,
         }
     }
 
@@ -116,6 +129,7 @@ impl ApiError {
             message: message.into(),
             not_found_kind: None,
             error_as_string: false,
+            quota: false,
         }
     }
 
@@ -127,6 +141,7 @@ impl ApiError {
             message: message.into(),
             not_found_kind: None,
             error_as_string: true,
+            quota: false,
         }
     }
 
@@ -136,6 +151,7 @@ impl ApiError {
             message: message.into(),
             not_found_kind: None,
             error_as_string: false,
+            quota: false,
         }
     }
 
@@ -145,6 +161,7 @@ impl ApiError {
             message: message.into(),
             not_found_kind: None,
             error_as_string: false,
+            quota: false,
         }
     }
 
@@ -154,6 +171,7 @@ impl ApiError {
             message: message.into(),
             not_found_kind: None,
             error_as_string: false,
+            quota: false,
         }
     }
 
@@ -163,6 +181,7 @@ impl ApiError {
             message: message.into(),
             not_found_kind: None,
             error_as_string: false,
+            quota: false,
         }
     }
 
@@ -172,6 +191,7 @@ impl ApiError {
             message: message.into(),
             not_found_kind: None,
             error_as_string: false,
+            quota: false,
         }
     }
 
@@ -181,6 +201,7 @@ impl ApiError {
             message: "internal server error".into(),
             not_found_kind: None,
             error_as_string: false,
+            quota: false,
         }
     }
 }
@@ -215,9 +236,13 @@ impl From<StoreError> for ApiError {
             StoreError::NotFound(message) => Self::not_found(message),
             StoreError::Invalid(message) => Self::bad_request(message),
             StoreError::Forbidden(message) => Self::forbidden_with(message),
-            StoreError::Quota { kind, limit } => {
-                Self::forbidden_with(format!("{kind} limit of {limit} reached"))
-            }
+            StoreError::Quota { kind, limit } => Self {
+                status: StatusCode::FORBIDDEN,
+                message: format!("{kind} limit of {limit} reached"),
+                not_found_kind: None,
+                error_as_string: false,
+                quota: true,
+            },
             other => {
                 tracing::error!(error = %other, "store error");
                 Self::internal()
