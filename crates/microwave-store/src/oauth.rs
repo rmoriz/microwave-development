@@ -65,9 +65,7 @@ impl SqliteStore {
         if name.trim().is_empty() {
             return Err(StoreError::Invalid("name must not be empty".into()));
         }
-        if redirect_uri.trim().is_empty() {
-            return Err(StoreError::Invalid("redirect_uri must not be empty".into()));
-        }
+        validate_redirect_uri(redirect_uri)?;
 
         let uid = random_token();
         let secret = random_token();
@@ -631,4 +629,30 @@ mod session_tests {
             .unwrap();
         assert_eq!(remaining, 0);
     }
+}
+
+/// Validate one or more space-separated redirect URIs.
+///
+/// The value is echoed back to the client in redirects, so it must be an
+/// absolute http(s) URL without a fragment; a relative value or
+/// `javascript:` scheme would otherwise be accepted as-is.
+pub fn validate_redirect_uri(redirect_uri: &str) -> Result<(), StoreError> {
+    let mut any = false;
+    for candidate in redirect_uri.split_whitespace() {
+        any = true;
+        let Ok(parsed) = url::Url::parse(candidate) else {
+            return Err(StoreError::Invalid(format!(
+                "redirect_uri {candidate:?} must be an absolute http(s) URL"
+            )));
+        };
+        if !matches!(parsed.scheme(), "http" | "https") || parsed.fragment().is_some() {
+            return Err(StoreError::Invalid(format!(
+                "redirect_uri {candidate:?} must be an absolute http(s) URL without a fragment"
+            )));
+        }
+    }
+    if !any {
+        return Err(StoreError::Invalid("redirect_uri must not be empty".into()));
+    }
+    Ok(())
 }

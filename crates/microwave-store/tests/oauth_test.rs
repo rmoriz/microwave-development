@@ -247,3 +247,24 @@ fn password_reset_tokens_expire() {
         "expired token must not be consumable"
     );
 }
+
+#[test]
+fn rejects_a_redirect_uri_that_is_not_an_absolute_http_url() {
+    let store = SqliteStore::open_in_memory().unwrap();
+    for uri in [
+        "",
+        "/callback",
+        "javascript:alert(1)",
+        "https://example.test/cb#fragment",
+    ] {
+        assert!(
+            store
+                .create_oauth_application("app", uri, "read", true)
+                .is_err(),
+            "{uri:?} should be rejected"
+        );
+    }
+    assert!(store
+        .create_oauth_application("app", "https://example.test/cb", "read", true)
+        .is_ok());
+}

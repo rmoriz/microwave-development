@@ -93,9 +93,7 @@ impl OAuthRepository for PostgresStore {
         if name.trim().is_empty() {
             return Err(StoreError::Invalid("name must not be empty".into()));
         }
-        if redirect_uri.trim().is_empty() {
-            return Err(StoreError::Invalid("redirect_uri must not be empty".into()));
-        }
+        microwave_store::validate_redirect_uri(redirect_uri)?;
 
         let uid = random_token();
         let secret = random_token();
