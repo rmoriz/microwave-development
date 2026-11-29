@@ -653,9 +653,20 @@ fn strip_query_secrets(raw_query: &str) -> String {
     raw_query
         .split('&')
         .filter(|pair| {
-            let key = pair.split_once('=').map(|(key, _)| key).unwrap_or(pair);
-            let key = percent_decode_query(key);
-            key != "password" && key != "sslpassword"
+            // Decode the whole pair: `password%3Dsecret` and
+            // `options=-c%20password%3Dsecret` hide the key behind the
+            // encoding, so inspecting only the raw or decoded key is not enough.
+            let decoded = percent_decode_query(pair);
+            let key = decoded
+                .split_once('=')
+                .map(|(key, _)| key)
+                .unwrap_or(&decoded)
+                .trim()
+                .to_ascii_lowercase();
+            if matches!(key.as_str(), "password" | "sslpassword" | "passwd" | "pwd") {
+                return false;
+            }
+            !(key == "options" && decoded.to_ascii_lowercase().contains("password"))
         })
         .collect::<Vec<_>>()
         .join("&")
@@ -752,10 +763,23 @@ pub fn write_snapshot(snapshot: &Snapshot, output: &Path) -> Result<(), MigrateE
 
     let temporary = temporary_path(output);
     let result = (|| -> Result<(), MigrateError> {
-        let file = std::fs::File::create(&temporary).map_err(|source| MigrateError::Write {
-            path: temporary.clone(),
-            source,
-        })?;
+        // The temp name is predictable (pid + timestamp), so create it
+        // exclusively: two concurrent exports must not write into one file.
+        // The mode is applied at creation and again after, because creation is
+        // still masked by the process umask.
+        let mut options = std::fs::OpenOptions::new();
+        options.write(true).create_new(true);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            options.mode(0o600);
+        }
+        let file = options
+            .open(&temporary)
+            .map_err(|source| MigrateError::Write {
+                path: temporary.clone(),
+                source,
+            })?;
         #[cfg(unix)]
         {
             use std::os::unix::fs::PermissionsExt;
@@ -869,5 +893,21 @@ mod tests {
         let wrong_scheme = redacted_postgres_url("mysql://user:secret@db/microwave");
         assert_eq!(wrong_scheme, "<invalid PostgreSQL URL>");
         assert!(!wrong_scheme.contains("secret"));
+    }
+
+    #[test]
+    fn strips_encoded_and_option_embedded_passwords() {
+        for url in [
+            "postgres://db/microwave?password%3Dsecret",
+            "postgres://db/microwave?options=-c%20password%3Dsecret",
+            "postgres://db/microwave?options=-c+password%3Dsecret",
+        ] {
+            let redacted = redacted_postgres_url(url);
+            assert!(!redacted.contains("secret"), "{url} -> {redacted}");
+        }
+        assert_eq!(
+            redacted_postgres_url("postgres://db/microwave?sslmode=require"),
+            "postgres://db/microwave?sslmode=require"
+        );
     }
 }
