@@ -80,3 +80,29 @@ fn kv_pair_debug_redacts_password_reset_tokens_and_values() {
     let debug = format!("{ordinary:?}");
     assert!(debug.contains("ordinary-value"));
 }
+
+#[test]
+fn a_safe_export_keeps_non_secret_kvpair_state_and_blanks_secrets() {
+    let store = SqliteStore::open_in_memory().unwrap();
+    store.set_kv("maintenance:enabled", "true").unwrap();
+    store
+        .set_secret("otel", "headers", "Authorization: Bearer s3cr3t")
+        .unwrap();
+
+    let snapshot = store.export_snapshot_with_options(false).unwrap();
+
+    assert!(
+        snapshot
+            .kvpair
+            .iter()
+            .any(|row| row.key == "maintenance:enabled" && row.value.as_deref() == Some("true")),
+        "functional kvpair state must survive a safe export"
+    );
+    let secret = snapshot
+        .kvpair
+        .iter()
+        .find(|row| row.key.starts_with("secret:"))
+        .expect("the secret row stays identifiable");
+    assert!(secret.value.is_none(), "the secret value is redacted");
+    assert!(!serde_json::to_string(&snapshot).unwrap().contains("s3cr3t"));
+}

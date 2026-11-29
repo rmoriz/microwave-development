@@ -87,7 +87,17 @@ impl StoreSnapshot {
     /// keys, and ACLs, so it remains sensitive; it simply no longer contains
     /// long-lived bearer tokens or operator secret values.
     pub fn redact_secrets(&mut self) {
-        self.kvpair.clear();
+        // Session and password-reset keys are bearer tokens: drop the whole
+        // row. `secret:*` rows keep their (non-secret) name with no value, and
+        // everything else (e.g. `maintenance:enabled`) survives the round-trip.
+        self.kvpair.retain(|row| {
+            !(row.key.starts_with("id_session:") || row.key.starts_with("id_password_reset:"))
+        });
+        for row in &mut self.kvpair {
+            if row.key.starts_with("secret:") {
+                row.value = None;
+            }
+        }
         self.oauth_access_grants.clear();
         self.oauth_access_tokens.clear();
         for application in &mut self.oauth_applications {
@@ -493,10 +503,21 @@ pub struct KvPairRow {
 
 impl std::fmt::Debug for KvPairRow {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        if self.key.starts_with("id_password_reset:") {
+        // Password-reset and session keys *are* the bearer token, so the key
+        // must be hidden too. `secret:` keys name a secret (`secret:webui:...`)
+        // and can stay visible while the value is redacted.
+        if self.key.starts_with("id_password_reset:") || self.key.starts_with("id_session:") {
             return formatter
                 .debug_struct("KvPairRow")
-                .field("key", &"<redacted-password-reset>")
+                .field("key", &"<redacted>")
+                .field("value", &self.value.as_ref().map(|_| "<redacted>"))
+                .field("updated_at", &self.updated_at)
+                .finish();
+        }
+        if self.key.starts_with("secret:") {
+            return formatter
+                .debug_struct("KvPairRow")
+                .field("key", &self.key)
                 .field("value", &self.value.as_ref().map(|_| "<redacted>"))
                 .field("updated_at", &self.updated_at)
                 .finish();
