@@ -58,6 +58,7 @@ pub async fn authorize(
         .into_response());
     }
 
+    let csrf = crate::util::session_csrf_token(&headers).unwrap_or_else(crate::util::csrf_token);
     let body = format!(
         "<h1>Authorization Required</h1>\
          <h4>Authorize <strong>{name}</strong> to use your Chef account?</h4>\
@@ -68,6 +69,7 @@ pub async fn authorize(
          <input type=\"hidden\" name=\"response_type\" value=\"code\">\
          <input type=\"hidden\" name=\"state\" value=\"{state}\">\
          <input type=\"hidden\" name=\"scope\" value=\"{scope}\">\
+         <input type=\"hidden\" name=\"authenticity_token\" value=\"{csrf}\">\
          <button type=\"submit\" name=\"authorize\" value=\"1\">Yes</button>\
          <button type=\"submit\" name=\"deny\" value=\"1\">No, Thanks</button>\
          </form>",
@@ -75,9 +77,10 @@ pub async fn authorize(
         uid = escape_html(&request.application.uid),
         redirect_uri = escape_html(&request.redirect_uri),
         state = escape_html(request.state.as_deref().unwrap_or("")),
-        scope = escape_html(&request.scope)
+        scope = escape_html(&request.scope),
+        csrf = escape_html(&csrf)
     );
-    Ok(page("Authorization Required", &body).into_response())
+    Ok(crate::util::page_with_token("Authorization Required", &body, &csrf).into_response())
 }
 
 pub async fn authorize_approve(
@@ -86,6 +89,7 @@ pub async fn authorize_approve(
     request: Request,
 ) -> Result<Response, OAuthError> {
     let params = parse_params(request).await?;
+    crate::util::require_csrf(&headers, &params)?;
     let request = validate_authorization(
         &state,
         params.get("client_id").as_deref(),
@@ -142,6 +146,7 @@ pub async fn authorize_deny(
     request: Request,
 ) -> Result<Response, OAuthError> {
     let params = parse_params(request).await?;
+    crate::util::require_csrf(&headers, &params)?;
     let request = validate_authorization(
         &state,
         params.get("client_id").as_deref(),

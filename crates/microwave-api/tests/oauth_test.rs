@@ -404,9 +404,10 @@ async fn authorization_code_token_refresh_and_revoke_flow() {
         .await
         .unwrap();
     assert!(String::from_utf8_lossy(&html).contains("Authorization Required"));
+    let consent_csrf = csrf_token_from(&String::from_utf8_lossy(&html));
 
     let body = format!(
-        "client_id={}&redirect_uri={}&response_type=code&state=abc",
+        "client_id={}&redirect_uri={}&response_type=code&state=abc&authenticity_token={consent_csrf}",
         application.uid, "https://supermarket.example/cb"
     );
     let response = request(
@@ -847,10 +848,25 @@ async fn changes_password_and_regenerates_a_key() {
 
     let response = request(
         &app,
+        "GET",
+        "/id/profile",
+        "",
+        "",
+        &[
+            ("accept", "text/html".to_string()),
+            (header::COOKIE.as_str(), cookie.clone()),
+        ],
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let csrf = csrf_token_from(&body_text(response).await);
+    let body = format!("authenticity_token={csrf}&commit=Get+a+New+Key");
+    let response = request(
+        &app,
         "POST",
         "/id/profile/regen_key",
-        "",
-        "",
+        &body,
+        "application/x-www-form-urlencoded",
         &[(header::COOKIE.as_str(), cookie)],
     )
     .await;
@@ -872,10 +888,25 @@ async fn regen_key_takes_a_keypair_from_the_cache() {
 
     let response = request(
         &app,
+        "GET",
+        "/id/profile",
+        "",
+        "",
+        &[
+            ("accept", "text/html".to_string()),
+            (header::COOKIE.as_str(), cookie.clone()),
+        ],
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let csrf = csrf_token_from(&body_text(response).await);
+    let body = format!("authenticity_token={csrf}&commit=Get+a+New+Key");
+    let response = request(
+        &app,
         "POST",
         "/id/profile/regen_key",
-        "",
-        "",
+        &body,
+        "application/x-www-form-urlencoded",
         &[(header::COOKIE.as_str(), cookie)],
     )
     .await;
@@ -948,9 +979,27 @@ async fn application_form_posts_redirect_and_render_html() {
 
     let response = request(
         &app,
+        "GET",
+        "/id/oauth/applications/new",
+        "",
+        "",
+        &[
+            ("accept", "text/html".to_string()),
+            (header::COOKIE.as_str(), cookie.clone()),
+        ],
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let csrf = csrf_token_from(&body_text(response).await);
+    let body = format!(
+        "name=Supermarket&redirect_uri=https%3A%2F%2Fsupermarket.example%2Fcb\
+         &authenticity_token={csrf}"
+    );
+    let response = request(
+        &app,
         "POST",
         "/id/oauth/applications",
-        "name=Supermarket&redirect_uri=https%3A%2F%2Fsupermarket.example%2Fcb",
+        &body,
         "application/x-www-form-urlencoded",
         &[(header::COOKIE.as_str(), cookie.clone())],
     )
@@ -1092,22 +1141,25 @@ async fn pedant_signin_profile_show_update_password_and_key_reset_flow() {
     assert_eq!(response.status(), StatusCode::OK);
     let html = body_text(response).await;
     assert!(html.contains("Signed in as: alice"));
+    let profile_csrf = csrf_token_from(&html);
     assert!(html.contains("value=\"Alice\" id=\"user_first_name\""));
     assert!(html.contains("value=\"Q\" id=\"user_middle_name\""));
     assert!(html.contains("value=\"Liddell\" id=\"user_last_name\""));
     assert!(html.contains("value=\"alice@example.com\" id=\"user_email\""));
 
     // POST /id/profile with _method=PUT: names update, email is left alone.
-    let body = "_method=PUT&authenticity_token=token\
+    let body = format!(
+        "_method=PUT&authenticity_token={profile_csrf}\
                 &user%5Bfirst_name%5D=ALICE-FIRST\
                 &user%5Bmiddle_name%5D=ALICE-MIDDLE\
                 &user%5Blast_name%5D=ALICE-LAST\
-                &commit=Save+Changes";
+                &commit=Save+Changes"
+    );
     let response = request(
         &app,
         "POST",
         "/id/profile",
-        body,
+        &body,
         "application/x-www-form-urlencoded",
         &[
             ("accept", "text/html".to_string()),
@@ -1142,7 +1194,7 @@ async fn pedant_signin_profile_show_update_password_and_key_reset_flow() {
     // POST /id/profile/password with _method=PUT.
     let body = format!(
         "_method=PUT&current_password={PASSWORD}&new_password=barfoo\
-         &password_confirmation=barfoo&authenticity_token=token"
+         &password_confirmation=barfoo&authenticity_token={profile_csrf}"
     );
     let response = request(
         &app,
@@ -1169,7 +1221,7 @@ async fn pedant_signin_profile_show_update_password_and_key_reset_flow() {
         &app,
         "POST",
         "/id/profile/regen_key",
-        "authenticity_token=token&commit=Get+a+New+Key",
+        &format!("authenticity_token={profile_csrf}&commit=Get+a+New+Key"),
         "application/x-www-form-urlencoded",
         &[
             ("accept", "text/html".to_string()),
@@ -1300,4 +1352,30 @@ async fn confidential_client_must_authenticate_to_revoke() {
     )
     .await;
     assert_eq!(response.status(), StatusCode::OK);
+}
+
+#[tokio::test]
+async fn a_profile_form_post_without_the_session_token_is_rejected() {
+    let fixture = fixture().await;
+    let app = app(&fixture);
+    let (_, session) = sign_in(&app, "alice", PASSWORD).await;
+    let cookie = cookie_from(&session);
+
+    let body = "_method=PUT&authenticity_token=wrong&user%5Bfirst_name%5D=Hijacked";
+    let response = request(
+        &app,
+        "POST",
+        "/id/profile",
+        &body,
+        "application/x-www-form-urlencoded",
+        &[
+            ("accept", "text/html".to_string()),
+            (header::COOKIE.as_str(), cookie),
+        ],
+    )
+    .await;
+
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+    let user = fixture.state.sqlite().find_user("alice").unwrap().unwrap();
+    assert_ne!(user.first_name.as_deref(), Some("Hijacked"));
 }

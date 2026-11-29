@@ -2,7 +2,7 @@ use crate::error::OAuthError;
 use crate::state::OAuthState;
 use crate::util::{
     csrf_token, escape_html, page, page_with_token, parse_params, redirect, require_admin,
-    wants_json,
+    require_csrf, session_csrf_token, wants_json,
 };
 use axum::extract::{Path, Request, State};
 use axum::http::{HeaderMap, StatusCode};
@@ -25,7 +25,7 @@ pub async fn new_application(
         }))
         .into_response());
     }
-    let csrf = csrf_token();
+    let csrf = session_csrf_token(&headers).unwrap_or_else(csrf_token);
     let body = format!(
         "<h1>New application</h1>\
          <form method=\"post\" action=\"/id/oauth/applications\">\
@@ -88,6 +88,7 @@ pub async fn create_application(
 ) -> Result<Response, OAuthError> {
     require_admin(&state, &headers).await?;
     let params = parse_params(request).await?;
+    require_csrf(&headers, &params)?;
     let name = params
         .get("name")
         .ok_or_else(|| OAuthError::invalid_request("name is required"))?;
@@ -161,6 +162,7 @@ pub async fn update_application(
 ) -> Result<Response, OAuthError> {
     require_admin(&state, &headers).await?;
     let params = parse_params(request).await?;
+    require_csrf(&headers, &params)?;
     let name = params.get("name");
     let redirect_uri = params.get("redirect_uri");
     if name.is_none() && redirect_uri.is_none() {
