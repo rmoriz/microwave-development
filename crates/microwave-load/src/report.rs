@@ -139,17 +139,20 @@ pub fn write(
     Ok(markdown_path)
 }
 
-/// One report file, `0o644` regardless of the umask.
+/// One report file, `0o600` regardless of the umask.
+///
+/// The report records the server URL (which may carry credentials) and the
+/// caller's environment in the fingerprint, so it is not world-readable.
 fn write_file(path: &Path, contents: &[u8]) -> Result<(), LoadError> {
     let mut file = OpenOptions::new()
         .write(true)
         .create(true)
         .truncate(true)
-        .mode(0o644)
+        .mode(0o600)
         .open(path)?;
     file.write_all(contents)?;
     file.sync_all()?;
-    fs::set_permissions(path, fs::Permissions::from_mode(0o644))?;
+    fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
     Ok(())
 }
 

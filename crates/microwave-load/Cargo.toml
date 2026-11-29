@@ -9,6 +9,7 @@ rust-version.workspace = true
 base64.workspace = true
 chrono.workspace = true
 clap.workspace = true
+microwave-config = { path = "../microwave-config" }
 microwave-crypto = { path = "../microwave-crypto" }
 microwave-objectstore = { path = "../microwave-objectstore" }
 microwave-store = { path = "../microwave-store" }

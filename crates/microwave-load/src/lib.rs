@@ -252,7 +252,9 @@ fn write_books(data_dir: &Path, books: &[BookBlob]) -> Result<(), LoadError> {
 
 fn target(args: &SeedArgs) -> String {
     match &args.postgres_url {
-        Some(url) => format!("postgres {url}"),
+        // The URL routinely embeds user:password; the seed line goes to stdout
+        // and CI logs.
+        Some(url) => format!("postgres {}", microwave_config::redact_url_credentials(url)),
         None => args.data_dir.join("microwave.db").display().to_string(),
     }
 }
@@ -332,7 +334,7 @@ fn run_load(args: RunArgs) -> Result<(), LoadError> {
     );
     let nodes = targets.len();
     let config_json = serde_json::json!({
-        "server_url": args.server_url,
+        "server_url": microwave_config::redact_url_credentials(&args.server_url),
         "nodes": nodes,
         "concurrency": concurrency,
         "ramp_seconds": args.ramp,
