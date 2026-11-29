@@ -143,6 +143,18 @@ pub trait IdentityRepository: Send + Sync {
         creator_authz_id: Option<&str>,
     ) -> Result<Client, StoreError>;
 
+    /// Create a client with its ACL, default key and group memberships in one
+    /// transaction, so a crash cannot leave a partially provisioned client.
+    async fn create_client_provisioned(
+        &self,
+        org_id: &str,
+        name: &str,
+        validator: bool,
+        admin: bool,
+        creator_authz_id: Option<&str>,
+        public_key: Option<&str>,
+    ) -> Result<Client, StoreError>;
+
     async fn update_client(
         &self,
         org_id: &str,

@@ -533,6 +533,117 @@ impl SqliteStore {
         })
     }
 
+    /// Create a client, its ACL, its default key and its group memberships in
+    /// one transaction.
+    ///
+    /// The API cannot do this atomically across separate store calls; a crash
+    /// between them would leave a client that can neither authenticate nor act
+    /// as the admin it claims to be.
+    #[allow(clippy::too_many_arguments)]
+    pub fn create_client_provisioned(
+        &self,
+        org_id: &str,
+        name: &str,
+        validator: bool,
+        admin: bool,
+        creator_authz_id: Option<&str>,
+        public_key: Option<&str>,
+    ) -> Result<Client, StoreError> {
+        let id = new_id();
+        let now = now();
+        let mut connection = self.connection();
+        let transaction = connection.transaction()?;
+
+        let authz_id = new_id();
+        let container_authz_id: String = transaction
+            .query_row(
+                "SELECT authz_id FROM containers WHERE org_id = ?1 AND name = 'clients'",
+                [org_id],
+                |row| row.get(0),
+            )
+            .optional()?
+            .ok_or_else(|| StoreError::NotFound("container clients".into()))?;
+        transaction.execute(
+            "INSERT INTO authz_entities (authz_id, entity_type, org_id, created_at)
+             VALUES (?1, 'actor', ?2, ?3)",
+            params![authz_id, org_id, now],
+        )?;
+        transaction.execute(
+            "INSERT OR IGNORE INTO authz_acl_actor (target_authz_id, permission, actor_authz_id)
+             SELECT ?1, permission, actor_authz_id FROM authz_acl_actor
+             WHERE target_authz_id = ?2",
+            params![authz_id, container_authz_id],
+        )?;
+        transaction.execute(
+            "INSERT OR IGNORE INTO authz_acl_group (target_authz_id, permission, group_authz_id)
+             SELECT ?1, permission, group_authz_id FROM authz_acl_group
+             WHERE target_authz_id = ?2",
+            params![authz_id, container_authz_id],
+        )?;
+        transaction
+            .execute(
+                "INSERT INTO clients
+                 (id, org_id, authz_id, name, validator, admin, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?7)",
+                params![
+                    id,
+                    org_id,
+                    authz_id,
+                    name,
+                    validator as i64,
+                    admin as i64,
+                    now
+                ],
+            )
+            .map_err(|error| conflict(error, format!("client {name} already exists")))?;
+        let granted = creator_authz_id.unwrap_or(&authz_id);
+        crate::objects::grant_actor_all(&transaction, &authz_id, granted)?;
+        if !validator {
+            crate::objects::grant_actor_all(&transaction, &authz_id, &authz_id)?;
+        }
+
+        if let Some(public_key) = public_key {
+            transaction.execute(
+                "INSERT INTO actor_keys
+                 (actor_id, actor_type, key_name, public_key, key_version, expires_at,
+                  last_updated_by, created_at, updated_at)
+                 VALUES (?1, 'client', 'default', ?2, 1, 'infinity', '', ?3, ?3)",
+                params![id, public_key, now],
+            )?;
+        }
+        let group = |name: &str| -> Result<Option<String>, StoreError> {
+            Ok(transaction
+                .query_row(
+                    "SELECT authz_id FROM groups WHERE org_id = ?1 AND name = ?2",
+                    params![org_id, name],
+                    |row| row.get(0),
+                )
+                .optional()?)
+        };
+        for group_name in ["clients"].into_iter().chain(admin.then_some("admins")) {
+            if let Some(group_authz_id) = group(group_name)? {
+                transaction.execute(
+                    "INSERT OR IGNORE INTO authz_group_actors
+                     (group_authz_id, actor_authz_id)
+                     VALUES (?1, ?2)",
+                    params![group_authz_id, authz_id],
+                )?;
+            }
+        }
+        transaction.commit()?;
+
+        Ok(Client {
+            id,
+            org_id: org_id.into(),
+            authz_id,
+            name: name.into(),
+            validator,
+            admin,
+            created_at: now.clone(),
+            updated_at: now,
+        })
+    }
+
     pub fn update_client(
         &self,
         org_id: &str,

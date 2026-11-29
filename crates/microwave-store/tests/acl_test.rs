@@ -620,7 +620,7 @@ fn backfill_hands_a_legacy_container_to_admins_instead_of_inheriting() {
     let store = SqliteStore::open_in_memory().unwrap();
     let org = store.create_org("acme", "Acme Corp").unwrap();
     let legacy = store.create_container_for_org(&org.id, "legacy").unwrap();
-    let admins = store.create_group_for_org(&org.id, "admins").unwrap();
+    store.create_group_for_org(&org.id, "admins").unwrap();
     let users = store.create_group_for_org(&org.id, "users").unwrap();
     // The `containers` container grants read to every member so they can list
     // containers; inheriting that would hand them every individual container.

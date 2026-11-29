@@ -85,73 +85,35 @@ async fn create_client(
     } else {
         Some(auth.principal.authz_id.as_str())
     };
+    // Key material is generated before the store call, because generation is
+    // async and the store now provisions row, ACL, key and groups in one
+    // transaction.
+    let key_material = if let Some(public_key) = public_key {
+        Some((public_key, None))
+    } else if api_version.0 == 0 || create_key {
+        let (private_key, public_key) = state
+            .generate_keypair()
+            .await
+            .map_err(|_| ApiError::internal())?;
+        Some((public_key, Some(private_key)))
+    } else {
+        None
+    };
+
     let client = state
         .store
-        .create_client_with_acl(&org.id, &name, validator, admin, creator)
+        .create_client_provisioned(
+            &org.id,
+            &name,
+            validator,
+            admin,
+            creator,
+            key_material
+                .as_ref()
+                .map(|(public_key, _)| public_key.as_str()),
+        )
         .await
         .map_err(client_error)?;
-
-    // Upstream API v0 always provisions a default key when the request does not
-    // supply one. From v1 onward a key is only created when `create_key` or
-    // `public_key` asks for it; otherwise the client exists without a key.
-    //
-    // The row and ACL are already committed, so a failure in any follow-up
-    // step must remove the client again: otherwise a retry hits a conflict and
-    // a half-provisioned client (no key, no group) stays behind.
-    let provisioning: Result<Option<(String, Option<String>)>, ApiError> = async {
-        let key_material = if let Some(public_key) = public_key {
-            state
-                .store
-                .add_actor_key(&client.id, ActorType::Client, "default", &public_key)
-                .await
-                .map_err(ApiError::from)?;
-            Some((public_key, None))
-        } else if api_version.0 == 0 || create_key {
-            let (private_key, public_key) = state
-                .generate_keypair()
-                .await
-                .map_err(|_| ApiError::internal())?;
-            state
-                .store
-                .add_actor_key(&client.id, ActorType::Client, "default", &public_key)
-                .await
-                .map_err(ApiError::from)?;
-            Some((public_key, Some(private_key)))
-        } else {
-            None
-        };
-
-        if let Some(group) = state
-            .store
-            .find_group(&org.id, "clients")
-            .await
-            .map_err(ApiError::from)?
-        {
-            state
-                .store
-                .add_group_member(&group.authz_id, &client.authz_id)
-                .await
-                .map_err(ApiError::from)?;
-        }
-        if admin {
-            set_admin_membership(&state, org, &client, true).await?;
-        }
-        Ok(key_material)
-    }
-    .await;
-    let key_material = match provisioning {
-        Ok(key_material) => key_material,
-        Err(error) => {
-            if let Err(cleanup) = state.store.delete_client(&org.id, &name).await {
-                tracing::warn!(
-                    client = %name,
-                    %cleanup,
-                    "failed to roll back a half-created client"
-                );
-            }
-            return Err(error);
-        }
-    };
 
     crate::search::index::index_client(&state, org, &client).await;
 

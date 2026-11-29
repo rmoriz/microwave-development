@@ -180,6 +180,18 @@ impl IdentityRepository for SqliteStore {
         self.create_client_with_acl(org_id, name, validator, admin, creator_authz_id)
     }
 
+    async fn create_client_provisioned(
+        &self,
+        org_id: &str,
+        name: &str,
+        validator: bool,
+        admin: bool,
+        creator_authz_id: Option<&str>,
+        public_key: Option<&str>,
+    ) -> Result<Client, StoreError> {
+        self.create_client_provisioned(org_id, name, validator, admin, creator_authz_id, public_key)
+    }
+
     async fn update_client(
         &self,
         org_id: &str,

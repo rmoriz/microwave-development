@@ -801,6 +801,131 @@ impl IdentityRepository for PostgresStore {
         })
     }
 
+    #[allow(clippy::too_many_arguments)]
+    async fn create_client_provisioned(
+        &self,
+        org_id: &str,
+        name: &str,
+        validator: bool,
+        admin: bool,
+        creator_authz_id: Option<&str>,
+        public_key: Option<&str>,
+    ) -> Result<Client, StoreError> {
+        let id = new_id();
+        let timestamp = now();
+        let mut transaction = self.pool().begin().await.map_err(db)?;
+
+        let authz_id = new_id();
+        let container_authz_id: String = sqlx::query_scalar(
+            "SELECT authz_id FROM containers WHERE org_id = $1 AND name = 'clients'",
+        )
+        .bind(org_id)
+        .fetch_optional(&mut *transaction)
+        .await
+        .map_err(db)?
+        .ok_or_else(|| StoreError::NotFound("container clients".into()))?;
+        sqlx::query(
+            "INSERT INTO authz_entities (authz_id, entity_type, org_id, created_at)
+             VALUES ($1, 'actor', $2, $3)",
+        )
+        .bind(&authz_id)
+        .bind(org_id)
+        .bind(&timestamp)
+        .execute(&mut *transaction)
+        .await
+        .map_err(db)?;
+        sqlx::query(
+            "INSERT INTO authz_acl_actor (target_authz_id, permission, actor_authz_id)
+             SELECT $1, permission, actor_authz_id FROM authz_acl_actor
+             WHERE target_authz_id = $2
+             ON CONFLICT DO NOTHING",
+        )
+        .bind(&authz_id)
+        .bind(&container_authz_id)
+        .execute(&mut *transaction)
+        .await
+        .map_err(db)?;
+        sqlx::query(
+            "INSERT INTO authz_acl_group (target_authz_id, permission, group_authz_id)
+             SELECT $1, permission, group_authz_id FROM authz_acl_group
+             WHERE target_authz_id = $2
+             ON CONFLICT DO NOTHING",
+        )
+        .bind(&authz_id)
+        .bind(&container_authz_id)
+        .execute(&mut *transaction)
+        .await
+        .map_err(db)?;
+        sqlx::query(
+            "INSERT INTO clients
+             (id, org_id, authz_id, name, validator, admin, created_at, updated_at)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $7)",
+        )
+        .bind(&id)
+        .bind(org_id)
+        .bind(&authz_id)
+        .bind(name)
+        .bind(validator)
+        .bind(admin)
+        .bind(&timestamp)
+        .execute(&mut *transaction)
+        .await
+        .map_err(|error| unique(error, format!("client {name} already exists")))?;
+        let granted = creator_authz_id.unwrap_or(&authz_id);
+        crate::objects::grant_actor_all(&mut transaction, &authz_id, granted).await?;
+        if !validator {
+            crate::objects::grant_actor_all(&mut transaction, &authz_id, &authz_id).await?;
+        }
+
+        if let Some(public_key) = public_key {
+            sqlx::query(
+                "INSERT INTO actor_keys
+                 (actor_id, actor_type, key_name, public_key, key_version, expires_at,
+                  last_updated_by, created_at, updated_at)
+                 VALUES ($1, 'client', 'default', $2, 1, 'infinity', '', $3, $3)",
+            )
+            .bind(&id)
+            .bind(public_key)
+            .bind(&timestamp)
+            .execute(&mut *transaction)
+            .await
+            .map_err(db)?;
+        }
+        for group_name in ["clients"].into_iter().chain(admin.then_some("admins")) {
+            let group_authz_id: Option<String> =
+                sqlx::query_scalar("SELECT authz_id FROM groups WHERE org_id = $1 AND name = $2")
+                    .bind(org_id)
+                    .bind(group_name)
+                    .fetch_optional(&mut *transaction)
+                    .await
+                    .map_err(db)?;
+            if let Some(group_authz_id) = group_authz_id {
+                sqlx::query(
+                    "INSERT INTO authz_group_actors (group_authz_id, actor_authz_id)
+                     VALUES ($1, $2)
+                     ON CONFLICT DO NOTHING",
+                )
+                .bind(group_authz_id)
+                .bind(&authz_id)
+                .execute(&mut *transaction)
+                .await
+                .map_err(db)?;
+            }
+        }
+        transaction.commit().await.map_err(db)?;
+
+        Ok(Client {
+            id,
+            org_id: org_id.into(),
+            authz_id,
+            name: name.into(),
+            validator,
+            admin,
+            created_at: timestamp.clone(),
+            updated_at: timestamp,
+        })
+    }
+
     async fn update_client(
         &self,
         org_id: &str,
