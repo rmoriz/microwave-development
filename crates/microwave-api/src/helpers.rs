@@ -163,7 +163,15 @@ pub async fn require_global_container_permission(
         .find_global_container(container)
         .await
         .map_err(ApiError::from)?
-        .ok_or_else(ApiError::internal)?;
+        .ok_or_else(|| {
+            // The row is created by the bootstrap; log it instead of turning a
+            // broken installation into an unexplained 500.
+            tracing::error!(
+                container,
+                "global container is missing; the bootstrap did not complete"
+            );
+            ApiError::internal()
+        })?;
     require_permission(state, auth, &container.authz_id, permission).await
 }
 

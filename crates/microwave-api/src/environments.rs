@@ -298,6 +298,11 @@ async fn list_environment_cookbooks(
     let mut result = serde_json::Map::new();
     for (name, mut versions) in grouped {
         filter_versions(&mut versions, constraints.get(&name));
+        // A cookbook the environment excludes entirely is not "available in
+        // this environment"; do not answer with an empty entry.
+        if versions.is_empty() {
+            continue;
+        }
         sort_versions_descending(&mut versions);
         let versions = take_versions(versions, &num_versions);
         result.insert(
