@@ -108,7 +108,25 @@ async fn download(
     // buffered. Range requests slice the same buffer through `Bytes` instead
     // of copying the requested window, which keeps peak memory at one object
     // rather than one object plus the response body.
-    let data = match state.object_store.get(&organization, &checksum) {
+    // The trait is synchronous (std::fs in the local backend, blocking ureq in
+    // the S3 backend), so the read must not run on a runtime worker.
+    let (read, metadata) = {
+        let state = state.clone();
+        let organization = organization.clone();
+        let checksum = checksum.clone();
+        tokio::task::spawn_blocking(move || {
+            let read = state.object_store.get(&organization, &checksum);
+            let metadata = if read.is_ok() {
+                object_metadata(&state, &organization, &checksum)
+            } else {
+                Ok(None)
+            };
+            (read, metadata)
+        })
+        .await
+        .map_err(|_| ApiError::internal())?
+    };
+    let data = match read {
         Ok(data) => Bytes::from(data),
         Err(ObjectStoreError::NotFound) => return Err(ApiError::not_found("checksum not found")),
         Err(error) => {
@@ -120,7 +138,7 @@ async fn download(
             ))
         }
     };
-    let metadata = object_metadata(&state, &organization, &checksum).map_err(|error| {
+    let metadata = metadata.map_err(|error| {
         object_store_failure(&organization, "metadata", error, "object metadata failed")
     })?;
     let headers = object_headers(&checksum, metadata);
@@ -148,10 +166,18 @@ async fn head(
     Query(query): Query<TokenQuery>,
 ) -> Result<Response, ApiError> {
     authorized(&state, "GET", &organization, &checksum, &query)?;
-    let Some(metadata) = object_metadata(&state, &organization, &checksum).map_err(|error| {
+    let metadata = {
+        let state = state.clone();
+        let organization = organization.clone();
+        let checksum = checksum.clone();
+        tokio::task::spawn_blocking(move || object_metadata(&state, &organization, &checksum))
+            .await
+            .map_err(|_| ApiError::internal())?
+    }
+    .map_err(|error| {
         object_store_failure(&organization, "metadata", error, "object metadata failed")
-    })?
-    else {
+    })?;
+    let Some(metadata) = metadata else {
         return Ok(StatusCode::NOT_FOUND.into_response());
     };
     let mut headers = object_headers(&checksum, Some(metadata));
@@ -169,7 +195,15 @@ async fn upload(
     if md5_hex(&body) != checksum {
         return Ok(StatusCode::NOT_ACCEPTABLE.into_response());
     }
-    match state.object_store.put(&organization, &checksum, &body) {
+    let written = {
+        let store = state.object_store.clone();
+        let organization = organization.clone();
+        let checksum = checksum.clone();
+        tokio::task::spawn_blocking(move || store.put(&organization, &checksum, &body))
+            .await
+            .map_err(|_| ApiError::internal())?
+    };
+    match written {
         Ok(()) => {
             let mut headers = HeaderMap::new();
             if let Some(etag) = etag_value(&checksum) {
@@ -188,10 +222,15 @@ async fn delete_object(
     Query(query): Query<TokenQuery>,
 ) -> Result<Response, ApiError> {
     authorized(&state, "DELETE", &organization, &checksum, &query)?;
-    state
-        .object_store
-        .delete(&organization, &checksum)
-        .map_err(|_| ApiError::internal())?;
+    let removed = {
+        let store = state.object_store.clone();
+        let organization = organization.clone();
+        let checksum = checksum.clone();
+        tokio::task::spawn_blocking(move || store.delete(&organization, &checksum))
+            .await
+            .map_err(|_| ApiError::internal())?
+    };
+    removed.map_err(|_| ApiError::internal())?;
     Ok(StatusCode::NO_CONTENT.into_response())
 }
 
