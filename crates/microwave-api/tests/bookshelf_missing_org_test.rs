@@ -198,3 +198,97 @@ async fn head_and_get_answer_404_for_a_missing_blob() {
     let response = send(&app, "GET", &path, b"").await;
     assert_eq!(response.status(), StatusCode::NOT_FOUND);
 }
+
+/// A backend that stores bytes but cannot report metadata, like a custom
+/// implementation that relies on the trait default.
+#[derive(Default)]
+struct NoMetadataStore {
+    objects: std::sync::Mutex<std::collections::HashMap<String, Vec<u8>>>,
+}
+
+impl ObjectStore for NoMetadataStore {
+    fn put(
+        &self,
+        organization_id: &str,
+        checksum: &str,
+        data: &[u8],
+    ) -> Result<(), ObjectStoreError> {
+        self.objects
+            .lock()
+            .unwrap()
+            .insert(format!("{organization_id}/{checksum}"), data.to_vec());
+        Ok(())
+    }
+
+    fn get(&self, organization_id: &str, checksum: &str) -> Result<Vec<u8>, ObjectStoreError> {
+        self.objects
+            .lock()
+            .unwrap()
+            .get(&format!("{organization_id}/{checksum}"))
+            .cloned()
+            .ok_or(ObjectStoreError::NotFound)
+    }
+
+    fn exists(&self, organization_id: &str, checksum: &str) -> bool {
+        self.objects
+            .lock()
+            .unwrap()
+            .contains_key(&format!("{organization_id}/{checksum}"))
+    }
+
+    fn delete(&self, organization_id: &str, checksum: &str) -> Result<bool, ObjectStoreError> {
+        Ok(self
+            .objects
+            .lock()
+            .unwrap()
+            .remove(&format!("{organization_id}/{checksum}"))
+            .is_some())
+    }
+
+    fn metadata(
+        &self,
+        _organization_id: &str,
+        _checksum: &str,
+    ) -> Result<Option<ObjectMetadata>, ObjectStoreError> {
+        Ok(None)
+    }
+
+    fn presigned_url(
+        &self,
+        _method: &str,
+        _organization_id: &str,
+        _checksum: &str,
+    ) -> Result<String, ObjectStoreError> {
+        Ok(String::new())
+    }
+}
+
+#[tokio::test]
+async fn head_sizes_the_object_when_the_backend_reports_no_metadata() {
+    let state = support::state_with_pivotal();
+    let app = app_with(&state, NoMetadataStore::default());
+    let secret = state.config.object_store.secret.clone().unwrap();
+    let contents = b"blob without metadata";
+    let checksum = md5_hex(contents);
+
+    let response = send(
+        &app,
+        "PUT",
+        &object_path(&secret, &checksum, "PUT"),
+        contents,
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+
+    let response = send(&app, "HEAD", &object_path(&secret, &checksum, "GET"), b"").await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        response
+            .headers()
+            .get(axum::http::header::CONTENT_LENGTH)
+            .unwrap()
+            .to_str()
+            .unwrap(),
+        contents.len().to_string()
+    );
+}

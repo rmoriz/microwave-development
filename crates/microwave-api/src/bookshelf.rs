@@ -180,6 +180,26 @@ async fn head(
     let Some(metadata) = metadata else {
         return Ok(StatusCode::NOT_FOUND.into_response());
     };
+    // A backend that cannot report metadata falls back to a zero length, which
+    // would advertise an empty object. Size it with a single read.
+    let metadata = if metadata.len == 0 {
+        let state = state.clone();
+        let organization = organization.clone();
+        let checksum = checksum.clone();
+        match tokio::task::spawn_blocking(move || state.object_store.get(&organization, &checksum))
+            .await
+            .map_err(|_| ApiError::internal())?
+        {
+            Ok(data) => ObjectMetadata {
+                len: data.len() as u64,
+                modified: metadata.modified,
+            },
+            Err(ObjectStoreError::NotFound) => return Ok(StatusCode::NOT_FOUND.into_response()),
+            Err(_) => return Err(ApiError::internal()),
+        }
+    } else {
+        metadata
+    };
     let mut headers = object_headers(&checksum, Some(metadata));
     headers.insert(header::CONTENT_LENGTH, content_length(metadata.len));
     Ok((headers, StatusCode::OK).into_response())
