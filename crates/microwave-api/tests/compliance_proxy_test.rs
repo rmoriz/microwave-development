@@ -268,6 +268,22 @@ async fn upstream_status_and_body_are_preserved() {
 }
 
 #[tokio::test]
+async fn a_large_response_below_the_cap_is_relayed_completely() {
+    // 2 MiB is above the old one-megabyte buffer limit; the streamed relay must
+    // deliver it intact instead of answering 502.
+    let body = "x".repeat(2 * 1024 * 1024);
+    let (url, _) = start_mock(200, &body, Duration::ZERO).await;
+    let app = app_with_proxy(proxy_config(&url, None, 60_000)).await;
+
+    let response = app
+        .oneshot(signed_get("/organizations/acme/owners/foobar/compliance"))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(body_bytes(response).await.len(), body.len());
+}
+
+#[tokio::test]
 async fn traversal_segments_are_rejected_without_forwarding() {
     let (url, captured) = start_mock(200, "{}", Duration::ZERO).await;
     let app = app_with_proxy(proxy_config(&url, Some("service-token"), 10_000)).await;

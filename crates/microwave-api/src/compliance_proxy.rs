@@ -19,20 +19,17 @@ use axum::http::{header, HeaderMap, HeaderName, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::{Extension, Router};
+use futures_util::StreamExt;
 use microwave_store::ActorType;
 use std::time::Duration;
 
 /// Automate profile responses are small JSON documents. Bound the relay so a
 /// misbehaving upstream cannot exhaust server memory.
-/// Buffered response cap for the compliance proxy.
+/// Streaming response cap for the compliance proxy.
 ///
-/// The proxy is reachable without a Chef signature, so an unbounded relay
-/// would let any caller pull arbitrary memory through it. The body is
-/// therefore buffered and capped; a larger reply is answered `502` with an
-/// explicit "too large" message. Streaming it through a bounded adapter would
-/// relay large valid replies, but needs a stream dependency this crate does
-/// not have yet.
-const MAX_RESPONSE_BYTES: usize = 1_048_576;
+/// The body is relayed as a stream, so memory stays constant; the cap only
+/// stops an abusive upstream from feeding an endless response through.
+const MAX_RESPONSE_BYTES: usize = 64 * 1_048_576;
 const DEFAULT_TOKEN_HEADER: &str = "x-data-collector-token";
 
 pub fn routes() -> Router<AppState> {
@@ -154,35 +151,25 @@ async fn forward(
         .filter(|(name, _)| !is_hop_by_hop_header(name) && **name != header::CONTENT_LENGTH)
         .map(|(name, value)| (name.clone(), value.clone()))
         .collect();
-    let mut body = Vec::new();
-    loop {
-        match upstream.chunk().await {
-            Ok(Some(chunk)) => {
-                if body.len() + chunk.len() > MAX_RESPONSE_BYTES {
-                    tracing::warn!(
-                        url = upstream_url,
-                        "compliance proxy response exceeded size cap"
-                    );
-                    return ApiError::bad_gateway("compliance proxy response too large")
-                        .into_response();
-                }
-                body.extend_from_slice(&chunk);
-            }
-            Ok(None) => break,
-            Err(error) if error.is_timeout() => {
-                tracing::warn!(%error, url = upstream_url, "compliance proxy response timed out");
-                return ApiError::gateway_timeout("compliance proxy response timed out")
-                    .into_response();
-            }
-            Err(error) => {
-                tracing::warn!(%error, url = upstream_url, "failed to read compliance proxy response");
-                return ApiError::bad_gateway("failed to read compliance proxy response")
-                    .into_response();
+    // Stream the body instead of buffering it: the proxy is reachable without
+    // a Chef signature, so a buffered relay would let one caller allocate up to
+    // the cap, and an oversized valid reply failed with a 502 before any of it
+    // reached the client. The cap now aborts an abusive stream, and responses
+    // below it are relayed with constant memory.
+    let mut seen = 0usize;
+    let body = upstream.bytes_stream().map(move |chunk| match chunk {
+        Ok(chunk) => {
+            seen += chunk.len();
+            if seen > MAX_RESPONSE_BYTES {
+                Err(std::io::Error::other("compliance proxy response too large"))
+            } else {
+                Ok(chunk)
             }
         }
-    }
+        Err(error) => Err(std::io::Error::other(error.to_string())),
+    });
 
-    let mut response = Response::new(Body::from(body));
+    let mut response = Response::new(Body::from_stream(body));
     *response.status_mut() = status;
     for (name, value) in upstream_headers {
         response.headers_mut().append(name, value);
