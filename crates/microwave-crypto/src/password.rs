@@ -12,9 +12,12 @@ pub struct PasswordHash {
     pub hash_type: String,
 }
 
+/// Shortest accepted password, matching the message the API has always shown.
+pub const MIN_PASSWORD_LENGTH: usize = 6;
+
 /// Hash a password with bcrypt at the default cost.
 pub fn hash_password(password: &str) -> Result<PasswordHash, CryptoError> {
-    if password.is_empty() {
+    if password.chars().count() < MIN_PASSWORD_LENGTH {
         return Err(CryptoError::InvalidPassword);
     }
 

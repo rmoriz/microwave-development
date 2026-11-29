@@ -62,3 +62,10 @@ fn unknown_hash_type_is_rejected() {
 fn empty_password_is_rejected_for_hashing() {
     assert!(hash_password("").is_err());
 }
+
+#[test]
+fn rejects_a_password_shorter_than_the_documented_minimum() {
+    assert!(hash_password("short").is_err());
+    assert!(hash_password("12345").is_err());
+    assert!(hash_password("123456").is_ok());
+}

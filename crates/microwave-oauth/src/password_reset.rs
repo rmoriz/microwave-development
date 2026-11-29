@@ -211,8 +211,12 @@ async fn apply_update(
         return Err(OAuthError::forbidden("reset token is invalid or expired"));
     };
 
-    let hash = hash_password(&password)
-        .map_err(|_| OAuthError::invalid_request("password must not be empty"))?;
+    let hash = hash_password(&password).map_err(|_| {
+        OAuthError::invalid_request(format!(
+            "password must be at least {} characters",
+            microwave_crypto::MIN_PASSWORD_LENGTH
+        ))
+    })?;
     state
         .store
         .update_user(
