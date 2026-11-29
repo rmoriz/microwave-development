@@ -36,6 +36,13 @@ fn object_path(secret: &str, checksum: &str, method: &str) -> String {
     format!("/bookshelf/organizations/{ORG}/checksums/{checksum}?token={token}&exp={expires_at}")
 }
 
+async fn body_bytes(response: Response) -> Vec<u8> {
+    axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .unwrap()
+        .to_vec()
+}
+
 async fn send(app: &Router, method: &str, path: &str, body: &[u8]) -> Response {
     app.clone()
         .oneshot(
@@ -204,6 +211,7 @@ async fn head_and_get_answer_404_for_a_missing_blob() {
 #[derive(Default)]
 struct NoMetadataStore {
     objects: std::sync::Mutex<std::collections::HashMap<String, Vec<u8>>>,
+    fail_metadata: bool,
 }
 
 impl ObjectStore for NoMetadataStore {
@@ -250,6 +258,11 @@ impl ObjectStore for NoMetadataStore {
         _organization_id: &str,
         _checksum: &str,
     ) -> Result<Option<ObjectMetadata>, ObjectStoreError> {
+        if self.fail_metadata {
+            return Err(ObjectStoreError::Io(std::io::Error::other(
+                "metadata unavailable",
+            )));
+        }
         Ok(None)
     }
 
@@ -291,4 +304,32 @@ async fn head_sizes_the_object_when_the_backend_reports_no_metadata() {
             .unwrap(),
         contents.len().to_string()
     );
+}
+
+#[tokio::test]
+async fn a_metadata_failure_does_not_discard_a_successful_download() {
+    let state = support::state_with_pivotal();
+    let app = app_with(
+        &state,
+        NoMetadataStore {
+            fail_metadata: true,
+            ..Default::default()
+        },
+    );
+    let secret = state.config.object_store.secret.clone().unwrap();
+    let contents = b"bytes that must still be served";
+    let checksum = md5_hex(contents);
+
+    let response = send(
+        &app,
+        "PUT",
+        &object_path(&secret, &checksum, "PUT"),
+        contents,
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+
+    let response = send(&app, "GET", &object_path(&secret, &checksum, "GET"), b"").await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(body_bytes(response).await, contents);
 }

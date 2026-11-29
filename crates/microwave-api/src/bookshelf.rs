@@ -138,9 +138,16 @@ async fn download(
             ))
         }
     };
-    let metadata = metadata.map_err(|error| {
-        object_store_failure(&organization, "metadata", error, "object metadata failed")
-    })?;
+    // A metadata failure must not discard the bytes that were already read (on
+    // the S3 backend it is a second network round trip). Serve the blob
+    // without Last-Modified instead of answering 500.
+    let metadata = match metadata {
+        Ok(metadata) => metadata,
+        Err(error) => {
+            tracing::warn!(%error, "failed to read object metadata; continuing without it");
+            None
+        }
+    };
     let headers = object_headers(&checksum, metadata);
     let total = data.len() as u64;
 

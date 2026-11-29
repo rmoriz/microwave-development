@@ -128,7 +128,7 @@ async fn forward(
         request = request.header(header_name, token);
     }
 
-    let mut upstream = match request.send().await {
+    let upstream = match request.send().await {
         Ok(response) => response,
         Err(error) if error.is_timeout() => {
             tracing::warn!(%error, url = upstream_url, "compliance proxy request timed out");
