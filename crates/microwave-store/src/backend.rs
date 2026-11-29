@@ -512,7 +512,11 @@ pub trait ObjectRepository: Send + Sync {
     ) -> Result<Option<StoredObject>, StoreError>;
     async fn list_data_bags(&self, org_id: &str) -> Result<Vec<StoredObject>, StoreError>;
     async fn list_data_bag_names(&self, org_id: &str) -> Result<Vec<String>, StoreError>;
-    async fn delete_data_bag(&self, org_id: &str, name: &str) -> Result<(), StoreError>;
+    /// Delete a data bag and return the ids of the items it cascaded away.
+    ///
+    /// The caller de-indexes exactly those ids; listing them before the delete
+    /// would miss an item created in between.
+    async fn delete_data_bag(&self, org_id: &str, name: &str) -> Result<Vec<String>, StoreError>;
 
     async fn create_data_bag_item(
         &self,

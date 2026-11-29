@@ -620,8 +620,31 @@ impl ObjectRepository for PostgresStore {
         self.list_named_object_names("data_bags", org_id).await
     }
 
-    async fn delete_data_bag(&self, org_id: &str, name: &str) -> Result<(), StoreError> {
-        self.delete_named_object("data_bags", org_id, name).await
+    async fn delete_data_bag(&self, org_id: &str, name: &str) -> Result<Vec<String>, StoreError> {
+        let mut transaction = self.pool().begin().await.map_err(db)?;
+        let authz_id: String =
+            sqlx::query_scalar("SELECT authz_id FROM data_bags WHERE org_id = $1 AND name = $2")
+                .bind(org_id)
+                .bind(name)
+                .fetch_optional(&mut *transaction)
+                .await
+                .map_err(db)?
+                .ok_or_else(|| StoreError::NotFound(format!("data_bags {name}")))?;
+        let item_ids: Vec<String> = sqlx::query_scalar(
+            "SELECT id FROM data_bag_items WHERE org_id = $1 AND data_bag_name = $2",
+        )
+        .bind(org_id)
+        .bind(name)
+        .fetch_all(&mut *transaction)
+        .await
+        .map_err(db)?;
+        sqlx::query("DELETE FROM authz_entities WHERE authz_id = $1")
+            .bind(&authz_id)
+            .execute(&mut *transaction)
+            .await
+            .map_err(db)?;
+        transaction.commit().await.map_err(db)?;
+        Ok(item_ids)
     }
 
     async fn create_data_bag_item(

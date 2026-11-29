@@ -420,8 +420,28 @@ impl SqliteStore {
         self.list_named_object_names("data_bags", org_id)
     }
 
-    pub fn delete_data_bag(&self, org_id: &str, name: &str) -> Result<(), StoreError> {
-        self.delete_named_object("data_bags", org_id, name)
+    pub fn delete_data_bag(&self, org_id: &str, name: &str) -> Result<Vec<String>, StoreError> {
+        let mut connection = self.connection();
+        let transaction = connection.transaction()?;
+        let authz_id: String = transaction
+            .query_row(
+                "SELECT authz_id FROM data_bags WHERE org_id = ?1 AND name = ?2",
+                params![org_id, name],
+                |row| row.get(0),
+            )
+            .optional()?
+            .ok_or_else(|| StoreError::NotFound(format!("data_bags {name}")))?;
+        let item_ids = {
+            let mut statement = transaction.prepare(
+                "SELECT id FROM data_bag_items WHERE org_id = ?1 AND data_bag_name = ?2",
+            )?;
+            let rows = statement.query_map(params![org_id, name], |row| row.get(0))?;
+            rows.collect::<Result<Vec<String>, _>>()?
+        };
+        // The bag row and its items cascade from the authz entity.
+        transaction.execute("DELETE FROM authz_entities WHERE authz_id = ?1", [authz_id])?;
+        transaction.commit()?;
+        Ok(item_ids)
     }
 
     pub fn create_data_bag_item(

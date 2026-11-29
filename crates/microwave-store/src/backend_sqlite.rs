@@ -744,7 +744,7 @@ impl ObjectRepository for SqliteStore {
         self.list_data_bag_names(org_id)
     }
 
-    async fn delete_data_bag(&self, org_id: &str, name: &str) -> Result<(), StoreError> {
+    async fn delete_data_bag(&self, org_id: &str, name: &str) -> Result<Vec<String>, StoreError> {
         self.delete_data_bag(org_id, name)
     }
 

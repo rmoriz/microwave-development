@@ -178,18 +178,15 @@ async fn delete_data_bag(
         .map_err(ApiError::from)?
         .ok_or_else(|| data_bag_not_found(&bag_name))?;
     require_permission(&state, &auth, &bag.authz_id, Permission::Delete).await?;
-    let items = state
-        .store
-        .list_data_bag_items(&org.id, &bag_name)
-        .await
-        .map_err(ApiError::from)?;
-    state
+    // The store returns the ids it cascaded away, so an item created between a
+    // pre-read and the delete cannot be left behind in the search index.
+    let removed = state
         .store
         .delete_data_bag(&org.id, &bag_name)
         .await
         .map_err(ApiError::from)?;
-    for item in items {
-        crate::search::index::delete_document(&state, &org.id, &item.id).await;
+    for item_id in removed {
+        crate::search::index::delete_document(&state, &org.id, &item_id).await;
     }
     Ok(Json(json!({
         "name": bag_name,
