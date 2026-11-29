@@ -483,7 +483,10 @@ fn forbid_authenticating_key(
     target: &KeyTarget,
     key_name: &str,
 ) -> Result<(), ApiError> {
-    if auth.principal.actor_id == target.actor_id && auth.key_name.as_deref() == Some(key_name) {
+    if auth.principal.actor_id == target.actor_id
+        && auth.principal.actor_type == target.actor_type
+        && auth.key_name.as_deref() == Some(key_name)
+    {
         return Err(ApiError::forbidden_string(format!(
             "The key '{key_name}' was used to authenticate this request and cannot be modified or deleted."
         )));

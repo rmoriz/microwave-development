@@ -625,7 +625,11 @@ async fn principal_json(state: &AppState, principal: &Principal) -> Result<Value
         .find_principal_keys(principal)
         .await
         .map_err(ApiError::from)?;
-    let public_key = keys.first().map(|key| key.public_key.as_str());
+    let public_key = keys
+        .iter()
+        .find(|key| key.key_name == "default")
+        .or_else(|| keys.first())
+        .map(|key| key.public_key.as_str());
     let org_member = match principal.actor_type {
         ActorType::Client => true,
         ActorType::User => match principal.org_id.as_deref() {
