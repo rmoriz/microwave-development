@@ -35,10 +35,11 @@ async fn handle(
         Ok(ctx) => ctx,
         Err(response) => return response,
     };
-    // Org and principal stay bounded even on the MCP surface; the still
-    // running `rmcp` service keeps both permits for the whole call.
+    // Org and principal stay bounded even on the MCP surface. The permits are
+    // moved into the response body below, so they cover the whole call and not
+    // just the time until the head exists.
     let log = crate::limits::layer::RejectionLog::of(&request);
-    let (_org_permit, _principal_permit) = match crate::limits::layer::check_org_principal(
+    let (org_permit, principal_permit) = match crate::limits::layer::check_org_principal(
         &state,
         &log,
         Some(&ctx.org),
@@ -58,8 +59,9 @@ async fn handle(
     let response = service
         .oneshot(request)
         .await
-        .expect("rmcp service is infallible");
-    response.map(Body::new)
+        .expect("rmcp service is infallible")
+        .map(Body::new);
+    crate::limits::layer::hold_until_body_ends(response, vec![org_permit, principal_permit])
 }
 
 fn server_config(state: &AppState) -> StreamableHttpServerConfig {

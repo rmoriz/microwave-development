@@ -221,7 +221,7 @@ pub async fn bookshelf_org_gate(
 /// Axum drops the future returned by `next.run` as soon as the response head
 /// exists, so a plain `drop(permit)` after that call only bounds the handler,
 /// not the transfer.
-fn hold_until_body_ends(response: Response, permits: Vec<LimitPermit>) -> Response {
+pub(crate) fn hold_until_body_ends(response: Response, permits: Vec<LimitPermit>) -> Response {
     let (parts, body) = response.into_parts();
     Response::from_parts(
         parts,
