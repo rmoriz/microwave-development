@@ -223,8 +223,8 @@ url = "sqlite://$database"
 node_license = 25
 upgrade_url = "https://www.chef.io/pricing"
 
-# Pedant fires thousands of requests from a single principal without retrying a
-# `503`, so the gates stay enabled but the buckets are far wider than the
+# Pedant fires thousands of requests from a single principal without retrying
+# a 503, so the gates stay enabled but the buckets are far wider than the
 # production defaults.
 [limits]
 queue_timeout_ms = 5000
