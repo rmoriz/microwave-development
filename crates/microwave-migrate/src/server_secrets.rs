@@ -311,12 +311,17 @@ pub fn apply_server_secrets(plan: &ServerSecretsPlan) -> Result<usize, MigrateEr
     }
 
     let mut committed = Vec::with_capacity(staged.len());
-    for staged_write in staged {
+    let mut remaining = staged;
+    while !remaining.is_empty() {
+        let staged_write = remaining.remove(0);
         match commit_staged(&staged_write) {
             Ok(()) => committed.push(staged_write),
             Err(error) => {
                 let rollback = rollback_committed(&committed);
                 cleanup_failed_stage(&staged_write);
+                // Entries that were never attempted still hold temp and backup
+                // files; without this they survive a failed import.
+                cleanup_staged(&remaining);
                 if let Err(rollback_error) = rollback {
                     return Err(MigrateError::ServerSecrets(format!(
                         "secret commit failed: {error}; rollback also failed: {rollback_error}"
@@ -357,9 +362,20 @@ fn stage_secret(write: &ServerSecretWrite, force: bool) -> Result<StagedSecret, 
     let backup = if write.target.is_file() {
         let backup = temporary_path(&write.target, "bak");
         match std::fs::copy(&write.target, &backup) {
-            Ok(_) => Some(backup),
+            Ok(_) => {
+                // `fs::copy` reproduces the source mode, which may be wider than
+                // private; the backup must not be readable while it exists.
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    let _ =
+                        std::fs::set_permissions(&backup, std::fs::Permissions::from_mode(0o600));
+                }
+                Some(backup)
+            }
             Err(source) => {
                 let _ = std::fs::remove_file(&temporary);
+                let _ = std::fs::remove_file(&backup);
                 return Err(MigrateError::Write {
                     path: backup,
                     source,
@@ -439,21 +455,32 @@ fn commit_staged(staged: &StagedSecret) -> Result<(), MigrateError> {
 }
 
 fn rollback_committed(committed: &[StagedSecret]) -> Result<(), MigrateError> {
+    let mut first_error = None;
     for staged in committed.iter().rev() {
-        match &staged.backup {
+        let restored = match &staged.backup {
             Some(backup) => {
                 let _ = std::fs::remove_file(&staged.target);
                 std::fs::rename(backup, &staged.target).map_err(|source| MigrateError::Write {
                     path: staged.target.clone(),
                     source,
-                })?;
+                })
             }
             None => {
                 let _ = std::fs::remove_file(&staged.target);
+                Ok(())
+            }
+        };
+        // Keep restoring the remaining files; report the first failure.
+        if let Err(error) = restored {
+            if first_error.is_none() {
+                first_error = Some(error);
             }
         }
     }
-    Ok(())
+    match first_error {
+        Some(error) => Err(error),
+        None => Ok(()),
+    }
 }
 
 fn cleanup_failed_stage(staged: &StagedSecret) {

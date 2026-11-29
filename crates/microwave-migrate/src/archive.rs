@@ -132,7 +132,7 @@ struct SecretsManifestEntry {
     mode: u32,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 enum PrivateFileKind {
     DataDir,
@@ -284,7 +284,7 @@ fn collect_private_files(
 ) -> Result<Vec<PrivateFile>, MigrateError> {
     let data_dir = options.data_dir.as_deref().unwrap_or(default_data_dir);
     let mut files = Vec::new();
-    let mut seen = HashSet::new();
+    let mut seen: HashSet<(PrivateFileKind, PathBuf)> = HashSet::new();
 
     for name in DATA_DIR_PRIVATE_FILES {
         let path = data_dir.join(name);
@@ -371,7 +371,7 @@ fn collect_private_files(
 
 fn add_private_file(
     files: &mut Vec<PrivateFile>,
-    seen: &mut HashSet<PathBuf>,
+    seen: &mut HashSet<(PrivateFileKind, PathBuf)>,
     kind: PrivateFileKind,
     path: &Path,
     relative_path: Option<String>,
@@ -381,7 +381,10 @@ fn add_private_file(
         path: path.to_path_buf(),
         source,
     })?;
-    if !seen.insert(canonical) {
+    // Key by kind, not only by source: --tls-cert and --tls-key may point at
+    // the same combined PEM, and dropping the second entry would leave the
+    // configured key path un-restored.
+    if !seen.insert((kind, canonical)) {
         return Ok(());
     }
     let data = fs::read(path).map_err(|source| MigrateError::Read {
@@ -1107,7 +1110,8 @@ fn plan_private_files(
     options: &PrivateKeyImportOptions,
 ) -> Result<Vec<PlannedPrivateFile>, MigrateError> {
     let data_dir = options.data_dir.as_deref().unwrap_or(fallback_data_dir);
-    let mut destinations = HashSet::new();
+    let mut destinations: std::collections::HashMap<PathBuf, PathBuf> =
+        std::collections::HashMap::new();
     let mut plan = Vec::new();
 
     for private in extracted {
@@ -1173,12 +1177,28 @@ fn plan_private_files(
             }
         };
 
-        if !destinations.insert(destination.clone()) {
+        if let Some(existing) = destinations.get(&destination) {
+            // A combined cert+key PEM is archived once per kind and both map to
+            // the same configured path. Identical bytes are one restore; two
+            // different files for one destination stay an error.
+            let existing = fs::read(existing).map_err(|source| MigrateError::Read {
+                path: existing.clone(),
+                source,
+            })?;
+            let incoming =
+                fs::read(&private.staging_path).map_err(|source| MigrateError::Read {
+                    path: private.staging_path.clone(),
+                    source,
+                })?;
+            if existing == incoming {
+                continue;
+            }
             return Err(MigrateError::Archive(format!(
                 "archive maps more than one private file to {}",
                 destination.display()
             )));
         }
+        destinations.insert(destination.clone(), private.staging_path.clone());
         validate_private_destination_parent(&destination)?;
         match fs::symlink_metadata(&destination) {
             Ok(metadata) => {
@@ -1622,7 +1642,10 @@ fn write_archive(
 }
 
 fn append_bookshelf<W: Write>(builder: &mut Builder<W>, root: &Path) -> Result<(), MigrateError> {
-    match fs::symlink_metadata(root) {
+    // The root may be a symlink to the real bookshelf directory (that is how an
+    // operator swaps a bookshelf aside), so follow it here. Nested symlinks are
+    // still rejected by `append_directory`.
+    match fs::metadata(root) {
         Ok(metadata) if metadata.is_dir() => {}
         Ok(_) => {
             return Err(MigrateError::Archive(format!(
