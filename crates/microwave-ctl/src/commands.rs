@@ -266,13 +266,15 @@ fn write_private_key(path: &Path, private_key: &str) -> Result<(), CtlError> {
         options.mode(0o600);
     }
     let mut file = options.open(path)?;
-    file.write_all(private_key.trim().as_bytes())?;
-    file.write_all(b"\n")?;
+    // An existing file may be world-readable; tighten the already-open handle
+    // before the key is written, not after.
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))?;
+        file.set_permissions(std::fs::Permissions::from_mode(0o600))?;
     }
+    file.write_all(private_key.trim().as_bytes())?;
+    file.write_all(b"\n")?;
     Ok(())
 }
 
