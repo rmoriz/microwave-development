@@ -2404,21 +2404,35 @@ pub fn redact_url_credentials(url: &str) -> String {
     let Ok(mut parsed) = url::Url::parse(url) else {
         return redact_url_userinfo(url);
     };
+    let mut redacted = false;
     if parsed.password().is_some() {
         let _ = parsed.set_password(Some("***"));
+        redacted = true;
     }
     if parsed.query().is_some() {
         let mut query = url::form_urlencoded::Serializer::new(String::new());
+        let mut query_redacted = false;
         for (key, value) in parsed.query_pairs() {
             if is_secret_query_key(&key) {
                 query.append_pair(&key, "***");
+                query_redacted = true;
             } else {
                 query.append_pair(&key, &value);
             }
         }
-        parsed.set_query(Some(&query.finish()));
+        if query_redacted {
+            parsed.set_query(Some(&query.finish()));
+            redacted = true;
+        }
     }
-    parsed.to_string()
+    // Leave a value without credentials byte-for-byte unchanged: `Url` would
+    // otherwise normalize it (trailing slash, query re-encoding) and callers
+    // record this string as the source URL.
+    if redacted {
+        parsed.to_string()
+    } else {
+        url.to_string()
+    }
 }
 
 /// Query parameters that carry a credential, including libpq `options`, which
@@ -2507,7 +2521,7 @@ mod redaction_tests {
         // An `@` in the query must not swallow the real host and path.
         assert_eq!(
             redact_url_credentials("postgres://user:s3cr3t@db/app?application_name=a@b"),
-            "postgres://user:***@db/app?application_name=a%40b"
+            "postgres://user:***@db/app?application_name=a@b"
         );
     }
 
