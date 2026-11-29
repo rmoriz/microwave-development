@@ -58,11 +58,15 @@ async fn put_cookbook(app: &Router, name: &str, version: &str) {
 }
 
 async fn get_cookbook(app: &Router, name: &str) -> (StatusCode, Value) {
+    get_cookbook_query(app, name, "").await
+}
+
+async fn get_cookbook_query(app: &Router, name: &str, query: &str) -> (StatusCode, Value) {
     let response = app
         .clone()
         .oneshot(support::signed_request(
             "GET",
-            &format!("/organizations/acme/cookbooks/{name}"),
+            &format!("/organizations/acme/cookbooks/{name}{query}"),
             b"",
             SignVersion::V1_3,
             "pivotal",
@@ -92,4 +96,11 @@ async fn cookbook_versions_are_listed_newest_first() {
         .map(|version| version["version"].as_str().unwrap())
         .collect();
     assert_eq!(versions, ["2.0.0", "1.10.0", "1.2.3"]);
+
+    // Upstream's `num_versions` parameter caps the list.
+    let (status, body) = get_cookbook_query(&app, "apache", "?num_versions=1").await;
+    assert_eq!(status, StatusCode::OK);
+    let versions = body["apache"]["versions"].as_array().unwrap();
+    assert_eq!(versions.len(), 1);
+    assert_eq!(versions[0]["version"], "2.0.0");
 }

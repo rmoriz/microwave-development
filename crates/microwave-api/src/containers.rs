@@ -1,5 +1,7 @@
 use crate::chef_json::ChefJson;
-use crate::helpers::{base_url, location_headers, organization, require_permission};
+use crate::helpers::{
+    base_url, container_authz, location_headers, organization, require_permission,
+};
 use crate::{ApiError, AppState, AuthContext};
 use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode};
@@ -106,10 +108,6 @@ async fn delete_container(
         .await
         .map_err(ApiError::from)?;
     Ok(Json(response))
-}
-
-async fn container_authz(state: &AppState, org: &Org, name: &str) -> Result<String, ApiError> {
-    Ok(find_container(state, org, name).await?.authz_id)
 }
 
 async fn find_container(state: &AppState, org: &Org, name: &str) -> Result<Container, ApiError> {

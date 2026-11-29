@@ -1,5 +1,5 @@
 use crate::chef_json::NegotiatedChefJson;
-use crate::cookbooks::{parse_num_versions, NumVersions};
+use crate::cookbooks::{parse_num_versions, sort_versions_descending, NumVersions};
 use crate::helpers::{
     base_url, container_authz, location_headers, organization, require_permission,
 };
@@ -449,14 +449,6 @@ fn filter_versions(versions: &mut Vec<StoredCookbookVersion>, constraint: Option
             .map(|version| constraint.matches(&version))
             .unwrap_or(false)
     });
-}
-
-pub(crate) fn sort_versions_descending(versions: &mut [StoredCookbookVersion]) {
-    versions.sort_by_key(|version| std::cmp::Reverse(version_key(&version.version)));
-}
-
-fn version_key(version: &str) -> (i64, i64, i64) {
-    microwave_store::parse_version(version).unwrap_or((0, 0, 0))
 }
 
 fn take_versions(

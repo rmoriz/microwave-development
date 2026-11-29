@@ -100,6 +100,7 @@ async fn get_cookbook(
     Extension(auth): Extension<AuthContext>,
     Path((_organization, name)): Path<(String, String)>,
     headers: HeaderMap,
+    Query(query): Query<HashMap<String, String>>,
 ) -> Result<Json<Value>, ApiError> {
     let org = organization(&auth)?;
     let container = container_authz(&state, org, "cookbooks").await?;
@@ -134,6 +135,12 @@ async fn get_cookbook(
     // DESC, minor DESC, patch DESC`), so 2.0.0 sorts before 1.10.0, which sorts
     // before 1.2.3.
     sort_versions_descending(&mut versions);
+    // Upstream accepts `num_versions` here and defaults to every version.
+    let num_versions = parse_num_versions(query.get("num_versions"), NumVersions::All)?;
+    let versions = match num_versions {
+        NumVersions::All => versions,
+        NumVersions::Count(count) => versions.into_iter().take(count).collect(),
+    };
     let base = base_url(&headers, &state);
     let mut result = Map::new();
     result.insert(name.clone(), cookbook_entry(&base, org, &name, &versions));

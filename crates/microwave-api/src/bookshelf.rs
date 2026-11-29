@@ -412,7 +412,12 @@ pub fn checksums_from_body(body: &serde_json::Value) -> Result<Vec<String>, ApiE
 }
 
 fn is_md5_hex(value: &str) -> bool {
-    value.len() == 32 && value.bytes().all(|byte| byte.is_ascii_hexdigit())
+    // Lowercase only: the upload path compares the client's checksum with the
+    // lowercase hex it computes, so an uppercase key could never be fulfilled.
+    value.len() == 32
+        && value
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
 }
 
 pub fn checksum_map(

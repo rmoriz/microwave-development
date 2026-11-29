@@ -86,24 +86,36 @@ fn not_acceptable() -> ApiError {
 /// omit it. Media ranges with `q=0` are ignored, and `application/*`/`*/*`
 /// concedes JSON.
 fn accepts_json(headers: &HeaderMap) -> bool {
-    let Some(value) = headers
-        .get(header::ACCEPT)
-        .and_then(|value| value.to_str().ok())
-    else {
-        return true;
-    };
-    if value.trim().is_empty() {
-        return true;
+    let mut seen = false;
+    for value in headers.get_all(header::ACCEPT) {
+        let Ok(value) = value.to_str() else {
+            continue;
+        };
+        seen = true;
+        if value.trim().is_empty() {
+            return true;
+        }
+        // Multiple `Accept` lines are legal and must all be considered.
+        if value.split(',').any(|range| {
+            let mut parts = range.split(';');
+            let media_type = parts.next().unwrap_or_default().trim();
+            let quality = parts
+                .filter_map(|parameter| {
+                    let (name, value) = parameter.trim().split_once('=')?;
+                    name.trim()
+                        .eq_ignore_ascii_case("q")
+                        .then(|| value.trim().parse::<f32>().ok())
+                        .flatten()
+                })
+                .next()
+                .unwrap_or(1.0);
+            quality > 0.0 && media_type_accepts_json(media_type)
+        }) {
+            return true;
+        }
     }
-    value.split(',').any(|range| {
-        let mut parts = range.split(';');
-        let media_type = parts.next().unwrap_or_default().trim();
-        let quality = parts
-            .filter_map(|parameter| parameter.trim().strip_prefix("q="))
-            .find_map(|quality| quality.trim().parse::<f32>().ok())
-            .unwrap_or(1.0);
-        quality > 0.0 && media_type_accepts_json(media_type)
-    })
+    // A missing (or unreadable) header means "anything".
+    !seen
 }
 
 fn media_type_accepts_json(media_type: &str) -> bool {

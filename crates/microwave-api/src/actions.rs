@@ -639,6 +639,11 @@ fn strip_port(host: String) -> String {
             .map(|(address, _)| format!("[{address}]"))
             .unwrap_or(host);
     }
+    if host.matches(':').count() > 1 {
+        // An unbracketed IPv6 literal: splitting at the first colon would
+        // return an empty host.
+        return host;
+    }
     host.split_once(':')
         .map(|(name, _)| name.to_string())
         .unwrap_or(host)
@@ -933,6 +938,19 @@ fn parent_type(resource: &str) -> &'static str {
 
 #[cfg(test)]
 mod tests {
+    use super::strip_port;
+
+    #[test]
+    fn keeps_an_unbracketed_ipv6_host_intact() {
+        assert_eq!(strip_port("::1".to_string()), "::1");
+        assert_eq!(strip_port("2001:db8::1".to_string()), "2001:db8::1");
+        assert_eq!(
+            strip_port("chef.example.com:8000".to_string()),
+            "chef.example.com"
+        );
+        assert_eq!(strip_port("[::1]:8000".to_string()), "[::1]");
+    }
+
     use super::*;
     use axum::http::HeaderValue;
 
