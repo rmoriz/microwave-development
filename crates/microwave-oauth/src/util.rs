@@ -304,7 +304,8 @@ pub fn page_with_token(title: &str, body: &str, csrf: &str) -> Html<String> {
         "<!doctype html><html><head><meta charset=\"utf-8\">\
          <meta name=\"csrf-token\" content=\"{csrf}\" />\
          <title>{title}</title></head><body>{body}</body></html>",
-        title = escape_html(title)
+        title = escape_html(title),
+        csrf = escape_html(csrf)
     ))
 }
 
