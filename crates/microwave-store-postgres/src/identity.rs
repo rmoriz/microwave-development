@@ -476,6 +476,12 @@ impl IdentityRepository for PostgresStore {
         let (first_set, first_value) = profile(&patch.first_name);
         let (middle_set, middle_value) = profile(&patch.middle_name);
         let (last_set, last_value) = profile(&patch.last_name);
+        // The account row and its server-admins membership move together.
+        let admin_group = match patch.admin {
+            Some(_) => Some(self.ensure_global_group("server-admins").await?.authz_id),
+            None => None,
+        };
+        let mut transaction = self.pool().begin().await.map_err(db)?;
         let result = sqlx::query(
             "UPDATE users
              SET username = $2,
@@ -513,7 +519,7 @@ impl IdentityRepository for PostgresStore {
         .bind(last_set)
         .bind(last_value)
         .bind(&timestamp)
-        .execute(self.pool())
+        .execute(&mut *transaction)
         .await
         .map_err(|error| {
             unique(
@@ -524,16 +530,31 @@ impl IdentityRepository for PostgresStore {
         if result.rows_affected() == 0 {
             return Err(StoreError::NotFound(format!("user {username}")));
         }
-        if let Some(admin) = patch.admin {
-            let group = self.ensure_global_group("server-admins").await?;
+        if let (Some(admin), Some(group)) = (patch.admin, admin_group.as_deref()) {
             if admin {
-                self.add_group_member(&group.authz_id, &current.authz_id)
-                    .await?;
+                sqlx::query(
+                    "INSERT INTO authz_group_actors (group_authz_id, actor_authz_id)
+                     VALUES ($1, $2)
+                     ON CONFLICT DO NOTHING",
+                )
+                .bind(group)
+                .bind(&current.authz_id)
+                .execute(&mut *transaction)
+                .await
+                .map_err(db)?;
             } else {
-                self.remove_group_member(&group.authz_id, &current.authz_id)
-                    .await?;
+                sqlx::query(
+                    "DELETE FROM authz_group_actors
+                     WHERE group_authz_id = $1 AND actor_authz_id = $2",
+                )
+                .bind(group)
+                .bind(&current.authz_id)
+                .execute(&mut *transaction)
+                .await
+                .map_err(db)?;
             }
         }
+        transaction.commit().await.map_err(db)?;
         self.find_user(new_username)
             .await?
             .ok_or_else(|| StoreError::NotFound(format!("user {new_username}")))
