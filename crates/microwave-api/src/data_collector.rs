@@ -22,6 +22,10 @@ use subtle::ConstantTimeEq;
 /// server's memory.
 const MAX_RESPONSE_BYTES: usize = 1_048_576;
 
+/// Largest accepted data-collector request body. A converged run with many
+/// resources is forwarded verbatim, so the default 2 MiB cap is too small.
+const MAX_REQUEST_BYTES: usize = 16 * 1_048_576;
+
 /// The token used both to authenticate inbound requests and to authenticate
 /// the forwarded request. Configuration wins, then the `data_collector.token`
 /// secret populated by `microwave-ctl set-secret data_collector token`.
@@ -62,10 +66,14 @@ pub(crate) async fn has_valid_token(state: &AppState, headers: &HeaderMap) -> bo
 }
 
 pub fn routes() -> Router<AppState> {
-    Router::new().route(
-        "/organizations/{organization}/data-collector",
-        post(forward),
-    )
+    Router::new()
+        .route(
+            "/organizations/{organization}/data-collector",
+            post(forward),
+        )
+        // `run_converge` payloads with many resources routinely exceed axum's
+        // 2 MiB default, which rejected valid reports before the handler ran.
+        .layer(axum::extract::DefaultBodyLimit::max(MAX_REQUEST_BYTES))
 }
 
 async fn forward(
