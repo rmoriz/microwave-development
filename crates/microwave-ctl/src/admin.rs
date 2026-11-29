@@ -160,12 +160,19 @@ fn edit_document(user: &User) -> Result<String, CtlError> {
         })?;
 
     let editor = editor_command();
-    // The document path is passed as a positional argument instead of being
-    // interpolated into the shell command so paths with spaces are safe.
-    let status = std::process::Command::new("sh")
-        .arg("-c")
-        .arg(format!("{editor} \"$1\""))
-        .arg("sh")
+    // Split the editor value into words ourselves and spawn it directly. The
+    // previous `sh -c` construction was Unix-only and split editor paths that
+    // contain spaces; quoting an argument (`EDITOR="'/path with space/code'"`)
+    // keeps working.
+    let mut parts = split_editor_command(&editor);
+    if parts.is_empty() {
+        return Err(CtlError::message(
+            "the editor command is empty; set VISUAL or EDITOR",
+        ));
+    }
+    let program = parts.remove(0);
+    let status = std::process::Command::new(&program)
+        .args(&parts)
         .arg(file.path())
         .status()
         .map_err(|error| {
@@ -216,6 +223,39 @@ fn editor_command() -> String {
         }
     }
     "vi".into()
+}
+
+/// Split an `EDITOR`-style command line into words.
+///
+/// Supports single and double quotes and backslash escapes so a binary path
+/// with spaces can be quoted; it deliberately implements no shell syntax.
+fn split_editor_command(value: &str) -> Vec<String> {
+    let mut words = Vec::new();
+    let mut current = String::new();
+    let mut quote: Option<char> = None;
+    let mut chars = value.chars();
+    while let Some(character) = chars.next() {
+        match quote {
+            Some(active) if character == active => quote = None,
+            Some(_) => current.push(character),
+            None if character == '\'' || character == '"' => quote = Some(character),
+            None if character == '\\' => {
+                if let Some(escaped) = chars.next() {
+                    current.push(escaped);
+                }
+            }
+            None if character.is_whitespace() => {
+                if !current.is_empty() {
+                    words.push(std::mem::take(&mut current));
+                }
+            }
+            None => current.push(character),
+        }
+    }
+    if !current.is_empty() {
+        words.push(current);
+    }
+    words
 }
 
 fn parse_document(contents: &str, description: &str) -> Result<UserEditDocument, CtlError> {
@@ -395,4 +435,29 @@ fn build_patch(
         last_name: document.last_name.clone(),
     };
     Ok((patch, changed_fields))
+}
+
+#[cfg(test)]
+mod editor_tests {
+    use super::split_editor_command;
+
+    #[test]
+    fn splits_a_plain_command_and_its_flags() {
+        assert_eq!(split_editor_command("vi"), vec!["vi"]);
+        assert_eq!(split_editor_command("code --wait"), vec!["code", "--wait"]);
+    }
+
+    #[test]
+    fn keeps_quoted_paths_together() {
+        assert_eq!(
+            split_editor_command("'/Applications/Visual Studio Code.app/bin/code' -w"),
+            vec!["/Applications/Visual Studio Code.app/bin/code", "-w"]
+        );
+        assert_eq!(split_editor_command("vim\\ -u\\ NONE"), vec!["vim -u NONE"]);
+    }
+
+    #[test]
+    fn an_empty_value_has_no_words() {
+        assert!(split_editor_command("   ").is_empty());
+    }
 }

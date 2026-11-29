@@ -353,6 +353,9 @@ pub fn org_create(
         "Created validator client {} with the default key",
         client.name
     );
+    // Emit the private half before any further step can fail: the client and
+    // its public key are already committed, so losing the key makes it unusable.
+    print_or_write_private_key(&format!("client {}", client.name), &private_key, filename)?;
 
     if let Some(username) = association_user {
         let user = find_user(&store, username)?;
@@ -368,8 +371,6 @@ pub fn org_create(
         }
         println!("Associated user {username} with organization {}", org.name);
     }
-
-    print_or_write_private_key(&format!("client {}", client.name), &private_key, filename)?;
 
     // The quota policy is process-local, so the ctl's own store handle is a
     // different one from the server's. Ask the server to reload its config so
