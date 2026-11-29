@@ -650,7 +650,7 @@ async fn authenticate_request(
 async fn authenticate_path(
     path: &str,
     state: crate::AppState,
-    request: axum::extract::Request,
+    mut request: axum::extract::Request,
     next: axum::middleware::Next,
 ) -> Response {
     let requested_version = match parse_api_version(request.headers()) {
@@ -843,7 +843,19 @@ async fn authenticate_path(
                 &requested_version.to_string(),
             );
         }
-        if !enabled || crate::data_collector::has_valid_token(&state, request.headers()).await {
+        if !enabled {
+            let response = next.run(request).await;
+            return with_version_header(
+                response,
+                &requested_version.to_string(),
+                &requested_version.to_string(),
+            );
+        }
+        if let Some(token) = crate::data_collector::validated_token(&state, request.headers()).await
+        {
+            request
+                .extensions_mut()
+                .insert(crate::data_collector::CollectorToken(token));
             let response = next.run(request).await;
             return with_version_header(
                 response,

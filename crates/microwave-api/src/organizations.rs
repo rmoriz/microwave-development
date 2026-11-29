@@ -160,6 +160,11 @@ async fn get_org(
     Extension(auth): Extension<AuthContext>,
     Path(organization): Path<String>,
 ) -> Result<Json<Value>, ApiError> {
+    // The lookup precedes the permission check, so an authenticated caller can
+    // tell an unknown organization (404) from a known one it cannot read (403).
+    // Chef clients rely on the 403 for a known organization without read
+    // access, and the 404 reveals nothing beyond the name the caller already
+    // supplied; the distinction is deliberate.
     let org = state
         .store
         .find_org(&organization)

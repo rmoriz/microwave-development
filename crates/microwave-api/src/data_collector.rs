@@ -53,19 +53,22 @@ pub(crate) async fn configured_token(state: &AppState) -> Option<String> {
     }
 }
 
-/// Return true when the request carries the configured shared token. The
-/// comparison is constant-time because the token is a bearer credential.
-pub(crate) async fn has_valid_token(state: &AppState, headers: &HeaderMap) -> bool {
-    let Some(expected) = configured_token(state).await else {
-        return false;
-    };
-    let Some(provided) = headers
+/// The collector token the middleware validated for this request.
+///
+/// Carrying it in the request extensions keeps the forwarding handler from
+/// reading the secret store a second time.
+#[derive(Clone)]
+pub(crate) struct CollectorToken(pub String);
+
+/// The configured token when the request presents it, `None` otherwise.
+///
+/// The comparison is constant-time because the token is a bearer credential.
+pub(crate) async fn validated_token(state: &AppState, headers: &HeaderMap) -> Option<String> {
+    let expected = configured_token(state).await?;
+    let provided = headers
         .get("x-data-collector-token")
-        .and_then(|value| value.to_str().ok())
-    else {
-        return false;
-    };
-    expected.as_bytes().ct_eq(provided.as_bytes()).into()
+        .and_then(|value| value.to_str().ok())?;
+    bool::from(expected.as_bytes().ct_eq(provided.as_bytes())).then_some(expected)
 }
 
 pub fn routes() -> Router<AppState> {
@@ -83,6 +86,7 @@ async fn forward(
     State(state): State<AppState>,
     Path(organization): Path<String>,
     headers: HeaderMap,
+    token: Option<axum::Extension<CollectorToken>>,
     body: Bytes,
 ) -> Response {
     let collector = &state.config.data_collector;
@@ -141,7 +145,7 @@ async fn forward(
     }
 
     if forwarding {
-        let response = forward_upstream(&state, headers, body).await;
+        let response = forward_upstream(&state, headers, token, body).await;
         if !storing && response.status().is_success() {
             if let Some(status) = &converge_status {
                 state.metrics.record_converge(&organization, status);
@@ -153,7 +157,12 @@ async fn forward(
     }
 }
 
-async fn forward_upstream(state: &AppState, headers: HeaderMap, body: Bytes) -> Response {
+async fn forward_upstream(
+    state: &AppState,
+    headers: HeaderMap,
+    token: Option<axum::Extension<CollectorToken>>,
+    body: Bytes,
+) -> Response {
     let Some(root_url) = state
         .config
         .data_collector
@@ -181,7 +190,13 @@ async fn forward_upstream(state: &AppState, headers: HeaderMap, body: Bytes) -> 
         .header("x-data-collector-auth", "version=1.0")
         .body(body);
 
-    if let Some(token) = configured_token(state).await {
+    // The token middleware already resolved it for a token-authenticated
+    // request; a signed request falls back to one lookup.
+    let forwarded_token = match token {
+        Some(axum::Extension(token)) => Some(token.0),
+        None => configured_token(state).await,
+    };
+    if let Some(token) = forwarded_token {
         request = request.header("x-data-collector-token", token);
     }
 
