@@ -1392,4 +1392,3 @@ async fn confidential_client_must_authenticate_to_revoke() {
     .await;
     assert_eq!(response.status(), StatusCode::OK);
 }
-
