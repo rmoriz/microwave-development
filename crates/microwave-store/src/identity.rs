@@ -1095,6 +1095,33 @@ impl SqliteStore {
             .ok_or_else(|| StoreError::NotFound(format!("user {new_username}")))
     }
 
+    /// Replace the password hash only when the stored hash is unchanged.
+    ///
+    /// Returns `false` when a concurrent password change won; the caller must
+    /// not retry blindly, because the new hash is the one the user just chose.
+    pub fn update_user_password_if_unchanged(
+        &self,
+        username: &str,
+        expected_hash: &str,
+        password: (&str, &str, &str),
+    ) -> Result<bool, StoreError> {
+        let connection = self.connection();
+        let changed = connection.execute(
+            "UPDATE users
+             SET password_hash = ?2, password_salt = ?3, hash_type = ?4, updated_at = ?5
+             WHERE username = ?1 AND password_hash = ?6",
+            params![
+                username,
+                password.0,
+                password.1,
+                password.2,
+                now(),
+                expected_hash
+            ],
+        )?;
+        Ok(changed > 0)
+    }
+
     /// True when both users belong to at least one common organization.
     pub fn users_share_org(
         &self,

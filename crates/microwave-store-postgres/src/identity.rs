@@ -539,6 +539,29 @@ impl IdentityRepository for PostgresStore {
             .ok_or_else(|| StoreError::NotFound(format!("user {new_username}")))
     }
 
+    async fn update_user_password_if_unchanged(
+        &self,
+        username: &str,
+        expected_hash: &str,
+        password: (&str, &str, &str),
+    ) -> Result<bool, StoreError> {
+        let result = sqlx::query(
+            "UPDATE users
+             SET password_hash = $2, password_salt = $3, hash_type = $4, updated_at = $5
+             WHERE username = $1 AND password_hash = $6",
+        )
+        .bind(username)
+        .bind(password.0)
+        .bind(password.1)
+        .bind(password.2)
+        .bind(now())
+        .bind(expected_hash)
+        .execute(self.pool())
+        .await
+        .map_err(db)?;
+        Ok(result.rows_affected() > 0)
+    }
+
     async fn users_share_org(
         &self,
         left_user_id: &str,

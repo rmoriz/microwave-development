@@ -219,3 +219,36 @@ fn cleanup_keeps_global_container_entities() {
         "the unreferenced actor must be removed"
     );
 }
+
+#[test]
+fn password_rehash_only_replaces_the_hash_it_verified() {
+    let store = SqliteStore::open_in_memory().unwrap();
+    store
+        .create_user("alice", "alice@example.com", "bcrypt", "old-hash", "old-salt", false)
+        .unwrap();
+
+    // Another writer already replaced the hash.
+    store
+        .update_user("alice", None, Some(("new-hash", "new-salt", "bcrypt")), None)
+        .unwrap();
+
+    let switched = store
+        .update_user_password_if_unchanged(
+            "alice",
+            "old-hash",
+            ("stale-hash", "stale-salt", "bcrypt"),
+        )
+        .unwrap();
+    assert!(!switched, "the stale rehash must not win");
+    assert_eq!(store.find_user("alice").unwrap().unwrap().password_hash, "new-hash");
+
+    let switched = store
+        .update_user_password_if_unchanged(
+            "alice",
+            "new-hash",
+            ("fresh-hash", "fresh-salt", "bcrypt"),
+        )
+        .unwrap();
+    assert!(switched);
+    assert_eq!(store.find_user("alice").unwrap().unwrap().password_hash, "fresh-hash");
+}

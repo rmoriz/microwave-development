@@ -100,6 +100,18 @@ pub trait IdentityRepository: Send + Sync {
         patch: &UserPatch,
     ) -> Result<User, StoreError>;
 
+    /// Replace the password hash only when the stored hash is still `expected`.
+    ///
+    /// Used by the legacy-hash upgrade after a successful login: a concurrent
+    /// password change must not be overwritten by a rehash of the old one.
+    /// Returns `false` when another writer changed the hash meanwhile.
+    async fn update_user_password_if_unchanged(
+        &self,
+        username: &str,
+        expected_hash: &str,
+        password: (&str, &str, &str),
+    ) -> Result<bool, StoreError>;
+
     async fn users_share_org(
         &self,
         left_user_id: &str,

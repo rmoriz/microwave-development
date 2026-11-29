@@ -671,17 +671,14 @@ async fn authenticate_user(
     if needs_upgrade(&stored) {
         let upgraded =
             hash_password(&password).map_err(|_| ApiError::bad_request("password is invalid"))?;
+        // Compare-and-swap: a password change that landed between verification
+        // and here must win over a rehash of the password we just verified.
         state
             .store
-            .update_user(
+            .update_user_password_if_unchanged(
                 &username,
-                None,
-                Some((
-                    upgraded.hash.as_str(),
-                    upgraded.salt.as_str(),
-                    upgraded.hash_type.as_str(),
-                )),
-                None,
+                &stored.hash,
+                (&upgraded.hash, &upgraded.salt, &upgraded.hash_type),
             )
             .await
             .map_err(ApiError::from)?;

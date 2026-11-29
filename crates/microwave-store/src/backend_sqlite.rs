@@ -130,6 +130,15 @@ impl IdentityRepository for SqliteStore {
         self.update_user_patch(username, patch)
     }
 
+    async fn update_user_password_if_unchanged(
+        &self,
+        username: &str,
+        expected_hash: &str,
+        password: (&str, &str, &str),
+    ) -> Result<bool, StoreError> {
+        self.update_user_password_if_unchanged(username, expected_hash, password)
+    }
+
     async fn users_share_org(
         &self,
         left_user_id: &str,
