@@ -985,8 +985,9 @@ impl SqliteStore {
         let clients = clients.unwrap_or(&current.clients);
         let groups = groups.unwrap_or(&current.groups);
 
-        // Verify group targets before taking the write lock. This also rejects
-        // self membership and cycles.
+        // Resolve the targets before taking the write lock so a typo fails
+        // without changing anything. Cycle checks run again below, inside the
+        // write transaction.
         let connection = self.connection();
         let mut child_group_ids = Vec::with_capacity(groups.len());
         for name in groups {
@@ -997,23 +998,6 @@ impl SqliteStore {
             let child = child.authz_id;
             if child == group_authz_id {
                 return Err(StoreError::Invalid("a group cannot contain itself".into()));
-            }
-            let creates_cycle: i64 = connection.query_row(
-                "WITH RECURSIVE descendants(authz_id) AS (
-                     SELECT child_group_authz_id
-                     FROM authz_group_groups
-                     WHERE parent_group_authz_id = ?1
-                     UNION
-                     SELECT relation.child_group_authz_id
-                     FROM authz_group_groups relation
-                     JOIN descendants ON relation.parent_group_authz_id = descendants.authz_id
-                 )
-                 SELECT EXISTS (SELECT 1 FROM descendants WHERE authz_id = ?2)",
-                params![child, group_authz_id],
-                |row| row.get(0),
-            )?;
-            if creates_cycle != 0 {
-                return Err(StoreError::Invalid("group cycle detected".into()));
             }
             child_group_ids.push(child);
         }
@@ -1050,8 +1034,30 @@ impl SqliteStore {
         }
         drop(connection);
 
+        // The write lock precedes the cycle checks: two concurrent replacements
+        // could otherwise both validate against the old graph and commit edges
+        // that together form a cycle.
         let mut connection = self.connection();
-        let transaction = connection.transaction()?;
+        let transaction = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        for child in &child_group_ids {
+            let creates_cycle: i64 = transaction.query_row(
+                "WITH RECURSIVE descendants(authz_id) AS (
+                     SELECT child_group_authz_id
+                     FROM authz_group_groups
+                     WHERE parent_group_authz_id = ?1
+                     UNION
+                     SELECT relation.child_group_authz_id
+                     FROM authz_group_groups relation
+                     JOIN descendants ON relation.parent_group_authz_id = descendants.authz_id
+                 )
+                 SELECT EXISTS (SELECT 1 FROM descendants WHERE authz_id = ?2)",
+                params![child, group_authz_id],
+                |row| row.get(0),
+            )?;
+            if creates_cycle != 0 {
+                return Err(StoreError::Invalid("group cycle detected".into()));
+            }
+        }
         transaction.execute(
             "DELETE FROM authz_group_actors WHERE group_authz_id = ?1",
             [group_authz_id],
@@ -1103,6 +1109,32 @@ impl SqliteStore {
                  (target_authz_id, permission, actor_authz_id)
                  VALUES (?1, ?2, ?3)",
                 params![authz_id, permission.as_str(), creator_authz_id],
+            )?;
+        }
+        // Match the model `backfill_inherited_acls` repairs legacy rows to: a
+        // container also carries the organization's `containers` container
+        // ACL, so an org admin can manage it without a per-object grant.
+        let inherited: Option<String> = transaction
+            .query_row(
+                "SELECT authz_id FROM containers WHERE org_id = ?1 AND name = 'containers'",
+                [org_id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if let Some(source) = inherited {
+            transaction.execute(
+                "INSERT OR IGNORE INTO authz_acl_actor
+                 (target_authz_id, permission, actor_authz_id)
+                 SELECT ?1, permission, actor_authz_id
+                 FROM authz_acl_actor WHERE target_authz_id = ?2",
+                params![authz_id, source],
+            )?;
+            transaction.execute(
+                "INSERT OR IGNORE INTO authz_acl_group
+                 (target_authz_id, permission, group_authz_id)
+                 SELECT ?1, permission, group_authz_id
+                 FROM authz_acl_group WHERE target_authz_id = ?2",
+                params![authz_id, source],
             )?;
         }
         transaction

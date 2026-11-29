@@ -1016,57 +1016,80 @@ impl SqliteStore {
         let (first_set, first_value) = profile(&patch.first_name);
         let (middle_set, middle_value) = profile(&patch.middle_name);
         let (last_set, last_value) = profile(&patch.last_name);
-        let changed = self.connection().execute(
-            "UPDATE users
-             SET username = ?2,
-                 email = ?3,
-                 password_hash = COALESCE(?4, password_hash),
-                 password_salt = COALESCE(?5, password_salt),
-                 hash_type = COALESCE(?6, hash_type),
-                 admin = COALESCE(?7, admin),
-                 recovery_authentication_enabled = COALESCE(?8, recovery_authentication_enabled),
-                 external_authentication_uid =
-                     CASE WHEN ?9 THEN ?10 ELSE external_authentication_uid END,
-                 display_name = CASE WHEN ?11 THEN ?12 ELSE display_name END,
-                 first_name = CASE WHEN ?13 THEN ?14 ELSE first_name END,
-                 middle_name = CASE WHEN ?15 THEN ?16 ELSE middle_name END,
-                 last_name = CASE WHEN ?17 THEN ?18 ELSE last_name END,
-                 updated_at = ?19
-             WHERE id = ?1",
-            params![
-                current.id,
-                new_username,
-                new_email,
-                patch.password.as_ref().map(|value| value.0.as_str()),
-                patch.password.as_ref().map(|value| value.1.as_str()),
-                patch.password.as_ref().map(|value| value.2.as_str()),
-                patch.admin.map(|value| value as i64),
-                patch
-                    .recovery_authentication_enabled
-                    .map(|value| value as i64),
-                ext_set,
-                ext_value,
-                display_set,
-                display_value,
-                first_set,
-                first_value,
-                middle_set,
-                middle_value,
-                last_set,
-                last_value,
-                now
-            ],
-        )?;
-        if changed == 0 {
-            return Err(StoreError::NotFound(format!("user {username}")));
-        }
-        if let Some(admin) = patch.admin {
-            let group = self.ensure_global_group("server-admins")?;
-            if admin {
-                self.add_group_member(&group.authz_id, &current.authz_id)?;
-            } else {
-                self.remove_group_member(&group.authz_id, &current.authz_id)?;
+        // The account row and its server-admins membership must move together:
+        // a failure between them would leave `admin = true` without the group
+        // that actually grants the rights (or the reverse).
+        let admin_group = match patch.admin {
+            Some(_) => Some(self.ensure_global_group("server-admins")?.authz_id),
+            None => None,
+        };
+        // Keep the connection guard in an inner scope: `connection()` locks the
+        // store's single connection, so the trailing `find_user` would deadlock
+        // if the guard were still held.
+        {
+            let mut connection = self.connection();
+            let transaction =
+                connection.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            let changed = transaction.execute(
+                "UPDATE users
+                 SET username = ?2,
+                     email = ?3,
+                     password_hash = COALESCE(?4, password_hash),
+                     password_salt = COALESCE(?5, password_salt),
+                     hash_type = COALESCE(?6, hash_type),
+                     admin = COALESCE(?7, admin),
+                     recovery_authentication_enabled = COALESCE(?8, recovery_authentication_enabled),
+                     external_authentication_uid =
+                         CASE WHEN ?9 THEN ?10 ELSE external_authentication_uid END,
+                     display_name = CASE WHEN ?11 THEN ?12 ELSE display_name END,
+                     first_name = CASE WHEN ?13 THEN ?14 ELSE first_name END,
+                     middle_name = CASE WHEN ?15 THEN ?16 ELSE middle_name END,
+                     last_name = CASE WHEN ?17 THEN ?18 ELSE last_name END,
+                     updated_at = ?19
+                 WHERE id = ?1",
+                params![
+                    current.id,
+                    new_username,
+                    new_email,
+                    patch.password.as_ref().map(|value| value.0.as_str()),
+                    patch.password.as_ref().map(|value| value.1.as_str()),
+                    patch.password.as_ref().map(|value| value.2.as_str()),
+                    patch.admin.map(|value| value as i64),
+                    patch
+                        .recovery_authentication_enabled
+                        .map(|value| value as i64),
+                    ext_set,
+                    ext_value,
+                    display_set,
+                    display_value,
+                    first_set,
+                    first_value,
+                    middle_set,
+                    middle_value,
+                    last_set,
+                    last_value,
+                    now
+                ],
+            )?;
+            if changed == 0 {
+                return Err(StoreError::NotFound(format!("user {username}")));
             }
+            if let (Some(admin), Some(group_authz_id)) = (patch.admin, admin_group.as_deref()) {
+                if admin {
+                    transaction.execute(
+                        "INSERT OR IGNORE INTO authz_group_actors (group_authz_id, actor_authz_id)
+                         VALUES (?1, ?2)",
+                        params![group_authz_id, current.authz_id],
+                    )?;
+                } else {
+                    transaction.execute(
+                        "DELETE FROM authz_group_actors
+                         WHERE group_authz_id = ?1 AND actor_authz_id = ?2",
+                        params![group_authz_id, current.authz_id],
+                    )?;
+                }
+            }
+            transaction.commit()?;
         }
         self.find_user(new_username)?
             .ok_or_else(|| StoreError::NotFound(format!("user {new_username}")))
