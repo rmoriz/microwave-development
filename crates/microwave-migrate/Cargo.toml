@@ -8,7 +8,6 @@ rust-version.workspace = true
 [dependencies]
 base64.workspace = true
 chrono.workspace = true
-clap.workspace = true
 flate2.workspace = true
 hex.workspace = true
 microwave-authz = { path = "../microwave-authz" }

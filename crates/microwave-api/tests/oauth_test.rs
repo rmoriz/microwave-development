@@ -1366,7 +1366,7 @@ async fn a_profile_form_post_without_the_session_token_is_rejected() {
         &app,
         "POST",
         "/id/profile",
-        &body,
+        body,
         "application/x-www-form-urlencoded",
         &[
             ("accept", "text/html".to_string()),

@@ -229,6 +229,14 @@ fn left_pad(bytes: Vec<u8>, size: usize) -> Result<Vec<u8>, CryptoError> {
     Ok(padded)
 }
 
+/// Modulus size of a PEM public key in bits.
+///
+/// Used by callers that import a public half directly; the private-key parsers
+/// already enforce the 2048-bit floor.
+pub fn public_key_bits(pem: &str) -> Result<usize, CryptoError> {
+    Ok(parse_public_key_pem(pem)?.n().bits())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -256,12 +264,4 @@ mod tests {
         let derived = public_key_pem_from_private(&pkcs1).unwrap();
         assert!(derived.contains("BEGIN PUBLIC KEY"));
     }
-}
-
-/// Modulus size of a PEM public key in bits.
-///
-/// Used by callers that import a public half directly; the private-key parsers
-/// already enforce the 2048-bit floor.
-pub fn public_key_bits(pem: &str) -> Result<usize, CryptoError> {
-    Ok(parse_public_key_pem(pem)?.n().bits())
 }

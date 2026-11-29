@@ -547,23 +547,8 @@ async fn actor_in_group(
     Ok(exists)
 }
 
-async fn invitation_by_id(
-    transaction: &mut Transaction<'_, Postgres>,
-    id: &str,
-) -> Result<Option<Invitation>, StoreError> {
-    let row = sqlx::query(sqlx::AssertSqlSafe(format!(
-        "SELECT {INVITATION_COLUMNS} {INVITATION_JOINS} WHERE i.id = $1"
-    )))
-    .bind(id)
-    .fetch_optional(&mut **transaction)
-    .await
-    .map_err(db)?;
-    row.map(|row| invitation_from_row(&row))
-        .transpose()
-        .map_err(db)
-}
-
-/// Like [`invitation_by_id`], but takes a row lock for a consuming update.
+/// The invitation for a consuming update, with a row lock so a concurrent
+/// accept/reject cannot both commit.
 async fn invitation_by_id_locked(
     transaction: &mut Transaction<'_, Postgres>,
     id: &str,
