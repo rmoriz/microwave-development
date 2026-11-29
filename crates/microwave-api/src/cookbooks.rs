@@ -474,11 +474,13 @@ pub(crate) fn normalize_cookbook_document(
         if let Some(value) = document.get("all_files") {
             checksums.extend(validate_file_list(value, "all_files")?);
         }
-    } else {
-        for segment in SEGMENTS {
-            if let Some(value) = document.get(segment) {
-                checksums.extend(validate_file_list(value, segment)?);
-            }
+    }
+    // Validate every segment list that is present, not only the one the
+    // negotiated version expects: a v2 upload can still carry v0 segments, and
+    // they must not smuggle unvalidated checksums into the stored document.
+    for segment in SEGMENTS {
+        if let Some(value) = document.get(segment) {
+            checksums.extend(validate_file_list(value, segment)?);
         }
     }
 

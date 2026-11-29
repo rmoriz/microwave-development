@@ -39,8 +39,10 @@ impl fmt::Display for Trigger {
     }
 }
 
-/// A rejected reload. The message is written to the status file and returned;
-/// it never carries secret material.
+/// A rejected reload. The message is written to the 0640 status file and
+/// returned. It never contains a secret *value* this server read, but a TOML or
+/// environment parse error can quote the offending input line, so treat the
+/// status file as sensitive.
 #[derive(Debug)]
 pub struct ReloadError(String);
 
@@ -299,8 +301,15 @@ pub fn spawn_periodic_reloader(
         ticker.tick().await;
         loop {
             ticker.tick().await;
-            let Ok(current) = stamp(&reloader, config_path.as_deref()).await else {
-                continue;
+            let current = match stamp(&reloader, config_path.as_deref()).await {
+                Ok(current) => current,
+                Err(error) => {
+                    tracing::warn!(
+                        %error,
+                        "could not read the object store reload stamp; retrying"
+                    );
+                    continue;
+                }
             };
             if last_seen.as_ref() == Some(&current) {
                 continue;
