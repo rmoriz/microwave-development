@@ -24,6 +24,14 @@ use std::time::Duration;
 
 /// Automate profile responses are small JSON documents. Bound the relay so a
 /// misbehaving upstream cannot exhaust server memory.
+/// Buffered response cap for the compliance proxy.
+///
+/// The proxy is reachable without a Chef signature, so an unbounded relay
+/// would let any caller pull arbitrary memory through it. The body is
+/// therefore buffered and capped; a larger reply is answered `502` with an
+/// explicit "too large" message. Streaming it through a bounded adapter would
+/// relay large valid replies, but needs a stream dependency this crate does
+/// not have yet.
 const MAX_RESPONSE_BYTES: usize = 1_048_576;
 const DEFAULT_TOKEN_HEADER: &str = "x-data-collector-token";
 

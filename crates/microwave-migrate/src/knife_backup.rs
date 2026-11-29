@@ -681,6 +681,11 @@ fn reconcile_users(
         }
     }
     if id_replacements.is_empty() && authz_replacements.is_empty() {
+        // Users whose id and authz id already match are exact restores, not
+        // merges: their target password/key/admin state stays authoritative
+        // unless --replace-user-credentials is set. See
+        // `replace_credentials_does_not_remove_default_keys_of_exact_users`
+        // and `merged_user_key_preservation_does_not_affect_non_merged_users`.
         let admins = if options.merge_users {
             let no_key_removal = HashSet::new();
             merged_admin_states(&plan.snapshot, &matched_users, &no_key_removal, options)
