@@ -916,6 +916,12 @@ impl McpServer {
         Ok(self.json_result(&json!({ "errors": errors })))
     }
 
+    /// ACL filtering happens after the store query, so ask for more rows than
+    /// the caller wants and trim after filtering. The factor bounds the
+    /// over-fetch on a big organization.
+    const RUN_FETCH_FACTOR: usize = 4;
+    const RUN_FETCH_CEILING: usize = 1_000;
+
     /// Fetch the runs matching the given filters, dropping rows whose node the
     /// principal cannot read. A named but unreadable node is a forbidden error
     /// instead of an empty result, so callers can tell "no runs" from "not
@@ -928,6 +934,7 @@ impl McpServer {
         since: Option<String>,
         limit: Option<u32>,
     ) -> Result<Vec<StoredNodeRun>, ApiError> {
+        let target = self.ctx.clamped_limit(limit);
         let filter = self
             .run_filter(
                 node_name,
@@ -944,7 +951,9 @@ impl McpServer {
             .list_node_runs(&self.ctx.org.id, &filter)
             .await
             .map_err(ApiError::from)?;
-        self.retain_readable(runs).await
+        let mut readable = self.retain_readable(runs).await?;
+        readable.truncate(target);
+        Ok(readable)
     }
 
     /// The same filter and ACL behavior as [`Self::filtered_runs`], but without
@@ -991,12 +1000,19 @@ impl McpServer {
         if let Some(node_name) = &node_name {
             require_node_read(&self.ctx, node_name).await?;
         }
+        // The ACL filter runs after the query, so over-fetch. The ceiling keeps
+        // one call from loading a whole large organization.
+        let fetch = (self
+            .ctx
+            .clamped_limit(limit)
+            .saturating_mul(Self::RUN_FETCH_FACTOR))
+        .min(Self::RUN_FETCH_CEILING);
         Ok(NodeRunFilter {
             node_name,
             status,
             since,
             failures_only,
-            limit: self.ctx.clamped_limit(limit),
+            limit: fetch,
         })
     }
 
