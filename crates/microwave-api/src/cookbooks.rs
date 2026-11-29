@@ -1015,6 +1015,15 @@ fn annotate_files(
 
 pub(crate) fn delete_blobs(state: &AppState, org_id: &str, checksums: &[String]) {
     for checksum in checksums {
-        let _ = state.object_store.delete(org_id, checksum);
+        if let Err(error) = state.object_store.delete(org_id, checksum) {
+            // A failed delete leaks the blob (and its quota) with no retry, so
+            // at least make it observable.
+            tracing::warn!(
+                organization = %org_id,
+                checksum = %checksum,
+                %error,
+                "failed to delete an orphaned cookbook blob"
+            );
+        }
     }
 }

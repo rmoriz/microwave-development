@@ -297,6 +297,9 @@ async fn update_data_bag_item(
         .map_err(ApiError::from)?
         .ok_or_else(|| item_not_found(&bag_name, &item_name))?;
 
+    // Authorize before looking the item up: otherwise a caller without update
+    // rights can tell an existing item (403) from a missing one (404).
+    require_permission(&state, &auth, &bag.authz_id, Permission::Update).await?;
     if state
         .store
         .find_data_bag_item(&org.id, &bag_name, &item_name)
@@ -306,7 +309,6 @@ async fn update_data_bag_item(
     {
         return Err(item_not_found(&bag_name, &item_name));
     }
-    require_permission(&state, &auth, &bag.authz_id, Permission::Update).await?;
 
     let mut body = match unwrap_item(body) {
         Value::Object(map) => Value::Object(map),

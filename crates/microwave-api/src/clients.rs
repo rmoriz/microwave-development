@@ -445,16 +445,29 @@ async fn find_client(state: &AppState, org: &Org, name: &str) -> Result<Client, 
 }
 
 fn client_name(body: &Value) -> Result<String, ApiError> {
-    let name = body
-        .get("name")
-        .and_then(Value::as_str)
-        .or_else(|| body.get("clientname").and_then(Value::as_str))
-        .unwrap_or_default();
+    let name = optional_name_field(body, "name")?;
+    let clientname = optional_name_field(body, "clientname")?;
+    if let (Some(name), Some(clientname)) = (name, clientname) {
+        // Upstream `chef_client:destination_name/2` rejects a mismatch rather
+        // than silently preferring `name`.
+        if name != clientname {
+            return Err(ApiError::bad_request("name and clientname must match"));
+        }
+    }
+    let name = name.or(clientname).unwrap_or_default();
     if name.is_empty() {
         return Err(ApiError::bad_request("Field 'name' missing"));
     }
     validate_client_name(name)?;
     Ok(name.to_string())
+}
+
+fn optional_name_field<'a>(body: &'a Value, field: &str) -> Result<Option<&'a str>, ApiError> {
+    match body.get(field) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(value)) => Ok(Some(value.as_str())),
+        Some(_) => Err(ApiError::bad_request(format!("Field '{field}' is invalid"))),
+    }
 }
 
 fn client_destination_name(body: &Value, path_name: &str) -> Result<String, ApiError> {
