@@ -6,7 +6,9 @@ fn main() -> ExitCode {
         Err(microwave_ctl::CtlError::Exit(code)) => ExitCode::from(code),
         Err(microwave_ctl::CtlError::Coded { code, message }) => {
             eprintln!("error: {message}");
-            ExitCode::from(code)
+            // An error must never report success, even if a command carries a
+            // zero code.
+            ExitCode::from(if code == 0 { 1 } else { code })
         }
         Err(error) => {
             eprintln!("error: {error}");
