@@ -258,7 +258,10 @@ async fn snapshot_round_trips_every_seeded_collection() {
     // A safe export is a separate view: it must not disturb the store and it
     // must omit every secret-bearing row/value.
     let safe = store.export_snapshot_with_options(false).await.unwrap();
-    assert!(safe.kvpair.is_empty());
+    // Only functional state survives a safe export; the seeded maintenance
+    // flag stays, every secret, session and arbitrary row is dropped.
+    assert_eq!(safe.kvpair.len(), 1);
+    assert_eq!(safe.kvpair[0].key, "maintenance:enabled");
     assert!(safe.oauth_access_grants.is_empty());
     assert!(safe.oauth_access_tokens.is_empty());
     assert!(safe
