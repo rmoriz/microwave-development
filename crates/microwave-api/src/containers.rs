@@ -128,6 +128,10 @@ fn container_name(body: &Value) -> Result<String, ApiError> {
         .or_else(|| body.get("containername").and_then(Value::as_str))
         .unwrap_or_default();
     let valid = !name.is_empty()
+        // "." and ".." are not path segments we may ever write or resolve.
+        && name != "."
+        && name != ".."
+        && name.len() <= 255
         && name.chars().all(|character| {
             character.is_ascii_alphanumeric()
                 || character == '_'
