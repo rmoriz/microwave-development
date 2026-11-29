@@ -572,6 +572,15 @@ impl AuthzRepository for SqliteStore {
         self.check_permission(actor_authz_id, target_authz_id, permission)
     }
 
+    async fn check_permissions(
+        &self,
+        actor_authz_id: &str,
+        target_authz_ids: &[String],
+        permission: Permission,
+    ) -> Result<std::collections::HashSet<String>, StoreError> {
+        self.check_permissions(actor_authz_id, target_authz_ids, permission)
+    }
+
     async fn find_acl_target(
         &self,
         org_id: &str,

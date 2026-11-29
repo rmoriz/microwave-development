@@ -1579,6 +1579,42 @@ impl AuthzRepository for PostgresStore {
         Ok(result.rows_affected())
     }
 
+    async fn check_permissions(
+        &self,
+        actor_authz_id: &str,
+        target_authz_ids: &[String],
+        permission: Permission,
+    ) -> Result<std::collections::HashSet<String>, StoreError> {
+        if target_authz_ids.is_empty() {
+            return Ok(std::collections::HashSet::new());
+        }
+        let rows: Vec<String> = sqlx::query_scalar(
+            "WITH RECURSIVE actor_groups(group_authz_id) AS (
+                 SELECT group_authz_id
+                 FROM authz_group_actors
+                 WHERE actor_authz_id = $1
+                 UNION
+                 SELECT relation.parent_group_authz_id
+                 FROM authz_group_groups relation
+                 JOIN actor_groups ON relation.child_group_authz_id = actor_groups.group_authz_id
+             )
+             SELECT target_authz_id FROM authz_acl_actor
+             WHERE actor_authz_id = $1 AND permission = $2 AND target_authz_id = ANY($3)
+             UNION
+             SELECT target_authz_id FROM authz_acl_group
+             WHERE permission = $2
+               AND group_authz_id IN (SELECT group_authz_id FROM actor_groups)
+               AND target_authz_id = ANY($3)",
+        )
+        .bind(actor_authz_id)
+        .bind(permission.as_str())
+        .bind(target_authz_ids)
+        .fetch_all(self.pool())
+        .await
+        .map_err(db)?;
+        Ok(rows.into_iter().collect())
+    }
+
     async fn backfill_inherited_acls(&self) -> Result<u64, StoreError> {
         self.backfill_inherited_acls_pass().await
     }

@@ -1619,6 +1619,57 @@ impl SqliteStore {
         Ok(allowed != 0)
     }
 
+    /// The subset of `target_authz_ids` the actor may access with `permission`.
+    pub fn check_permissions(
+        &self,
+        actor_authz_id: &str,
+        target_authz_ids: &[String],
+        permission: Permission,
+    ) -> Result<std::collections::HashSet<String>, StoreError> {
+        let mut allowed = std::collections::HashSet::new();
+        let connection = self.connection();
+        for chunk in target_authz_ids.chunks(500) {
+            let placeholders = std::iter::repeat_n("?", chunk.len())
+                .collect::<Vec<_>>()
+                .join(",");
+            let sql = format!(
+                "WITH RECURSIVE actor_groups(group_authz_id) AS (
+                     SELECT group_authz_id
+                     FROM authz_group_actors
+                     WHERE actor_authz_id = ?1
+                     UNION
+                     SELECT relation.parent_group_authz_id
+                     FROM authz_group_groups relation
+                     JOIN actor_groups ON relation.child_group_authz_id = actor_groups.group_authz_id
+                 )
+                 SELECT target_authz_id FROM authz_acl_actor
+                 WHERE actor_authz_id = ?1 AND permission = ?2
+                   AND target_authz_id IN ({placeholders})
+                 UNION
+                 SELECT target_authz_id FROM authz_acl_group
+                 WHERE permission = ?2
+                   AND group_authz_id IN (SELECT group_authz_id FROM actor_groups)
+                   AND target_authz_id IN ({placeholders})"
+            );
+            let permission = permission.as_str();
+            let mut values: Vec<&dyn rusqlite::ToSql> = Vec::with_capacity(3 + chunk.len() * 2);
+            values.push(&actor_authz_id);
+            values.push(&permission);
+            for id in chunk {
+                values.push(id);
+            }
+            for id in chunk {
+                values.push(id);
+            }
+            let mut statement = connection.prepare(&sql)?;
+            let rows = statement.query_map(values.as_slice(), |row| row.get(0))?;
+            for row in rows {
+                allowed.insert(row?);
+            }
+        }
+        Ok(allowed)
+    }
+
     /// Resolve an ACL URL object type and name to its authz id.
     ///
     /// Supported types mirror the `/_acl` route table: clients, groups,

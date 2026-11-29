@@ -44,6 +44,21 @@ impl McpContext {
             .map_err(ApiError::from)
     }
 
+    /// The subset of `authz_ids` the principal may read, in one store query.
+    pub async fn can_read_many(
+        &self,
+        authz_ids: &[String],
+    ) -> Result<std::collections::HashSet<String>, ApiError> {
+        if self.is_superuser {
+            return Ok(authz_ids.iter().cloned().collect());
+        }
+        self.state
+            .store
+            .check_permissions(&self.principal.authz_id, authz_ids, Permission::Read)
+            .await
+            .map_err(ApiError::from)
+    }
+
     /// Whether the authenticated principal may read the node named
     /// `node_name`. Runs and converge errors have no ACL of their own, so they
     /// inherit the node's: superusers can read every run, other principals only

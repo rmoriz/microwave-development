@@ -1017,14 +1017,40 @@ impl McpServer {
     }
 
     /// Drop rows whose node the principal cannot read, keeping the input order.
+    ///
+    /// The node lookup stays per row (runs carry the name, not the authz id),
+    /// but the ACL decision is one batched query instead of one per row.
     async fn retain_readable<T: RunNodeName>(&self, rows: Vec<T>) -> Result<Vec<T>, ApiError> {
-        let mut readable = Vec::new();
-        for row in rows {
-            if self.ctx.node_readable(row.node_name()).await? {
-                readable.push(row);
-            }
+        if self.ctx.is_superuser {
+            return Ok(rows);
         }
-        Ok(readable)
+        let mut authz_ids = Vec::with_capacity(rows.len());
+        let mut targets = Vec::with_capacity(rows.len());
+        for row in &rows {
+            let authz_id = self
+                .ctx
+                .state
+                .store
+                .find_node(&self.ctx.org.id, row.node_name())
+                .await
+                .map_err(ApiError::from)?
+                .map(|node| node.authz_id);
+            if let Some(authz_id) = &authz_id {
+                targets.push(authz_id.clone());
+            }
+            authz_ids.push(authz_id);
+        }
+        let readable = self.ctx.can_read_many(&targets).await?;
+        Ok(rows
+            .into_iter()
+            .zip(authz_ids)
+            .filter(|(_, authz_id)| {
+                authz_id
+                    .as_deref()
+                    .is_some_and(|authz_id| readable.contains(authz_id))
+            })
+            .map(|(row, _)| row)
+            .collect())
     }
 
     fn json_result<T: serde::Serialize>(&self, value: &T) -> CallToolResult {

@@ -427,6 +427,16 @@ pub trait AuthzRepository: Send + Sync {
         permission: Permission,
     ) -> Result<bool, StoreError>;
 
+    /// The subset of `target_authz_ids` the actor may access with `permission`.
+    ///
+    /// One query instead of one per target; used by ACL-filtered listings.
+    async fn check_permissions(
+        &self,
+        actor_authz_id: &str,
+        target_authz_ids: &[String],
+        permission: Permission,
+    ) -> Result<std::collections::HashSet<String>, StoreError>;
+
     async fn find_acl_target(
         &self,
         org_id: &str,

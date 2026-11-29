@@ -645,3 +645,34 @@ fn backfill_hands_a_legacy_container_to_admins_instead_of_inheriting() {
         );
     }
 }
+
+#[test]
+fn batch_permission_check_matches_direct_and_group_grants() {
+    let store = SqliteStore::open_in_memory().unwrap();
+    let org = store.create_org("acme", "Acme Corp").unwrap();
+    let alice = user(&store, "alice");
+    let group = store.create_group_for_org(&org.id, "admins").unwrap();
+    store.add_group_member(&group.authz_id, &alice).unwrap();
+    let direct = container(&store, &org.id, "direct");
+    let inherited = container(&store, &org.id, "inherited");
+    let denied = container(&store, &org.id, "denied");
+    store
+        .set_acl(&direct, Permission::Read, Some(&alice), None)
+        .unwrap();
+    store
+        .set_acl(&inherited, Permission::Read, None, Some(&group.authz_id))
+        .unwrap();
+
+    let allowed = store
+        .check_permissions(
+            &alice,
+            &[direct.clone(), inherited.clone(), denied.clone()],
+            Permission::Read,
+        )
+        .unwrap();
+
+    assert!(allowed.contains(&direct));
+    assert!(allowed.contains(&inherited));
+    assert!(!allowed.contains(&denied));
+    assert_eq!(allowed.len(), 2);
+}
