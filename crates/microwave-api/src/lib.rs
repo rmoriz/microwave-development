@@ -759,13 +759,7 @@ fn stats_json(
 }
 
 fn stats_not_acceptable() -> ApiError {
-    ApiError {
-        status: StatusCode::NOT_ACCEPTABLE,
-        message: "Not Acceptable".into(),
-        not_found_kind: None,
-        error_as_string: false,
-        quota: false,
-    }
+    ApiError::not_acceptable()
 }
 
 /// Validate the optional Basic credentials configured for `/_stats`.

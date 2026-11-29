@@ -103,6 +103,16 @@ impl ApiError {
         }
     }
 
+    pub fn not_acceptable() -> Self {
+        Self {
+            status: StatusCode::NOT_ACCEPTABLE,
+            message: "Not Acceptable".into(),
+            not_found_kind: None,
+            error_as_string: false,
+            quota: false,
+        }
+    }
+
     pub fn conflict(message: impl Into<String>) -> Self {
         Self {
             status: StatusCode::CONFLICT,

@@ -28,8 +28,8 @@ async fn list_containers(
     headers: HeaderMap,
 ) -> Result<Json<Value>, ApiError> {
     let org = organization(&auth)?;
-    let container = container_authz(&state, org, "containers").await?;
-    require_permission(&state, &auth, &container, Permission::Read).await?;
+    let containers_authz = container_authz(&state, org, "containers").await?;
+    require_permission(&state, &auth, &containers_authz, Permission::Read).await?;
     let base = base_url(&headers, &state);
     let mut containers = Map::new();
     for container in state

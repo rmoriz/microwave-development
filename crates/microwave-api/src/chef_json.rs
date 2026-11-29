@@ -71,13 +71,7 @@ pub fn json_rejection(rejection: JsonRejection) -> ApiError {
 }
 
 fn not_acceptable() -> ApiError {
-    ApiError {
-        status: StatusCode::NOT_ACCEPTABLE,
-        message: "Not Acceptable".into(),
-        not_found_kind: None,
-        error_as_string: false,
-        quota: false,
-    }
+    ApiError::not_acceptable()
 }
 
 /// Whether the request explicitly accepts a JSON representation.
