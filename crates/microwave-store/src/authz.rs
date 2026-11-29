@@ -387,11 +387,12 @@ const ORPHAN_AUTHZ_ENTITY_PREDICATE: &str = "\
 /// for global groups. Global groups and organizations have no container of
 /// their own: creation self-grants a global group through `authz_acl_group`,
 /// while an organization is an actor inside the global `organizations`
-/// container.
+/// container. Containers carry no container here because they deliberately do
+/// not inherit; the repair grants their admins group full management instead.
 const LEGACY_ACL_TARGETS: &str = "
 SELECT authz_id, org_id, 'actor' AS entity_type, 'clients' AS container, FALSE AS container_global,
        CASE WHEN validator THEN NULL ELSE 'actor' END AS self_grant FROM clients
-UNION ALL SELECT authz_id, org_id, 'container', 'containers', FALSE, NULL FROM containers
+UNION ALL SELECT authz_id, org_id, 'container', NULL, FALSE, NULL FROM containers
 UNION ALL SELECT authz_id, org_id, 'group', 'groups', FALSE, NULL FROM groups
 UNION ALL SELECT authz_id, id, 'actor', 'organizations', TRUE, NULL FROM orgs
 UNION ALL SELECT authz_id, org_id, 'object', 'nodes', FALSE, NULL FROM nodes
@@ -481,6 +482,56 @@ fn backfill_acl_target(
             now
         ],
     )? > 0;
+
+    // Containers do not inherit their parent container in this model (every
+    // member may list containers, but not read each one). A legacy container
+    // therefore gets full management rights for the organization's admins,
+    // which is what creation grants besides the creator.
+    if candidate.entity_type == "container" {
+        if let Some(org_id) = candidate.org_id.as_deref() {
+            let admins: Option<String> = transaction
+                .query_row(
+                    "SELECT authz_id FROM groups WHERE org_id = ?1 AND name = 'admins'",
+                    [org_id],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            if let Some(admins) = admins {
+                // The groups row may outlive its entity in imported data; the
+                // ACE trigger requires a group entity, so recreate it first.
+                let existing_type: Option<String> = transaction
+                    .query_row(
+                        "SELECT entity_type FROM authz_entities WHERE authz_id = ?1",
+                        [&admins],
+                        |row| row.get(0),
+                    )
+                    .optional()?;
+                let usable = match existing_type.as_deref() {
+                    Some(kind) => kind == "group",
+                    None => {
+                        transaction.execute(
+                            "INSERT INTO authz_entities
+                             (authz_id, entity_type, org_id, created_at)
+                             VALUES (?1, 'group', ?2, ?3)",
+                            params![&admins, org_id, now],
+                        )?;
+                        true
+                    }
+                };
+                if usable {
+                    for permission in crate::Permission::ALL {
+                        wrote |= transaction.execute(
+                            "INSERT OR IGNORE INTO authz_acl_group
+                             (target_authz_id, permission, group_authz_id)
+                             VALUES (?1, ?2, ?3)",
+                            params![&candidate.authz_id, permission.as_str(), &admins],
+                        )? > 0;
+                    }
+                }
+            }
+        }
+        return Ok(wrote);
+    }
 
     if let Some(container_authz_id) = container_authz_id {
         wrote |= transaction.execute(

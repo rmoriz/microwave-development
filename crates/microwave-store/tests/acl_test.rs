@@ -614,3 +614,34 @@ fn backfill_tolerates_an_ace_the_self_grant_repeats() {
         .unwrap();
     assert_eq!(read.1, vec!["web1".to_string()]);
 }
+
+#[test]
+fn backfill_hands_a_legacy_container_to_admins_instead_of_inheriting() {
+    let store = SqliteStore::open_in_memory().unwrap();
+    let org = store.create_org("acme", "Acme Corp").unwrap();
+    let legacy = store.create_container_for_org(&org.id, "legacy").unwrap();
+    let admins = store.create_group_for_org(&org.id, "admins").unwrap();
+    let users = store.create_group_for_org(&org.id, "users").unwrap();
+    // The `containers` container grants read to every member so they can list
+    // containers; inheriting that would hand them every individual container.
+    let containers = container(&store, &org.id, "containers");
+    store
+        .set_acl(&containers, Permission::Read, None, Some(&users.authz_id))
+        .unwrap();
+
+    assert!(store.backfill_inherited_acls().unwrap() >= 1);
+
+    let acl = store.get_acl(&legacy.authz_id).unwrap();
+    for permission in Permission::ALL {
+        let entry = acl
+            .iter()
+            .find(|(entry_permission, _, _)| *entry_permission == permission)
+            .unwrap();
+        assert_eq!(entry.2, vec!["admins".to_string()], "{permission:?}");
+        assert!(entry.1.is_empty(), "{permission:?}");
+        assert!(
+            !entry.2.iter().any(|group| group == "users"),
+            "{permission:?} must not inherit the containers grant"
+        );
+    }
+}
