@@ -89,15 +89,16 @@ async fn forward(
     let storing = collector.stores_locally();
     let forwarding = collector.is_configured() && collector.forwards();
 
-    // Parsed once for both branches: the converge counter also has to count for
-    // forward-only deployments, which never enter the `storing` block. A parse
-    // error stays fatal for local storage only; forwarding relays the body
-    // verbatim as before. The request path is the org label because the
-    // forwarding branch resolves no organization.
+    // Parsed once for both branches. A parse error stays fatal for local
+    // storage only; forwarding relays the body verbatim as before. The counter
+    // is recorded after the run is accepted, not when it is merely parsed.
     let prepared = crate::report_ingest::prepare_node_run(&body);
-    if let Ok(Some(run)) = &prepared {
-        state.metrics.record_converge(&organization, &run.status);
-    }
+    // Kept separately for the forward-only counter: the run itself is consumed
+    // by the storing branch below.
+    let converge_status = match &prepared {
+        Ok(Some(run)) => Some(run.status.clone()),
+        _ => None,
+    };
 
     if storing {
         let org = match state.store.find_org(&organization).await {
@@ -130,6 +131,9 @@ async fn forward(
                     tracing::warn!(%error, org = %org.name, "failed to store node run");
                     return ApiError::internal().into_response();
                 }
+                // The resolved org name, not the raw path segment, so a case
+                // variant cannot split one org into several series.
+                state.metrics.record_converge(&org.name, &run.status);
             }
             Ok(None) => {}
             Err(error) => return error.into_response(),
@@ -137,7 +141,13 @@ async fn forward(
     }
 
     if forwarding {
-        forward_upstream(&state, headers, body).await
+        let response = forward_upstream(&state, headers, body).await;
+        if !storing && response.status().is_success() {
+            if let Some(status) = &converge_status {
+                state.metrics.record_converge(&organization, status);
+            }
+        }
+        response
     } else {
         (StatusCode::OK, axum::Json(serde_json::json!({}))).into_response()
     }

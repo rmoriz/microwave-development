@@ -378,14 +378,17 @@ async fn get_environment_cookbook(
         .into_iter()
         .filter(|version| version.name == cookbook)
         .collect();
+    // Apply the environment constraint before deciding "not found", so a
+    // cookbook that exists but is fully excluded answers the same way as a
+    // cookbook that does not exist.
+    let constraints = environment_constraints(&environment)?;
+    filter_versions(&mut versions, constraints.get(&cookbook));
     if versions.is_empty() {
         return Err(ApiError::not_found(format!(
             "Cannot find a cookbook named {cookbook}"
         )));
     }
 
-    let constraints = environment_constraints(&environment)?;
-    filter_versions(&mut versions, constraints.get(&cookbook));
     sort_versions_descending(&mut versions);
     let versions = take_versions(versions, &num_versions);
     let base = base_url(&headers, &state);
