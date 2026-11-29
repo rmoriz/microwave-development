@@ -645,30 +645,41 @@ impl McpServer {
 
         let query = args.query.map(|query| query.to_lowercase());
         let limit = ctx.clamped_limit(args.limit);
+        let candidates: Vec<_> = nodes
+            .into_iter()
+            .filter(|node| {
+                query
+                    .as_ref()
+                    .is_none_or(|query| node.name.to_lowercase().contains(query))
+            })
+            .filter(|node| {
+                args.environment
+                    .as_deref()
+                    .is_none_or(|environment| environment == node.environment.as_str())
+            })
+            .collect();
+
+        // One ACL query per batch of candidates instead of one per node; the
+        // batch is bounded so a huge organization is read in chunks.
         let mut rows = Vec::new();
-        for node in nodes {
-            if let Some(query) = &query {
-                if !node.name.to_lowercase().contains(query) {
+        for chunk in candidates.chunks(limit.saturating_mul(4).max(1)) {
+            let targets: Vec<String> = chunk.iter().map(|node| node.authz_id.clone()).collect();
+            let readable = ctx.can_read_many(&targets).await?;
+            for node in chunk {
+                if !readable.contains(&node.authz_id) {
                     continue;
                 }
+                rows.push(json!({
+                    "name": node.name,
+                    "environment": node.environment,
+                    "policy_name": node.policy_name,
+                    "policy_group": node.policy_group,
+                    "updated_at": node.updated_at,
+                }));
+                if rows.len() == limit {
+                    break;
+                }
             }
-            if args
-                .environment
-                .as_deref()
-                .is_some_and(|environment| environment != node.environment.as_str())
-            {
-                continue;
-            }
-            if !ctx.can_read(&node.authz_id).await? {
-                continue;
-            }
-            rows.push(json!({
-                "name": node.name,
-                "environment": node.environment,
-                "policy_name": node.policy_name,
-                "policy_group": node.policy_group,
-                "updated_at": node.updated_at,
-            }));
             if rows.len() == limit {
                 break;
             }
