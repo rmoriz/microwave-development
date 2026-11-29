@@ -552,6 +552,12 @@ fn add_tls_plan(
                 .map(|source| source.relative.as_str())
         });
     let relative = relative?;
+    // A certificate file may be a combined cert+key PEM; writing it 0644 would
+    // expose the private half.
+    let private = private
+        || sources
+            .get(relative)
+            .is_some_and(|source| ca_file_is_private(&source.relative, &source.data));
     let target = explicit_target
         .map(Path::to_path_buf)
         .unwrap_or_else(|| target_data_dir.join(relative));
@@ -865,6 +871,14 @@ fn read_archive(
         if !seen.insert(relative.clone()) {
             return Err(MigrateError::ServerSecrets(format!(
                 "secrets archive contains duplicate entry {relative:?}"
+            )));
+        }
+        // Directory entries are accepted and skipped below; counting only
+        // files would let a compressed archive hold unbounded unique
+        // directories before the real cap applies.
+        if seen.len() > MAX_SECRET_ENTRIES {
+            return Err(MigrateError::ServerSecrets(format!(
+                "secrets archive contains more than {MAX_SECRET_ENTRIES} entries"
             )));
         }
         if entry_type.is_dir() {

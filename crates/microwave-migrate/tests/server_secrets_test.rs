@@ -564,3 +564,51 @@ fn rejects_archives_with_more_entries_than_the_limit() {
     let error = prepare_server_secrets(&options).unwrap_err().to_string();
     assert!(error.contains("more than 4096 entries"), "{error}");
 }
+
+#[test]
+fn a_combined_certificate_and_key_is_restored_private() {
+    let root = tempfile::tempdir().unwrap();
+    let source = root.path().join("secrets");
+    write(
+        &source.join("ssl/cert.pem"),
+        b"-----BEGIN CERTIFICATE-----\ncert\n-----END CERTIFICATE-----\n\
+          -----BEGIN PRIVATE KEY-----\nkey\n-----END PRIVATE KEY-----\n",
+    );
+    let target = root.path().join("data");
+    let cert_target = root.path().join("tls/server.crt");
+    let mut options = make_options(&source, &target);
+    options.tls_cert_target = Some(cert_target.clone());
+
+    let plan = prepare_server_secrets(&options).unwrap();
+    assert_eq!(plan.private_count(), 1, "the key half marks it private");
+    apply_server_secrets(&plan).unwrap();
+
+    #[cfg(unix)]
+    assert_eq!(mode(&cert_target), 0o600);
+}
+
+#[test]
+fn an_archive_with_too_many_directory_entries_is_rejected() {
+    let root = tempfile::tempdir().unwrap();
+    let archive = root.path().join("secrets.tar");
+    let file = std::fs::File::create(&archive).unwrap();
+    let mut builder = Builder::new(file);
+    for index in 0..4097 {
+        let mut header = Header::new_gnu();
+        header.set_entry_type(EntryType::Directory);
+        header.set_size(0);
+        header.set_mode(0o755);
+        header.set_cksum();
+        builder
+            .append_data(&mut header, format!("ca/dir-{index}/"), std::io::empty())
+            .unwrap();
+    }
+    builder.finish().unwrap();
+
+    let mut options = make_options(&root.path().join("unused"), &root.path().join("data"));
+    options.source_dir = None;
+    options.source_archive = Some(archive);
+
+    let error = prepare_server_secrets(&options).unwrap_err().to_string();
+    assert!(error.contains("more than 4096 entries"), "{error}");
+}
