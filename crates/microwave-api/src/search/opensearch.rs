@@ -127,12 +127,7 @@ impl OpenSearchBackend {
             // search proceed against an existing index instead of turning an
             // upgrade into an outage.
             401 | 403 => return Ok(()),
-            status => {
-                return Err(SearchError::Backend {
-                    status,
-                    url: url.to_string(),
-                })
-            }
+            status => return Err(SearchError::backend(status, &url)),
         }
 
         let response = self
@@ -239,10 +234,7 @@ impl OpenSearchBackend {
         if status == 400 {
             Err(SearchError::BadRequest)
         } else if !(200..300).contains(&status) {
-            Err(SearchError::Backend {
-                status,
-                url: url.to_string(),
-            })
+            Err(SearchError::backend(status, url))
         } else {
             Ok(())
         }
@@ -530,10 +522,7 @@ impl super::backend::SearchBackend for OpenSearchBackend {
                     ids: Vec::new(),
                 });
             }
-            return Err(SearchError::Backend {
-                status,
-                url: url.to_string(),
-            });
+            return Err(SearchError::backend(status, &url));
         }
         self.check_status(&url, status)?;
 
@@ -612,7 +601,7 @@ impl super::backend::SearchBackend for OpenSearchBackend {
             if is_index_not_found(&response.text().await.unwrap_or_default()) {
                 return Ok(());
             }
-            return Err(SearchError::Backend { status, url });
+            return Err(SearchError::backend(status, &url));
         }
         self.check_status(&url, status)?;
         let response: DeleteByQueryResponse = response.json().await.map_err(|error| {

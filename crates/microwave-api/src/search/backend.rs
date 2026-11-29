@@ -106,6 +106,20 @@ pub enum SearchError {
     Configuration(String),
 }
 
+impl SearchError {
+    /// A backend status failure whose URL is safe to log.
+    ///
+    /// The base URL may carry `user:password@`; this `Display` reaches error
+    /// logs, so the credentials are redacted here rather than at every caller.
+    pub fn backend(status: u16, url: impl Into<String>) -> Self {
+        let url = url.into();
+        SearchError::Backend {
+            status,
+            url: microwave_config::redact_url_credentials(&url),
+        }
+    }
+}
+
 /// Result of a single index write.
 ///
 /// Remote backends may accept an HTTP request while rejecting individual bulk
