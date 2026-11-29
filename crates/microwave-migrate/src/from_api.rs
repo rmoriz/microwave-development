@@ -129,7 +129,7 @@ pub fn crawl_from_api_with_summary(
             generated_at: crawler.generated_at.clone(),
             source: SnapshotSource {
                 kind: SnapshotSourceKind::LegacyApi,
-                url: Some(crawler.base_url.clone()),
+                url: Some(microwave_config::redact_url_credentials(&crawler.base_url)),
                 data_dir,
                 layout: None,
             },

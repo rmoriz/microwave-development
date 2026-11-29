@@ -155,7 +155,9 @@ pub fn crawl_from_goiardi(
         generated_at: crawler.generated_at.clone(),
         source: SnapshotSource {
             kind: SnapshotSourceKind::LegacyApi,
-            url: Some(options.url.trim_end_matches('/').to_string()),
+            url: Some(microwave_config::redact_url_credentials(
+                options.url.trim_end_matches('/'),
+            )),
             data_dir: crawler
                 .bookshelf_dir
                 .as_ref()
