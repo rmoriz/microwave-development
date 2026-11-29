@@ -408,12 +408,15 @@ CREATE TABLE IF NOT EXISTS cookbooks (
     org_id TEXT NOT NULL REFERENCES orgs(id) ON DELETE CASCADE,
     name TEXT NOT NULL,
     authz_id TEXT NOT NULL UNIQUE REFERENCES authz_entities(authz_id) ON DELETE CASCADE,
-    UNIQUE (org_id, name)
+    UNIQUE (org_id, name),
+    -- Lets a version reference (cookbook, org) as one key, so a row can never
+    -- point at a cookbook that belongs to another tenant.
+    UNIQUE (id, org_id)
 );
 
 CREATE TABLE IF NOT EXISTS cookbook_versions (
     id TEXT PRIMARY KEY,
-    cookbook_id INTEGER NOT NULL REFERENCES cookbooks(id) ON DELETE RESTRICT,
+    cookbook_id INTEGER NOT NULL,
     org_id TEXT NOT NULL REFERENCES orgs(id) ON DELETE CASCADE,
     name TEXT NOT NULL,
     major INTEGER NOT NULL,
@@ -428,7 +431,9 @@ CREATE TABLE IF NOT EXISTS cookbook_versions (
     last_updated_by TEXT NOT NULL DEFAULT '',
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,
-    UNIQUE (cookbook_id, major, minor, patch)
+    UNIQUE (cookbook_id, major, minor, patch),
+    FOREIGN KEY (cookbook_id, org_id) REFERENCES cookbooks (id, org_id)
+        ON DELETE RESTRICT
 );
 
 CREATE INDEX IF NOT EXISTS cookbook_versions_org_name_version_index
@@ -450,19 +455,22 @@ CREATE TABLE IF NOT EXISTS cookbook_artifacts (
     org_id TEXT NOT NULL REFERENCES orgs(id) ON DELETE CASCADE,
     name TEXT NOT NULL,
     authz_id TEXT NOT NULL UNIQUE REFERENCES authz_entities(authz_id) ON DELETE CASCADE,
-    UNIQUE (org_id, name)
+    UNIQUE (org_id, name),
+    UNIQUE (id, org_id)
 );
 
 CREATE TABLE IF NOT EXISTS cookbook_artifact_versions (
     id INTEGER PRIMARY KEY AUTOINCREMENT,
-    cookbook_artifact_id INTEGER NOT NULL REFERENCES cookbook_artifacts(id) ON DELETE RESTRICT,
+    cookbook_artifact_id INTEGER NOT NULL,
     org_id TEXT NOT NULL REFERENCES orgs(id) ON DELETE CASCADE,
     identifier TEXT NOT NULL,
     metadata BLOB,
     serialized_object BLOB,
     created_at TEXT NOT NULL,
     created_by TEXT NOT NULL DEFAULT '',
-    UNIQUE (cookbook_artifact_id, identifier)
+    UNIQUE (cookbook_artifact_id, identifier),
+    FOREIGN KEY (cookbook_artifact_id, org_id) REFERENCES cookbook_artifacts (id, org_id)
+        ON DELETE RESTRICT
 );
 
 CREATE INDEX IF NOT EXISTS cookbook_artifact_versions_org_artifact_identifier_index

@@ -360,12 +360,15 @@ CREATE TABLE IF NOT EXISTS cookbooks (
     org_id TEXT NOT NULL REFERENCES orgs(id) ON DELETE CASCADE,
     name TEXT NOT NULL,
     authz_id TEXT NOT NULL UNIQUE REFERENCES authz_entities(authz_id) ON DELETE CASCADE,
-    UNIQUE (org_id, name)
+    UNIQUE (org_id, name),
+    -- A version references (cookbook, org) as one key, so a row can never point
+    -- at a cookbook from another tenant.
+    UNIQUE (id, org_id)
 );
 
 CREATE TABLE IF NOT EXISTS cookbook_versions (
     id TEXT PRIMARY KEY,
-    cookbook_id BIGINT NOT NULL REFERENCES cookbooks(id) ON DELETE RESTRICT,
+    cookbook_id BIGINT NOT NULL,
     org_id TEXT NOT NULL REFERENCES orgs(id) ON DELETE CASCADE,
     name TEXT NOT NULL,
     major BIGINT NOT NULL,
@@ -380,7 +383,9 @@ CREATE TABLE IF NOT EXISTS cookbook_versions (
     last_updated_by TEXT NOT NULL DEFAULT '',
     created_at TEXT NOT NULL,
     updated_at TEXT NOT NULL,
-    UNIQUE (cookbook_id, major, minor, patch)
+    UNIQUE (cookbook_id, major, minor, patch),
+    FOREIGN KEY (cookbook_id, org_id) REFERENCES cookbooks (id, org_id)
+        ON DELETE RESTRICT
 );
 
 CREATE INDEX IF NOT EXISTS cookbook_versions_org_name_version_index
@@ -402,19 +407,22 @@ CREATE TABLE IF NOT EXISTS cookbook_artifacts (
     org_id TEXT NOT NULL REFERENCES orgs(id) ON DELETE CASCADE,
     name TEXT NOT NULL,
     authz_id TEXT NOT NULL UNIQUE REFERENCES authz_entities(authz_id) ON DELETE CASCADE,
-    UNIQUE (org_id, name)
+    UNIQUE (org_id, name),
+    UNIQUE (id, org_id)
 );
 
 CREATE TABLE IF NOT EXISTS cookbook_artifact_versions (
     id BIGSERIAL PRIMARY KEY,
-    cookbook_artifact_id BIGINT NOT NULL REFERENCES cookbook_artifacts(id) ON DELETE RESTRICT,
+    cookbook_artifact_id BIGINT NOT NULL,
     org_id TEXT NOT NULL REFERENCES orgs(id) ON DELETE CASCADE,
     identifier TEXT NOT NULL,
     metadata TEXT,
     serialized_object TEXT,
     created_at TEXT NOT NULL,
     created_by TEXT NOT NULL DEFAULT '',
-    UNIQUE (cookbook_artifact_id, identifier)
+    UNIQUE (cookbook_artifact_id, identifier),
+    FOREIGN KEY (cookbook_artifact_id, org_id) REFERENCES cookbook_artifacts (id, org_id)
+        ON DELETE RESTRICT
 );
 
 CREATE INDEX IF NOT EXISTS cookbook_artifact_versions_org_artifact_identifier_index
@@ -557,40 +565,93 @@ CREATE INDEX IF NOT EXISTS telemetry_property_index ON telemetry (property);
 DO $$
 DECLARE
     constraint_name TEXT;
+    has_composite BOOLEAN;
 BEGIN
-    SELECT c.conname INTO constraint_name
-    FROM pg_constraint c
-    JOIN pg_class t ON t.oid = c.conrelid
-    JOIN pg_attribute a ON a.attrelid = t.oid AND a.attname = 'cookbook_artifact_id'
-    WHERE t.relname = 'cookbook_artifact_versions'
-      AND c.contype = 'f'
-      AND a.attnum = ANY (c.conkey)
-      AND c.confdeltype = 'c'
-    LIMIT 1;
-
-    IF constraint_name IS NOT NULL THEN
-        EXECUTE format(
-            'ALTER TABLE cookbook_artifact_versions DROP CONSTRAINT %I',
-            constraint_name
-        );
-    END IF;
-
-    IF NOT EXISTS (
+    -- A fresh database already has the two-column foreign key from CREATE
+    -- TABLE; leave it alone. An older one has the single-column key, which is
+    -- replaced below.
+    SELECT EXISTS (
         SELECT 1
+        FROM pg_constraint c
+        JOIN pg_class t ON t.oid = c.conrelid
+        WHERE t.relname = 'cookbook_artifact_versions'
+          AND c.contype = 'f'
+          AND array_length(c.conkey, 1) = 2
+    ) INTO has_composite;
+
+    IF NOT has_composite THEN
+        SELECT c.conname INTO constraint_name
         FROM pg_constraint c
         JOIN pg_class t ON t.oid = c.conrelid
         JOIN pg_attribute a ON a.attrelid = t.oid AND a.attname = 'cookbook_artifact_id'
         WHERE t.relname = 'cookbook_artifact_versions'
           AND c.contype = 'f'
           AND a.attnum = ANY (c.conkey)
-    ) THEN
+        LIMIT 1;
+
+        IF constraint_name IS NOT NULL THEN
+            EXECUTE format(
+                'ALTER TABLE cookbook_artifact_versions DROP CONSTRAINT %I',
+                constraint_name
+            );
+        END IF;
+
+        -- The composite key needs a matching unique constraint on the parent.
+        CREATE UNIQUE INDEX IF NOT EXISTS cookbook_artifacts_id_org_id_index
+            ON cookbook_artifacts (id, org_id);
         ALTER TABLE cookbook_artifact_versions
             ADD CONSTRAINT cookbook_artifact_versions_cookbook_artifact_id_fkey
-            FOREIGN KEY (cookbook_artifact_id)
-            REFERENCES cookbook_artifacts (id)
+            FOREIGN KEY (cookbook_artifact_id, org_id)
+            REFERENCES cookbook_artifacts (id, org_id)
             ON DELETE RESTRICT
             -- Legacy/imported orphans must not stop startup; new rows are
             -- still checked, and a later VALIDATE can confirm the backlog.
+            NOT VALID;
+    END IF;
+END;
+$$;
+
+-- The version tables predate the organization-scoped parent keys; replace the
+-- single-column foreign key so a version cannot reference another tenant's
+-- cookbook. Skipped when the two-column key already exists.
+DO $$
+DECLARE
+    constraint_name TEXT;
+    has_composite BOOLEAN;
+BEGIN
+    SELECT EXISTS (
+        SELECT 1
+        FROM pg_constraint c
+        JOIN pg_class t ON t.oid = c.conrelid
+        WHERE t.relname = 'cookbook_versions'
+          AND c.contype = 'f'
+          AND array_length(c.conkey, 1) = 2
+    ) INTO has_composite;
+
+    IF NOT has_composite THEN
+        SELECT c.conname INTO constraint_name
+        FROM pg_constraint c
+        JOIN pg_class t ON t.oid = c.conrelid
+        JOIN pg_attribute a ON a.attrelid = t.oid AND a.attname = 'cookbook_id'
+        WHERE t.relname = 'cookbook_versions'
+          AND c.contype = 'f'
+          AND a.attnum = ANY (c.conkey)
+        LIMIT 1;
+
+        IF constraint_name IS NOT NULL THEN
+            EXECUTE format(
+                'ALTER TABLE cookbook_versions DROP CONSTRAINT %I',
+                constraint_name
+            );
+        END IF;
+
+        CREATE UNIQUE INDEX IF NOT EXISTS cookbooks_id_org_id_index
+            ON cookbooks (id, org_id);
+        ALTER TABLE cookbook_versions
+            ADD CONSTRAINT cookbook_versions_cookbook_id_org_id_fkey
+            FOREIGN KEY (cookbook_id, org_id)
+            REFERENCES cookbooks (id, org_id)
+            ON DELETE RESTRICT
             NOT VALID;
     END IF;
 END;
