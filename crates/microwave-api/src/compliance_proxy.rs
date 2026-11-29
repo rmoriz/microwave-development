@@ -137,7 +137,15 @@ async fn forward(
 
     let status =
         StatusCode::from_u16(upstream.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
-    let content_type = upstream.headers().get(header::CONTENT_TYPE).cloned();
+    // Relay the upstream headers (redirects keep their Location, caching and
+    // conditional semantics keep their validators). Hyper recomputes
+    // Content-Length, and hop-by-hop headers belong to this connection.
+    let upstream_headers: Vec<_> = upstream
+        .headers()
+        .iter()
+        .filter(|(name, _)| !is_hop_by_hop_header(name) && **name != header::CONTENT_LENGTH)
+        .map(|(name, value)| (name.clone(), value.clone()))
+        .collect();
     let mut body = Vec::new();
     loop {
         match upstream.chunk().await {
@@ -168,12 +176,25 @@ async fn forward(
 
     let mut response = Response::new(Body::from(body));
     *response.status_mut() = status;
-    if let Some(content_type) = content_type {
-        response
-            .headers_mut()
-            .insert(header::CONTENT_TYPE, content_type);
+    for (name, value) in upstream_headers {
+        response.headers_mut().append(name, value);
     }
     response
+}
+
+/// Headers that are meaningful only for a single connection.
+pub(crate) fn is_hop_by_hop_header(name: &header::HeaderName) -> bool {
+    matches!(
+        name.as_str(),
+        "connection"
+            | "keep-alive"
+            | "proxy-authenticate"
+            | "proxy-authorization"
+            | "te"
+            | "trailer"
+            | "transfer-encoding"
+            | "upgrade"
+    )
 }
 
 /// `authorize` the signed requestor for the organization named in the path.

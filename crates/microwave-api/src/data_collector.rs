@@ -40,14 +40,17 @@ pub(crate) async fn configured_token(state: &AppState) -> Option<String> {
     {
         return Some(token.to_string());
     }
-    state
-        .store
-        .get_secret("data_collector", "token")
-        .await
-        .ok()
-        .flatten()
-        .map(|token| token.trim().to_string())
-        .filter(|token| !token.is_empty())
+    match state.store.get_secret("data_collector", "token").await {
+        Ok(secret) => secret
+            .map(|token| token.trim().to_string())
+            .filter(|token| !token.is_empty()),
+        Err(error) => {
+            // Without a log this is indistinguishable from "no token
+            // configured": requests get 401 and forwards carry no token.
+            tracing::warn!(%error, "failed to read the data_collector token secret");
+            None
+        }
+    }
 }
 
 /// Return true when the request carries the configured shared token. The
@@ -186,7 +189,6 @@ async fn forward_upstream(state: &AppState, headers: HeaderMap, body: Bytes) -> 
 
     let status =
         StatusCode::from_u16(upstream.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
-    let content_type = upstream.headers().get(header::CONTENT_TYPE).cloned();
     let mut body = Vec::new();
     loop {
         match upstream.chunk().await {
@@ -214,10 +216,13 @@ async fn forward_upstream(state: &AppState, headers: HeaderMap, body: Bytes) -> 
 
     let mut response = Response::new(Body::from(body));
     *response.status_mut() = status;
-    if let Some(content_type) = content_type {
-        response
-            .headers_mut()
-            .insert(header::CONTENT_TYPE, content_type);
+    // The redirect policy is disabled, so a 3xx is only useful with its
+    // Location; ETag/Last-Modified and caching headers must survive too.
+    for (name, value) in upstream.headers() {
+        if crate::compliance_proxy::is_hop_by_hop_header(name) || *name == header::CONTENT_LENGTH {
+            continue;
+        }
+        response.headers_mut().append(name, value.clone());
     }
     response
 }
