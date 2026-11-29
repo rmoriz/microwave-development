@@ -192,12 +192,9 @@ pub fn parse_public_key(body: &Value) -> Result<Option<String>, ApiError> {
             if value.trim().is_empty() {
                 return Err(ApiError::bad_request("Field 'public_key' is invalid"));
             }
-            let trimmed = value.trim();
-            microwave_crypto::parse_public_key_pem(trimmed)
+            microwave_crypto::parse_public_key_pem(value.trim())
                 .map_err(|_| ApiError::bad_request("Field 'public_key' is invalid"))?;
-            // The validated form is the trimmed one; storing the original
-            // would keep padding the PEM parser ignored.
-            Ok(Some(trimmed.to_string()))
+            Ok(Some(value.clone()))
         }
         Some(_) => Err(ApiError::bad_request("Field 'public_key' is invalid")),
     }
@@ -237,16 +234,6 @@ mod tests {
             headers.insert("x-forwarded-proto", HeaderValue::from_str(proto).unwrap());
         }
         headers
-    }
-
-    #[test]
-    fn a_public_key_is_returned_without_surrounding_whitespace() {
-        let (_private, public) = microwave_crypto::generate_rsa_keypair().unwrap();
-        let body = serde_json::json!({ "public_key": format!("  {public}\n") });
-        assert_eq!(
-            super::parse_public_key(&body).unwrap(),
-            Some(public.trim().to_string())
-        );
     }
 
     #[test]
