@@ -206,3 +206,15 @@ fn missing_key_updates_and_finds_return_not_found() {
         microwave_store::StoreError::NotFound(_)
     ));
 }
+
+#[test]
+fn rejects_an_expiry_the_auth_path_cannot_parse() {
+    let (store, user_id) = store_with_user();
+    let error = store
+        .create_actor_key(&user_id, ActorType::User, "soon", "key", "next tuesday")
+        .unwrap_err();
+    assert!(
+        error.to_string().contains("RFC 3339"),
+        "unexpected error: {error}"
+    );
+}

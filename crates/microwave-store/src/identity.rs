@@ -733,6 +733,7 @@ impl SqliteStore {
         if public_key.is_empty() {
             return Err(StoreError::Invalid("public key must not be empty".into()));
         }
+        validate_key_expiry(expires_at)?;
 
         let now = now();
         let connection = self.connection();
@@ -1177,9 +1178,28 @@ fn key_is_expired(expires_at: &str) -> bool {
     if expires_at == "infinity" {
         return false;
     }
-    DateTime::parse_from_rfc3339(expires_at)
-        .map(|expires_at| expires_at.with_timezone(&Utc) <= Utc::now())
-        .unwrap_or(false)
+    match DateTime::parse_from_rfc3339(expires_at) {
+        Ok(expires_at) => expires_at.with_timezone(&Utc) <= Utc::now(),
+        Err(_) => {
+            // An unparseable expiry cannot prove the key is still valid, so it
+            // fails closed instead of staying usable forever.
+            tracing::warn!(
+                expires_at,
+                "unparseable actor key expiry; treating the key as expired"
+            );
+            true
+        }
+    }
+}
+
+/// Reject an expiry the read path cannot parse.
+fn validate_key_expiry(expires_at: &str) -> Result<(), StoreError> {
+    if expires_at == "infinity" || DateTime::parse_from_rfc3339(expires_at).is_ok() {
+        return Ok(());
+    }
+    Err(StoreError::Invalid(format!(
+        "expires_at must be \"infinity\" or an RFC 3339 timestamp, got {expires_at:?}"
+    )))
 }
 
 pub(crate) fn new_id() -> String {
