@@ -308,6 +308,12 @@ fn upstream_url(
         tracing::error!("compliance_proxy.url must be an http(s) URL with a host");
         return Err(ApiError::internal());
     }
+    // A query configured on the base URL (e.g. `?org=acme`) is deliberate
+    // operator configuration, not something to drop when building the path.
+    let base_query = parsed
+        .query()
+        .map(str::to_string)
+        .filter(|query| !query.is_empty());
     parsed.set_query(None);
     parsed.set_fragment(None);
     let base_path = parsed.path().trim_end_matches('/').to_string();
@@ -337,8 +343,15 @@ fn upstream_url(
             segments.push(segment);
         }
     }
-    if let Some(query) = query.filter(|query| !query.is_empty()) {
-        parsed.set_query(Some(query));
+    let request_query = query.filter(|query| !query.is_empty());
+    let merged_query = match (base_query, request_query) {
+        (Some(base), Some(request)) => Some(format!("{base}&{request}")),
+        (Some(base), None) => Some(base),
+        (None, Some(request)) => Some(request.to_string()),
+        (None, None) => None,
+    };
+    if let Some(query) = merged_query {
+        parsed.set_query(Some(&query));
     }
 
     // Defense in depth: even if a URL parser quirk slips through, never send
@@ -490,6 +503,41 @@ mod tests {
             .expect_err("traversal in profile must be rejected")
             .status,
             StatusCode::BAD_REQUEST
+        );
+    }
+}
+
+#[cfg(test)]
+mod upstream_tests {
+    use super::upstream_url;
+
+    #[test]
+    fn keeps_the_configured_query_and_appends_the_request_query() {
+        let url = upstream_url(
+            "https://automate.example.com/api?org=acme",
+            "alice",
+            Some("linux"),
+            Some("x=1"),
+        )
+        .unwrap();
+        assert_eq!(
+            url,
+            "https://automate.example.com/api/compliance/profiles/alice/linux?org=acme&x=1"
+        );
+    }
+
+    #[test]
+    fn a_request_without_a_query_keeps_the_configured_one() {
+        let url = upstream_url(
+            "https://automate.example.com/api?org=acme",
+            "alice",
+            None,
+            None,
+        )
+        .unwrap();
+        assert_eq!(
+            url,
+            "https://automate.example.com/api/compliance/profiles/alice?org=acme"
         );
     }
 }
