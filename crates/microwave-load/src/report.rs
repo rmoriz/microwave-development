@@ -497,14 +497,16 @@ mod tests {
     }
 
     #[test]
-    fn both_files_are_world_readable() {
+    fn both_files_are_private() {
         let directory = tempfile::tempdir().expect("tempdir");
         let path =
             write(directory.path(), &fingerprint(), &json!({}), &results()).expect("report writes");
 
         for path in [path.clone(), path.with_extension("json")] {
             let mode = fs::metadata(&path).expect("file exists").mode() & 0o777;
-            assert_eq!(mode, 0o644, "{}", path.display());
+            // The report records the server URL (which may carry credentials)
+            // and the caller's environment.
+            assert_eq!(mode, 0o600, "{}", path.display());
             let name = path
                 .file_name()
                 .expect("name")
