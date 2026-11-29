@@ -182,7 +182,23 @@ fn write_json(path: &Path, values: &[Value]) -> Result<(), CtlError> {
         ))
     })?;
     text.push('\n');
-    std::fs::write(path, text)?;
+    // Publish through a temp file and a rename: a plain write would follow an
+    // existing symlink out of the output directory and could leave a mix of
+    // old and new files after a failure.
+    let parent = path
+        .parent()
+        .filter(|parent| !parent.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let name = path
+        .file_name()
+        .map(|name| name.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let temporary = parent.join(format!(".{name}.tmp-{}", uuid::Uuid::new_v4().simple()));
+    std::fs::write(&temporary, text)?;
+    if let Err(error) = std::fs::rename(&temporary, path) {
+        let _ = std::fs::remove_file(&temporary);
+        return Err(error.into());
+    }
     Ok(())
 }
 
