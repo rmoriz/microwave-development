@@ -1,0 +1,29 @@
+{
+  "name": "e2e_timer",
+  "description": "Runs Cinc Client every ten minutes on e2e nodes",
+  "long_description": "",
+  "maintainer": "Microwave E2E",
+  "maintainer_email": null,
+  "license": "Apache-2.0",
+  "platforms": {},
+  "dependencies": {},
+  "recommendations": {},
+  "suggestions": {},
+  "conflicting": {},
+  "providing": {},
+  "replacing": {},
+  "attributes": {},
+  "groupings": {},
+  "recipes": {},
+  "version": "1.0.0",
+  "source_url": "",
+  "issues_url": "",
+  "privacy": false,
+  "chef_versions": [
+    [
+      ">= 16.0"
+    ]
+  ],
+  "ohai_versions": [],
+  "gems": []
+}
