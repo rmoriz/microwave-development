@@ -421,6 +421,7 @@ fn map_entry_for_object(object: &Map<String, Value>) -> Option<CollectionEntry> 
         .or_else(|| string_field(&value, "username"))
         .or_else(|| string_field(&value, "clientname"))
         .or_else(|| string_field(&value, "groupname"))
+        .or_else(|| string_field(&value, "containername"))
         .or_else(|| string_field(&value, "id"))
         .or_else(|| {
             url_field(&value).map(|url| {
@@ -669,5 +670,14 @@ mod tests {
         assert_eq!(next.as_deref(), Some("/nodes?page=2"));
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].name, "web1");
+    }
+
+    #[test]
+    fn a_container_collection_entry_uses_containername() {
+        let (entries, _) = parse_collection(json!([
+            {"containername": "custom", "containerpath": "custom"}
+        ]));
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].name, "custom");
     }
 }

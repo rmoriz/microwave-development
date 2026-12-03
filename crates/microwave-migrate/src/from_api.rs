@@ -20,10 +20,11 @@ use crate::{
     SNAPSHOT_VERSION,
 };
 use chrono::{SecondsFormat, Utc};
+use microwave_authz::DEFAULT_CONTAINERS;
 use microwave_objectstore::{LocalObjectStore, ObjectStore};
 use microwave_store::{
     parse_version, ActorKeyRow, AuthzAclActorRow, AuthzAclGroupRow, AuthzEntityRow,
-    AuthzGroupActorRow, AuthzGroupGroupRow, ChecksumRow, ClientRow, CookbookRow,
+    AuthzGroupActorRow, AuthzGroupGroupRow, ChecksumRow, ClientRow, ContainerRow, CookbookRow,
     CookbookVersionChecksumRow, CookbookVersionRow, DataBagItemRow, GroupRow, NamedObjectRow,
     NodeRow, OrgRow, OrgUserAssociationRow, PolicyGroupRevisionAssociationRow, PolicyGroupRow,
     PolicyRevisionRow, PolicyRow, StoreSnapshot, UserRow,
@@ -352,6 +353,7 @@ impl Crawler {
         let org_authz = org.authz_id.clone();
 
         self.crawl_org_users(org)?;
+        self.crawl_containers(org)?;
         self.crawl_clients(org)?;
         self.crawl_groups(org)?;
         self.crawl_nodes(org)?;
@@ -393,6 +395,76 @@ impl Crawler {
             });
         }
         Ok(())
+    }
+
+    // ------------------------------------------------------------------
+    // Containers
+    // ------------------------------------------------------------------
+
+    fn crawl_containers(&mut self, org: &OrgRow) -> Result<(), MigrateError> {
+        let entries = self.fetcher.get_collection(&format!(
+            "/organizations/{}/containers",
+            encode_segment(&org.name)
+        ))?;
+        let mut seen = HashSet::new();
+        for entry in entries {
+            let list_name = entry.name.clone();
+            let Some((value, _)) = self.entry_raw(
+                &entry,
+                &format!(
+                    "/organizations/{}/containers/{}",
+                    encode_segment(&org.name),
+                    encode_segment(&list_name)
+                ),
+            )?
+            else {
+                continue;
+            };
+            let name = string_field(&value, "containername")
+                .or_else(|| string_field(&value, "name"))
+                .filter(|name| !name.is_empty())
+                .unwrap_or(list_name);
+            if let Some(authz_id) = self.push_container(org, &name, &mut seen) {
+                self.queue_acl(
+                    Some(&org.name),
+                    None,
+                    &format!(
+                        "/organizations/{}/containers/{}/_acl",
+                        encode_segment(&org.name),
+                        encode_segment(&name)
+                    ),
+                    &authz_id,
+                );
+            }
+        }
+        // A source that cannot list containers must not reproduce the target's
+        // missing-container 404. The fallback rows carry no ACL.
+        for name in DEFAULT_CONTAINERS {
+            self.push_container(org, name, &mut seen);
+        }
+        Ok(())
+    }
+
+    fn push_container(
+        &mut self,
+        org: &OrgRow,
+        name: &str,
+        seen: &mut HashSet<String>,
+    ) -> Option<String> {
+        if !seen.insert(name.to_string()) {
+            return None;
+        }
+        let authz_id = synthetic_id(&format!("authz:container:{}:{name}", org.name));
+        self.ensure_entity(&authz_id, "container", Some(&org.id));
+        self.data.containers.push(ContainerRow {
+            id: synthetic_id(&format!("container:{}:{name}", org.name)),
+            org_id: org.id.clone(),
+            authz_id: authz_id.clone(),
+            name: name.to_string(),
+            created_at: self.generated_at.clone(),
+            updated_at: self.generated_at.clone(),
+        });
+        Some(authz_id)
     }
 
     // ------------------------------------------------------------------

@@ -2,15 +2,16 @@ use axum::extract::{Request, State};
 use axum::http::{header, HeaderMap, Method, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Router;
+use microwave_authz::DEFAULT_CONTAINERS;
 use microwave_crypto::{
     decode_signature, parse_sign_header, verify_request, AuthHeaders, CanonicalRequest,
 };
 use microwave_migrate::{
     crawl_from_api, from_api_with_options, from_api_with_options_with_summary, import,
-    FromApiOptions, MigrateError,
+    write_snapshot, FromApiOptions, MigrateError,
 };
 use microwave_objectstore::md5_hex;
-use microwave_store::{ActorType, Permission, SqliteStore};
+use microwave_store::{ActorType, NewNode, Permission, SqliteStore};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -70,10 +71,14 @@ fn bytes_route(status: u16, body: impl Into<Vec<u8>>) -> Route {
     }
 }
 
-fn start_server(routes: Vec<(&str, Route)>) -> (String, Arc<Mutex<Vec<Recorded>>>) {
+fn start_server<I, S>(routes: I) -> (String, Arc<Mutex<Vec<Recorded>>>)
+where
+    I: IntoIterator<Item = (S, Route)>,
+    S: Into<String>,
+{
     let routes: HashMap<String, Route> = routes
         .into_iter()
-        .map(|(path, route)| (path.to_string(), route))
+        .map(|(path, route)| (path.into(), route))
         .collect();
     let records = Arc::new(Mutex::new(Vec::new()));
     let state = AppState {
@@ -1057,7 +1062,7 @@ fn reports_authentication_failures_without_writing_a_file() {
 #[test]
 fn reports_a_missing_explicit_organization_without_writing_a_file() {
     let dir = tempfile::tempdir().unwrap();
-    let (url, _records) = start_server(Vec::new());
+    let (url, _records) = start_server(Vec::<(&str, Route)>::new());
     let mut options = options(&url, dir.path());
     options.org = Some("missing".to_string());
     let error = from_api_with_options(&options).unwrap_err();
@@ -1196,4 +1201,147 @@ fn accepts_an_inline_public_key_when_the_keys_api_is_absent() {
     assert_eq!(snapshot.data.actor_keys.len(), 1);
     assert_eq!(snapshot.data.actor_keys[0].actor_type, "user");
     assert_eq!(snapshot.data.actor_keys[0].public_key, PUBLIC_KEY);
+}
+
+fn container_routes() -> Vec<(String, Route)> {
+    let mut routes = vec![
+        (
+            "/users".to_string(),
+            json_route(json!({"alice": "/users/alice"})),
+        ),
+        (
+            "/users/alice".to_string(),
+            json_route(json!({"username": "alice"})),
+        ),
+        (
+            "/organizations/acme".to_string(),
+            json_route(json!({"name": "acme", "full_name": "Acme Corp", "guid": ORG_ID})),
+        ),
+        (
+            "/organizations/acme/users".to_string(),
+            json_route(json!([])),
+        ),
+    ];
+    let mut listed = serde_json::Map::new();
+    for name in DEFAULT_CONTAINERS {
+        listed.insert(
+            name.to_string(),
+            json!(format!("/organizations/acme/containers/{name}")),
+        );
+        routes.push((
+            format!("/organizations/acme/containers/{name}"),
+            json_route(json!({"containername": name, "containerpath": name})),
+        ));
+    }
+    routes.push((
+        "/organizations/acme/containers".to_string(),
+        json_route(Value::Object(listed)),
+    ));
+    routes.push((
+        "/organizations/acme/containers/clients/_acl".to_string(),
+        json_route(acl(&["alice"], &[])),
+    ));
+    routes
+}
+
+#[test]
+fn crawls_and_imports_organization_containers_with_their_acls() {
+    let dir = tempfile::tempdir().unwrap();
+    let (url, _records) = start_server(container_routes());
+    let mut options = options(&url, dir.path());
+    options.org = Some("acme".to_string());
+
+    let snapshot = crawl_from_api(&options).unwrap();
+    assert_eq!(snapshot.data.containers.len(), DEFAULT_CONTAINERS.len());
+    let mut names: Vec<&str> = snapshot
+        .data
+        .containers
+        .iter()
+        .map(|row| row.name.as_str())
+        .collect();
+    names.sort_unstable();
+    let mut expected = DEFAULT_CONTAINERS.to_vec();
+    expected.sort_unstable();
+    assert_eq!(names, expected);
+
+    let clients = snapshot
+        .data
+        .containers
+        .iter()
+        .find(|row| row.name == "clients")
+        .unwrap();
+    let alice = snapshot
+        .data
+        .users
+        .iter()
+        .find(|row| row.username == "alice")
+        .unwrap();
+    assert!(snapshot
+        .data
+        .authz_entities
+        .iter()
+        .any(|row| { row.authz_id == clients.authz_id && row.entity_type == "container" }));
+    assert!(snapshot.data.authz_acl_actor.iter().any(|row| {
+        row.target_authz_id == clients.authz_id
+            && row.permission == "read"
+            && row.actor_authz_id == alice.authz_id
+    }));
+
+    write_snapshot(&snapshot, &options.output).unwrap();
+    let target = tempfile::tempdir().unwrap();
+    import(target.path(), &options.output).unwrap();
+    let store = SqliteStore::open(&target.path().join("microwave.db")).unwrap();
+    let org = store.find_org("acme").unwrap().unwrap();
+    assert_eq!(
+        store.list_containers(&org.id).unwrap().len(),
+        DEFAULT_CONTAINERS.len()
+    );
+    let imported_clients = store.find_container(&org.id, "clients").unwrap().unwrap();
+    assert!(store
+        .check_permission(
+            &alice.authz_id,
+            &imported_clients.authz_id,
+            Permission::Read
+        )
+        .unwrap());
+    assert_eq!(
+        store
+            .find_acl_target(&org.id, "containers", "clients")
+            .unwrap()
+            .as_deref(),
+        Some(imported_clients.authz_id.as_str())
+    );
+
+    // Proves the imported container row is usable by the creation path.
+    store
+        .create_node(
+            &org.id,
+            NewNode {
+                name: "web2",
+                body: r#"{"name":"web2"}"#,
+                environment: "_default",
+                policy_name: None,
+                policy_group: None,
+                creator_authz_id: &alice.authz_id,
+            },
+        )
+        .unwrap();
+}
+
+#[test]
+fn falls_back_to_the_canonical_containers_when_the_collection_is_missing() {
+    let dir = tempfile::tempdir().unwrap();
+    let (url, _records) = start_server(vec![
+        ("/users", json_route(json!({"alice": "/users/alice"}))),
+        ("/users/alice", json_route(json!({"username": "alice"}))),
+        (
+            "/organizations/acme",
+            json_route(json!({"name": "acme", "guid": ORG_ID})),
+        ),
+    ]);
+    let mut options = options(&url, dir.path());
+    options.org = Some("acme".to_string());
+
+    let snapshot = crawl_from_api(&options).unwrap();
+    assert_eq!(snapshot.data.containers.len(), DEFAULT_CONTAINERS.len());
 }
