@@ -439,9 +439,9 @@ fn full_routes() -> Vec<(&'static str, Route)> {
         (
             "/organizations/acme/cookbooks/app",
             json_route(json!({
-                "url": "/organizations/acme/cookbooks/app",
-                "versions": {
-                    "1.2.3": [
+                "app": {
+                    "url": "/organizations/acme/cookbooks/app/1.2.3",
+                    "versions": [
                         {"version": "1.2.3", "url": "/organizations/acme/cookbooks/app/1.2.3"}
                     ]
                 }
@@ -518,7 +518,10 @@ fn blob_crawl_routes(version_body: Value) -> Vec<(&'static str, Route)> {
             "/organizations/acme/cookbooks",
             json_route(json!({"app": cookbook.clone()})),
         ),
-        ("/organizations/acme/cookbooks/app", json_route(cookbook)),
+        (
+            "/organizations/acme/cookbooks/app",
+            json_route(json!({"app": cookbook})),
+        ),
         (
             "/organizations/acme/cookbooks/app/1.2.3",
             json_route(version_body),
@@ -1344,4 +1347,77 @@ fn falls_back_to_the_canonical_containers_when_the_collection_is_missing() {
 
     let snapshot = crawl_from_api(&options).unwrap();
     assert_eq!(snapshot.data.containers.len(), DEFAULT_CONTAINERS.len());
+}
+
+#[test]
+fn crawls_every_wrapped_cookbook_with_its_versions() {
+    let dir = tempfile::tempdir().unwrap();
+    let mut routes: Vec<(String, Route)> = vec![
+        (
+            "/users".to_string(),
+            json_route(json!({"alice": "/users/alice"})),
+        ),
+        (
+            "/users/alice".to_string(),
+            json_route(json!({"username": "alice"})),
+        ),
+        (
+            "/organizations/acme".to_string(),
+            json_route(json!({"name": "acme", "guid": ORG_ID})),
+        ),
+    ];
+    let mut listed = serde_json::Map::new();
+    for (index, name) in ["alpha", "beta", "gamma"].iter().enumerate() {
+        let version = format!("1.0.{index}");
+        let version_url = format!("/organizations/acme/cookbooks/{name}/{version}");
+        listed.insert(
+            name.to_string(),
+            json!({
+                "url": format!("/organizations/acme/cookbooks/{name}"),
+                "versions": [{"version": version, "url": version_url}]
+            }),
+        );
+        routes.push((
+            format!("/organizations/acme/cookbooks/{name}"),
+            json_route({
+                let mut wrapper = serde_json::Map::new();
+                wrapper.insert(
+                    name.to_string(),
+                    json!({
+                        "url": version_url,
+                        "versions": [{"version": version, "url": version_url}]
+                    }),
+                );
+                Value::Object(wrapper)
+            }),
+        ));
+        routes.push((
+            version_url.clone(),
+            json_route(json!({
+                "name": format!("{name}-{version}"),
+                "cookbook": name,
+                "version": version,
+                "frozen?": false,
+                "metadata": {"name": name, "version": version},
+                "recipes": [{
+                    "name": "default.rb",
+                    "path": "recipes/default.rb",
+                    "checksum": format!("{:032x}", index + 1)
+                }]
+            })),
+        ));
+    }
+    routes.push((
+        "/organizations/acme/cookbooks".to_string(),
+        json_route(Value::Object(listed)),
+    ));
+
+    let (url, _records) = start_server(routes);
+    let mut options = options(&url, dir.path());
+    options.org = Some("acme".to_string());
+
+    let snapshot = crawl_from_api(&options).unwrap();
+    assert_eq!(snapshot.data.cookbooks.len(), 3);
+    assert_eq!(snapshot.data.cookbook_versions.len(), 3);
+    assert_eq!(snapshot.data.checksums.len(), 3);
 }

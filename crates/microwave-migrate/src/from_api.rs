@@ -1431,6 +1431,16 @@ fn inline_key_value(value: &Value) -> Option<Value> {
         .map(|_| value.clone())
 }
 
+/// The single-cookbook endpoint wraps the cookbook under its own name:
+/// `{"users": {"url": "...", "versions": [...]}}`.
+fn single_object_value(value: &Value) -> Option<&Value> {
+    let map = value.as_object()?;
+    if map.len() != 1 {
+        return None;
+    }
+    map.values().next().filter(|inner| inner.is_object())
+}
+
 fn cookbook_versions(value: &Value) -> Vec<(String, Option<String>)> {
     if let Value::Array(items) = value {
         return items
@@ -1440,6 +1450,11 @@ fn cookbook_versions(value: &Value) -> Vec<(String, Option<String>)> {
                 Some((version, url_field(item)))
             })
             .collect();
+    }
+    if let Some(inner) = single_object_value(value) {
+        if inner.get("versions").is_some() || inner.get("version").is_some() {
+            return cookbook_versions(inner);
+        }
     }
     let Some(versions) = value.get("versions") else {
         return string_field(value, "version")
@@ -1536,4 +1551,52 @@ fn string_array(value: &Value, key: &str) -> Vec<String> {
 /// starting a crawl. The key is never written into a snapshot.
 pub fn read_private_key(path: &Path) -> Result<String, MigrateError> {
     crate::crawl::read_private_key(path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::cookbook_versions;
+    use serde_json::json;
+
+    #[test]
+    fn a_single_cookbook_envelope_is_unwrapped() {
+        let value = json!({
+            "users": {
+                "url": "/organizations/acme/cookbooks/users/8.1.21",
+                "versions": [
+                    {"version": "8.1.21", "url": "/organizations/acme/cookbooks/users/8.1.21"}
+                ]
+            }
+        });
+        assert_eq!(
+            cookbook_versions(&value),
+            vec![(
+                "8.1.21".to_string(),
+                Some("/organizations/acme/cookbooks/users/8.1.21".to_string())
+            )]
+        );
+    }
+
+    #[test]
+    fn array_versions_map_and_single_version_shapes_still_parse() {
+        let array = json!([{"version": "1.0.0", "url": "/c/1.0.0"}]);
+        assert_eq!(
+            cookbook_versions(&array),
+            vec![("1.0.0".to_string(), Some("/c/1.0.0".to_string()))]
+        );
+
+        let map = json!({
+            "versions": {"1.0.0": [{"version": "1.0.0", "url": "/c/1.0.0"}]}
+        });
+        assert_eq!(
+            cookbook_versions(&map),
+            vec![("1.0.0".to_string(), Some("/c/1.0.0".to_string()))]
+        );
+
+        let single = json!({"version": "1.0.0", "url": "/c/1.0.0"});
+        assert_eq!(
+            cookbook_versions(&single),
+            vec![("1.0.0".to_string(), Some("/c/1.0.0".to_string()))]
+        );
+    }
 }
