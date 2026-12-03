@@ -81,6 +81,22 @@ microwave-migrate from-api \
   --bookshelf-dir /var/lib/microwave/bookshelf \
   --output acme.json
 
+# Trust a private CA that signed the legacy server certificate
+microwave-migrate from-api \
+  --url https://chef.example.com \
+  --client-name migrator \
+  --key migrator.pem \
+  --ca-file /etc/microwave/legacy-ca.pem \
+  --output acme.json
+
+# Legacy self-signed certificate with basicConstraints CA:TRUE
+microwave-migrate from-api \
+  --url https://chef.example.com \
+  --client-name migrator \
+  --key migrator.pem \
+  --insecure \
+  --output acme.json
+
 # Crawl a live goiardi server into one target organization
 microwave-migrate from-goiardi \
   --url https://chef.example.com \
@@ -693,12 +709,22 @@ path, body hash, user id, timestamp, and API version required by Chef's
 signature protocol. Relative blob URLs use that signature; absolute presigned
 bookshelf/S3 URLs are fetched directly without adding Chef auth headers.
 
+TLS verification is strict and uses the platform trust store by default, so a
+private CA installed system-wide keeps working. `--ca-file PATH` replaces the
+platform roots with a PEM bundle for this crawl; non-certificate PEM blocks are
+ignored and a bundle without a certificate fails before the first request.
+`--insecure` disables verification and prints a warning. A leaf certificate
+with `basicConstraints: CA:TRUE` needs `--insecure`: webpki rejects it as an
+end-entity certificate, and no trust bundle changes that.
+
 ### What is crawled
 
 - organizations, including `guid`, `name`, and `full_name`
 - users and their public keys
 - organization memberships (`org_user_associations`)
 - clients and their public keys
+- containers and their ACLs (the twelve canonical containers are added when the
+  source does not list them)
 - groups and their actor/group membership
 - nodes, roles, and environments
 - data bags and data bag items
@@ -731,11 +757,11 @@ the client is preferred because ACLs are organization scoped.
 
 ### Deferred
 
-This slice does not crawl containers, cookbook artifacts (Policyfile
-artifacts), sandboxes/sandboxed checksums, OAuth applications, invitation
-records, or search indexes. It also does not copy user password hashes, which
-the legacy API never returns; users will need a password reset or an external
-identity provider after migration. Cookbook file blobs are copied only with
+This slice does not crawl cookbook artifacts (Policyfile artifacts),
+sandboxes/sandboxed checksums, OAuth applications, invitation records, or
+search indexes. It also does not copy user password hashes, which the legacy
+API never returns; users will need a password reset or an external identity
+provider after migration. Cookbook file blobs are copied only with
 `--bookshelf-dir`; files whose JSON entry has no `url` remain metadata-only.
 Without the flag the crawl records metadata and checksum references exactly as
 before. The search index is derived data and rebuilds after import.

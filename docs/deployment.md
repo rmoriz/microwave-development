@@ -2011,6 +2011,14 @@ checksums are skipped, relative file URLs are signed and resolved against
 MD5-verified before an atomic write. A blob is limited to 64 MiB and one crawl
 to 4 GiB. Without the flag `from-api` remains metadata-only.
 
+If the legacy server presents a private CA, pass `--ca-file CA.pem`; if its
+leaf certificate has `basicConstraints: CA:TRUE` (common on older
+self-signed installs), no trust bundle can make rustls accept it as an
+end-entity certificate, and `--insecure` is the explicit escape hatch. Both
+flags are opt-in and `--insecure` prints a warning. The crawl records
+organization containers and their ACLs, so `knife node list`, `client list`
+and `cookbook list` work after import.
+
 ### Migrating configuration from `/etc/opscode/chef-server.rb`
 
 Microwave does not parse or execute the legacy Ruby configuration. There is no
