@@ -16,7 +16,7 @@
 
 use crate::crawl::{
     bool_field, cookbook_files, encode_segment, store_blob, string_field, synthetic_i64,
-    synthetic_id, url_field, BlobSummary, CollectionEntry, Fetcher,
+    synthetic_id, url_field, BlobSummary, CollectionEntry, Fetcher, TlsOptions,
 };
 use crate::{
     write_snapshot, MigrateError, Snapshot, SnapshotSource, SnapshotSourceKind, SNAPSHOT_FORMAT,
@@ -363,6 +363,7 @@ impl Crawler {
             &options.key_path,
             2,
             options.socks5.as_deref(),
+            TlsOptions::default(),
         )?;
         let generated_at = Utc::now().to_rfc3339_opts(SecondsFormat::Secs, true);
         let org = OrgRow {

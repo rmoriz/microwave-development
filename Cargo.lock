@@ -1829,6 +1829,7 @@ name = "microwave-migrate"
 version = "0.7.2"
 dependencies = [
  "axum",
+ "axum-server",
  "base64 0.23.1",
  "chrono",
  "flate2",
@@ -1840,7 +1841,9 @@ dependencies = [
  "microwave-objectstore",
  "microwave-store",
  "microwave-store-postgres",
+ "rcgen",
  "rusqlite",
+ "rustls",
  "serde",
  "serde_json",
  "sha2 0.10.9",

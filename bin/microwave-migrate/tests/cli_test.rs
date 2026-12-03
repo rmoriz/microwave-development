@@ -1050,7 +1050,30 @@ fn from_api_help_lists_org_and_api_version() {
     assert!(message.contains("--org"));
     assert!(message.contains("--api-version"));
     assert!(message.contains("--bookshelf-dir"));
+    assert!(message.contains("--ca-file"));
+    assert!(message.contains("--insecure"));
     assert!(message.contains("Crawl a live legacy Chef Infra Server"));
+}
+
+#[test]
+fn from_api_rejects_ca_file_together_with_insecure() {
+    let dir = tempfile::tempdir().unwrap();
+    let output = run(&[
+        "from-api",
+        "--url",
+        "https://chef.example.com",
+        "--client-name",
+        "migration",
+        "--key",
+        dir.path().join("migration.pem").to_str().unwrap(),
+        "--output",
+        dir.path().join("snapshot.json").to_str().unwrap(),
+        "--insecure",
+        "--ca-file",
+        dir.path().join("ca.pem").to_str().unwrap(),
+    ]);
+    assert!(!output.status.success());
+    assert!(stderr(&output).contains("cannot be used with"));
 }
 
 // ---------------------------------------------------------------------------

@@ -12,6 +12,10 @@ use microwave_migrate::{
 };
 use microwave_objectstore::md5_hex;
 use microwave_store::{ActorType, NewNode, Permission, SqliteStore};
+use rcgen::{
+    BasicConstraints, CertificateParams, DnType, ExtendedKeyUsagePurpose, IsCa, Issuer, KeyPair,
+};
+use rustls::pki_types::{CertificateDer, PrivatePkcs8KeyDer};
 use serde_json::{json, Value};
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -1424,4 +1428,156 @@ fn crawls_every_wrapped_cookbook_with_its_versions() {
     assert_eq!(snapshot.data.cookbooks.len(), 3);
     assert_eq!(snapshot.data.cookbook_versions.len(), 3);
     assert_eq!(snapshot.data.checksums.len(), 3);
+}
+
+fn tls_routes() -> Vec<(&'static str, Route)> {
+    vec![
+        ("/users", json_route(json!({"alice": "/users/alice"}))),
+        ("/users/alice", json_route(json!({"username": "alice"}))),
+        (
+            "/organizations/acme",
+            json_route(json!({"name": "acme", "guid": ORG_ID})),
+        ),
+    ]
+}
+
+fn start_tls_server(
+    routes: Vec<(&'static str, Route)>,
+    chain: Vec<CertificateDer<'static>>,
+    key: PrivatePkcs8KeyDer<'static>,
+) -> String {
+    let routes: HashMap<String, Route> = routes
+        .into_iter()
+        .map(|(path, route)| (path.to_string(), route))
+        .collect();
+    let records = Arc::new(Mutex::new(Vec::new()));
+    let state = AppState {
+        routes: Arc::new(routes),
+        records,
+    };
+    let app = Router::new().fallback(handle).with_state(state);
+
+    let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
+    let config = rustls::ServerConfig::builder_with_provider(provider)
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(chain, key.into())
+        .unwrap();
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    listener.set_nonblocking(true).unwrap();
+    let address = listener.local_addr().unwrap();
+    std::thread::spawn(move || {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        runtime.block_on(async move {
+            let server = axum_server::from_tcp_rustls(
+                listener,
+                axum_server::tls_rustls::RustlsConfig::from_config(Arc::new(config)),
+            )
+            .unwrap();
+            server.serve(app.into_make_service()).await.unwrap();
+        });
+    });
+    format!("https://{address}")
+}
+
+fn ca_true_self_signed_leaf() -> (Vec<CertificateDer<'static>>, PrivatePkcs8KeyDer<'static>) {
+    let mut params = CertificateParams::new(vec!["127.0.0.1".to_string()]).unwrap();
+    params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
+    params.distinguished_name.push(DnType::CommonName, "legacy");
+    let key = KeyPair::generate().unwrap();
+    let cert = params.self_signed(&key).unwrap();
+    (
+        vec![CertificateDer::from(cert.der().to_vec())],
+        PrivatePkcs8KeyDer::from(key.serialize_der()),
+    )
+}
+
+fn private_ca_leaf() -> (
+    Vec<CertificateDer<'static>>,
+    PrivatePkcs8KeyDer<'static>,
+    String,
+) {
+    let mut ca_params = CertificateParams::new(Vec::<String>::new()).unwrap();
+    ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
+    ca_params
+        .distinguished_name
+        .push(DnType::CommonName, "test CA");
+    let ca_key = KeyPair::generate().unwrap();
+    let ca_cert = ca_params.self_signed(&ca_key).unwrap();
+
+    let mut leaf_params = CertificateParams::new(vec!["127.0.0.1".to_string()]).unwrap();
+    leaf_params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
+    let leaf_key = KeyPair::generate().unwrap();
+    let leaf_cert = leaf_params
+        .signed_by(&leaf_key, &Issuer::from_params(&ca_params, &ca_key))
+        .unwrap();
+
+    (
+        vec![
+            CertificateDer::from(leaf_cert.der().to_vec()),
+            CertificateDer::from(ca_cert.der().to_vec()),
+        ],
+        PrivatePkcs8KeyDer::from(leaf_key.serialize_der()),
+        ca_cert.pem(),
+    )
+}
+
+#[test]
+fn strict_tls_rejects_a_ca_true_leaf_and_insecure_accepts_it() {
+    let dir = tempfile::tempdir().unwrap();
+    let (chain, key) = ca_true_self_signed_leaf();
+    let url = start_tls_server(tls_routes(), chain, key);
+
+    let mut options = options(&url, dir.path());
+    options.org = Some("acme".to_string());
+    let error = crawl_from_api(&options).unwrap_err();
+    assert!(
+        error.to_string().to_lowercase().contains("certificate"),
+        "{error}"
+    );
+
+    options.insecure = true;
+    let snapshot = crawl_from_api(&options).unwrap();
+    assert_eq!(snapshot.data.users.len(), 1);
+}
+
+#[test]
+fn ca_file_trusts_a_private_ca_leaf() {
+    let dir = tempfile::tempdir().unwrap();
+    let (chain, key, ca_pem) = private_ca_leaf();
+    let url = start_tls_server(tls_routes(), chain, key);
+    let ca_path = dir.path().join("ca.pem");
+    // A real bundle may also contain a private key; it must be ignored.
+    std::fs::write(&ca_path, format!("{ca_pem}{PRIVATE_KEY}")).unwrap();
+
+    let mut options = options(&url, dir.path());
+    options.org = Some("acme".to_string());
+    let strict = crawl_from_api(&options).unwrap_err();
+    assert!(
+        strict.to_string().to_lowercase().contains("certificate"),
+        "{strict}"
+    );
+
+    options.ca_file = Some(ca_path);
+    let snapshot = crawl_from_api(&options).unwrap();
+    assert_eq!(snapshot.data.users.len(), 1);
+}
+
+#[test]
+fn ca_file_without_a_certificate_fails_before_the_first_request() {
+    let dir = tempfile::tempdir().unwrap();
+    let ca_path = dir.path().join("keys.pem");
+    let key = KeyPair::generate().unwrap();
+    std::fs::write(&ca_path, key.serialize_pem()).unwrap();
+
+    let mut options = options("https://127.0.0.1:1", dir.path());
+    options.ca_file = Some(ca_path);
+    let error = crawl_from_api(&options).unwrap_err();
+    assert!(
+        error.to_string().contains("no certificates found"),
+        "{error}"
+    );
 }

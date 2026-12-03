@@ -239,6 +239,14 @@ enum Command {
         /// checksum references are crawled.
         #[arg(long, value_name = "DIR")]
         bookshelf_dir: Option<PathBuf>,
+        /// PEM bundle of private CA certificates used to verify the legacy server.
+        #[arg(long, value_name = "PATH")]
+        ca_file: Option<PathBuf>,
+        /// Disable TLS certificate verification (legacy self-signed servers only).
+        ///
+        /// The crawl is exposed to a network attacker. Prefer --ca-file.
+        #[arg(long, conflicts_with = "ca_file")]
+        insecure: bool,
     },
     /// Crawl a live goiardi server into a snapshot.
     FromGoiardi {
@@ -374,11 +382,18 @@ fn main() -> ExitCode {
             org,
             api_version,
             bookshelf_dir,
+            ca_file,
+            insecure,
         } => {
             let mut options = FromApiOptions::new(&url, &client_name, &key, &output);
             options.org = org;
             options.api_version = api_version;
             options.bookshelf_dir = bookshelf_dir;
+            options.ca_file = ca_file;
+            options.insecure = insecure;
+            if options.insecure {
+                eprintln!("warning: TLS certificate verification is disabled for this crawl");
+            }
             from_api_with_options_with_summary(&options).map(|summary| {
                 println!("Wrote legacy API snapshot to {}", output.display());
                 if let Some(dir) = &options.bookshelf_dir {

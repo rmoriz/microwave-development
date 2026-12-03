@@ -13,7 +13,7 @@
 
 use crate::crawl::{
     bool_field, cookbook_files, encode_segment, store_blob, string_field, synthetic_i64,
-    synthetic_id, url_field, BlobSummary, CollectionEntry, Fetcher,
+    synthetic_id, url_field, BlobSummary, CollectionEntry, Fetcher, TlsOptions,
 };
 use crate::{
     write_snapshot, MigrateError, Snapshot, SnapshotSource, SnapshotSourceKind, SNAPSHOT_FORMAT,
@@ -55,6 +55,10 @@ pub struct FromApiOptions {
     /// each unique cookbook file is written to
     /// `<bookshelf_dir>/organization-<org_id>/checksum-<md5>`.
     pub bookshelf_dir: Option<PathBuf>,
+    /// PEM bundle of private CA certificates used to verify the legacy server.
+    pub ca_file: Option<PathBuf>,
+    /// Disable TLS certificate verification for this crawl.
+    pub insecure: bool,
 }
 
 impl FromApiOptions {
@@ -74,6 +78,8 @@ impl FromApiOptions {
             org: None,
             api_version: 2,
             bookshelf_dir: None,
+            ca_file: None,
+            insecure: false,
         }
     }
 }
@@ -186,6 +192,10 @@ impl Crawler {
             &options.key_path,
             options.api_version,
             None,
+            TlsOptions {
+                ca_file: options.ca_file.as_deref(),
+                insecure: options.insecure,
+            },
         )?;
         let base_url = fetcher.resolve("/").trim_end_matches('/').to_string();
 

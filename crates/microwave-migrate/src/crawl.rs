@@ -44,6 +44,12 @@ pub(crate) struct CollectionEntry {
     pub(crate) url: Option<String>,
 }
 
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct TlsOptions<'a> {
+    pub(crate) ca_file: Option<&'a Path>,
+    pub(crate) insecure: bool,
+}
+
 pub(crate) struct Fetcher {
     agent: ureq::Agent,
     base_url: String,
@@ -59,6 +65,7 @@ impl Fetcher {
         key_path: &Path,
         api_version: u32,
         socks5: Option<&str>,
+        tls: TlsOptions<'_>,
     ) -> Result<Self, MigrateError> {
         let normalized = base_url.trim().trim_end_matches('/').to_string();
         if !(normalized.starts_with("http://") || normalized.starts_with("https://")) {
@@ -88,6 +95,42 @@ impl Fetcher {
             })?;
             config = config.proxy(Some(proxy));
         }
+
+        let mut tls_config = ureq::tls::TlsConfig::builder()
+            // Keep a private CA installed in the platform store working.
+            .root_certs(ureq::tls::RootCerts::PlatformVerifier);
+        if tls.insecure {
+            tls_config = tls_config.disable_verification(true);
+        } else if let Some(path) = tls.ca_file {
+            let pem = std::fs::read(path).map_err(|source| MigrateError::Read {
+                path: path.to_path_buf(),
+                source,
+            })?;
+            let mut certs = Vec::new();
+            for item in ureq::tls::parse_pem(&pem) {
+                match item {
+                    Ok(ureq::tls::PemItem::Certificate(cert)) => certs.push(cert),
+                    Ok(ureq::tls::PemItem::PrivateKey(_)) => {}
+                    // `PemItem` is non-exhaustive; future item kinds are not
+                    // trust anchors, so they are ignored like a private key.
+                    Ok(_) => {}
+                    Err(error) => {
+                        return Err(MigrateError::Config(format!(
+                            "failed to parse CA bundle {}: {error}",
+                            path.display()
+                        )));
+                    }
+                }
+            }
+            if certs.is_empty() {
+                return Err(MigrateError::Config(format!(
+                    "no certificates found in CA bundle {}",
+                    path.display()
+                )));
+            }
+            tls_config = tls_config.root_certs(ureq::tls::RootCerts::new_with_certs(&certs));
+        }
+        config = config.tls_config(tls_config.build());
 
         Ok(Self {
             agent: config.build().new_agent(),
