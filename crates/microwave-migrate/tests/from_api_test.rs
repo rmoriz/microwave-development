@@ -293,10 +293,10 @@ fn full_routes() -> Vec<(&'static str, Route)> {
         ("/users/alice/_acl", json_route(acl(&["alice", "bob"], &[]))),
         (
             "/organizations/acme/users",
-            json_route(json!({
-                "alice": "/organizations/acme/users/alice",
-                "bob": "/organizations/acme/users/bob"
-            })),
+            json_route(json!([
+                {"user": {"username": "alice"}},
+                {"user": {"username": "bob"}}
+            ])),
         ),
         (
             "/organizations/acme/clients",
@@ -950,6 +950,10 @@ fn crawls_a_legacy_server_with_signed_requests_and_a_complete_snapshot() {
     let store = SqliteStore::open(&target.path().join("microwave.db")).unwrap();
     let imported_org = store.find_org("acme").unwrap().unwrap();
     assert_eq!(imported_org.id, "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa");
+    let imported_alice = store.find_user("alice").unwrap().unwrap();
+    assert!(store
+        .is_user_in_org(&imported_org.id, &imported_alice.id)
+        .unwrap());
     let imported_node = store.find_node(&imported_org.id, "web1").unwrap().unwrap();
     assert_eq!(imported_node.serialized_object, NODE_BODY);
     assert_eq!(imported_node.environment, "_default");

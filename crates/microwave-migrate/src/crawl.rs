@@ -431,12 +431,20 @@ fn map_entry_for_object(object: &Map<String, Value>) -> Option<CollectionEntry> 
                     .unwrap_or_default()
                     .to_string()
             })
-        })?;
-    Some(CollectionEntry {
-        name,
-        url: url_field(&value),
-        value,
-    })
+        });
+    if let Some(name) = name {
+        return Some(CollectionEntry {
+            name,
+            url: url_field(&value),
+            value,
+        });
+    }
+    if object.len() == 1 {
+        if let Some(Value::Object(inner)) = object.values().next() {
+            return map_entry_for_object(inner);
+        }
+    }
+    None
 }
 
 /// Return each unique cookbook file checksum and the first URL advertised for
@@ -679,5 +687,27 @@ mod tests {
         ]));
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].name, "custom");
+    }
+
+    #[test]
+    fn an_organization_user_envelope_supplies_the_username() {
+        let (entries, next) = parse_collection(json!([{"user": {"username": "alice"}}]));
+        assert_eq!(next, None);
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].name, "alice");
+    }
+
+    #[test]
+    fn an_org_users_string_array_still_yields_names() {
+        let (entries, _) = parse_collection(json!(["/users/alice", "/users/bob"]));
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].name, "alice");
+        assert_eq!(entries[1].name, "bob");
+    }
+
+    #[test]
+    fn an_unknown_envelope_without_a_name_is_skipped() {
+        let (entries, _) = parse_collection(json!([{"unknown": {"value": 1}}]));
+        assert!(entries.is_empty());
     }
 }
