@@ -180,6 +180,24 @@ test_opensearch_external() {
   assert_not search 'name: microwave-opensearch-master'
 }
 
+test_migrate() {
+  render_only cfg templates/jobs/migrate-config.yaml
+  render_only mig templates/jobs/migrate.yaml
+  render_only rbac templates/jobs/migrate-rbac.yaml
+  assert_has cfg 'helm.sh/hook: pre-upgrade'
+  assert_has cfg 'test-microwave-migrate-config-1'
+  assert_has mig 'helm.sh/hook: pre-upgrade'
+  assert_has mig 'serve'
+  assert_has mig '--check'
+  assert_has mig 'test-microwave-migrate-config-1'
+  assert_not mig 'name: test-microwave-config'
+  assert_has rbac 'postgresql.cnpg.io'
+  assert_has rbac 'resources: \["backups"\]'
+  assert_has rbac 'verbs: \["create", "get", "list"\]'
+  assert_has rbac 'helm.sh/hook: pre-upgrade'
+  assert_has rbac 'helm.sh/hook-weight: "-20"'
+}
+
 main() {
   helm dependency build "$CHART" >/dev/null
   helm lint --strict "$CHART"
