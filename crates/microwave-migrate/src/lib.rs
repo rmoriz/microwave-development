@@ -340,6 +340,10 @@ pub fn import_database_with_compression(
             &existing_global_containers(store.list_global_containers()?),
         );
     }
+    if counts.orgs > 0 || counts.users > 0 {
+        let existing = store.export_snapshot_with_options(false)?;
+        merge_snapshot_into(&existing, &mut snapshot.data);
+    }
     store.import_snapshot(&snapshot.data)?;
     Ok(())
 }
@@ -446,6 +450,10 @@ pub fn import_postgres_with_compression(
         let existing =
             existing_global_containers(runtime.block_on(store.list_global_containers())?);
         reconcile_global_containers(&mut snapshot.data, &existing);
+    }
+    if counts.orgs > 0 || counts.users > 0 {
+        let existing = runtime.block_on(store.export_snapshot_with_options(false))?;
+        merge_snapshot_into(&existing, &mut snapshot.data);
     }
     runtime.block_on(store.import_snapshot(&snapshot.data))?;
     Ok(())

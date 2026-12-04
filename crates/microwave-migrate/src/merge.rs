@@ -252,6 +252,13 @@ pub fn merge_snapshot_into(existing: &StoreSnapshot, incoming: &mut StoreSnapsho
         summary.reused_rows += 1;
     }
     rewrite_org_ids(incoming, &org_ids);
+    for entity in &mut incoming.authz_entities {
+        if let Some(org_id) = &mut entity.org_id {
+            if let Some(replacement) = org_ids.get(org_id) {
+                *org_id = replacement.clone();
+            }
+        }
+    }
 
     for row in &mut incoming.clients {
         if let Some((id, authz_id)) = index.clients.get(&(row.org_id.clone(), row.name.clone())) {

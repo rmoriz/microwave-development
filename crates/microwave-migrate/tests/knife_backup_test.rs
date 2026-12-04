@@ -11,7 +11,7 @@ use microwave_migrate::{
     Compression, KnifeBackupApplyOptions,
 };
 use microwave_objectstore::{object_path, LocalObjectStore, ObjectStore};
-use microwave_store::{ActorType, Permission, SqliteStore};
+use microwave_store::{ActorType, NewNode, Permission, SqliteStore};
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 
@@ -954,7 +954,7 @@ fn failed_import_restores_existing_acls_and_group_membership() {
     drop(store);
 
     let mut plan = prepare_knife_backup(&backup).unwrap();
-    plan.snapshot.nodes[0].id = "conflicting-node-id".into();
+    plan.snapshot.cookbook_version_checksums[0].checksum = "missing-checksum".into();
     let error = apply_knife_backup_plan_sqlite_with_options(
         data.path(),
         &plan,
@@ -2298,4 +2298,164 @@ fn cookbook_artifact_acls_target_the_artifact_and_reimport_is_stable() {
         .unwrap()
         .unwrap();
     assert_eq!(stored.checksums.len(), first_checksums);
+}
+
+#[test]
+fn applies_a_knife_backup_on_top_of_a_live_target() {
+    let root = tempfile::tempdir().unwrap();
+    let backup = fixture(root.path(), "on-live");
+    let data = tempfile::tempdir().unwrap();
+    let bookshelf = data.path().join("bookshelf");
+
+    let store = SqliteStore::open(&database(data.path())).unwrap();
+    let target_org = store.create_org("acme-on-live", "Acme Live").unwrap();
+    for name in microwave_authz::DEFAULT_CONTAINERS {
+        store
+            .create_container_for_org(&target_org.id, name)
+            .unwrap();
+    }
+    for name in microwave_authz::DEFAULT_GROUPS {
+        store.create_group_for_org(&target_org.id, name).unwrap();
+    }
+    let creator = store.create_actor().unwrap();
+    let target_node = store
+        .create_node(
+            &target_org.id,
+            NewNode {
+                name: "web1",
+                body: "{}",
+                environment: "_default",
+                policy_name: None,
+                policy_group: None,
+                creator_authz_id: &creator,
+            },
+        )
+        .unwrap();
+    drop(store);
+
+    let plan = prepare_knife_backup(&backup).unwrap();
+    apply_knife_backup_plan_sqlite(data.path(), &plan, &bookshelf, Compression::None).unwrap();
+    apply_knife_backup_plan_sqlite(data.path(), &plan, &bookshelf, Compression::None).unwrap();
+
+    let store = SqliteStore::open(&database(data.path())).unwrap();
+    let org = store.find_org("acme-on-live").unwrap().unwrap();
+    assert_eq!(org.id, target_org.id);
+    assert_eq!(
+        store.list_containers(&org.id).unwrap().len(),
+        microwave_authz::DEFAULT_CONTAINERS.len()
+    );
+    let groups = store.list_groups(&org.id).unwrap();
+    let mut group_names: Vec<String> = groups.iter().map(|group| group.name.clone()).collect();
+    group_names.sort();
+    group_names.dedup();
+    assert_eq!(group_names.len(), groups.len(), "duplicate group rows");
+    assert!(group_names.iter().any(|name| name == "admins"));
+    let node = store.find_node(&org.id, "web1").unwrap().unwrap();
+    assert_eq!(node.authz_id, target_node.authz_id);
+    let node_body: Value = serde_json::from_str(&node.serialized_object).unwrap();
+    assert_eq!(node_body["name"], "web1");
+    assert_eq!(node_body["chef_environment"], "production");
+}
+
+#[test]
+fn applies_a_knife_backup_on_top_of_a_live_postgres_target() {
+    use microwave_store::{AuthzRepository, IdentityRepository, ObjectRepository};
+
+    let Some(url) = postgres_url() else {
+        eprintln!("SKIP: MICROWAVE_TEST_POSTGRES_URL is not set");
+        return;
+    };
+    let root = tempfile::tempdir().unwrap();
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_nanos();
+    let suffix = format!("on-live-pg-{nanos}");
+    let backup = fixture(root.path(), &suffix);
+    let org_name = format!("acme-{suffix}");
+    let data = tempfile::tempdir().unwrap();
+    let bookshelf = data.path().join("bookshelf");
+
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap();
+    let store = runtime
+        .block_on(microwave_store_postgres::PostgresStore::connect(&url))
+        .unwrap();
+    let target_org = runtime
+        .block_on(store.create_org(&org_name, "Acme PG"))
+        .unwrap();
+    for name in microwave_authz::DEFAULT_CONTAINERS {
+        runtime
+            .block_on(store.create_container_for_org(&target_org.id, name))
+            .unwrap();
+    }
+    for name in microwave_authz::DEFAULT_GROUPS {
+        runtime
+            .block_on(store.create_group_for_org(&target_org.id, name))
+            .unwrap();
+    }
+    let creator = runtime.block_on(store.create_actor()).unwrap();
+    let target_node = runtime
+        .block_on(store.create_node(
+            &target_org.id,
+            NewNode {
+                name: "web1",
+                body: "{}",
+                environment: "_default",
+                policy_name: None,
+                policy_group: None,
+                creator_authz_id: &creator,
+            },
+        ))
+        .unwrap();
+    drop(store);
+
+    let plan = prepare_knife_backup(&backup).unwrap();
+    apply_knife_backup_plan_postgres_with_options(
+        &url,
+        &plan,
+        &bookshelf,
+        Compression::None,
+        &KnifeBackupApplyOptions::default(),
+    )
+    .unwrap();
+    apply_knife_backup_plan_postgres_with_options(
+        &url,
+        &plan,
+        &bookshelf,
+        Compression::None,
+        &KnifeBackupApplyOptions::default(),
+    )
+    .unwrap();
+
+    let store = runtime
+        .block_on(microwave_store_postgres::PostgresStore::connect(&url))
+        .unwrap();
+    let org = runtime
+        .block_on(store.find_org(&org_name))
+        .unwrap()
+        .unwrap();
+    assert_eq!(org.id, target_org.id);
+    assert_eq!(
+        runtime
+            .block_on(store.list_containers(&org.id))
+            .unwrap()
+            .len(),
+        microwave_authz::DEFAULT_CONTAINERS.len()
+    );
+    let groups = runtime.block_on(store.list_groups(&org.id)).unwrap();
+    let mut group_names: Vec<String> = groups.iter().map(|group| group.name.clone()).collect();
+    group_names.sort();
+    group_names.dedup();
+    assert_eq!(group_names.len(), groups.len(), "duplicate group rows");
+    let node = runtime
+        .block_on(store.find_node(&org.id, "web1"))
+        .unwrap()
+        .unwrap();
+    assert_eq!(node.authz_id, target_node.authz_id);
+    let node_body: Value = serde_json::from_str(&node.serialized_object).unwrap();
+    assert_eq!(node_body["name"], "web1");
+    assert_eq!(node_body["chef_environment"], "production");
 }

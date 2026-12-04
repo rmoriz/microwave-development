@@ -1,9 +1,13 @@
-use microwave_migrate::merge_snapshot_into;
+use microwave_migrate::{
+    import, merge_snapshot_into, write_snapshot, Snapshot, SnapshotSource, SnapshotSourceKind,
+    SNAPSHOT_FORMAT, SNAPSHOT_VERSION,
+};
 use microwave_store::{
     AuthzAclActorRow, AuthzEntityRow, ContainerRow, CookbookRow, CookbookVersionChecksumRow,
     CookbookVersionRow, NodeRow, OrgRow, PolicyGroupRevisionAssociationRow, PolicyGroupRow,
-    PolicyRevisionRow, PolicyRow, StoreSnapshot,
+    PolicyRevisionRow, PolicyRow, SqliteStore, StoreSnapshot, UserRow,
 };
+use std::path::Path;
 
 fn org(name: &str, id: &str, authz: &str) -> OrgRow {
     OrgRow {
@@ -21,6 +25,8 @@ fn node(org_id: &str, id: &str, authz: &str, name: &str) -> NodeRow {
         authz_id: authz.into(),
         org_id: org_id.into(),
         name: name.into(),
+        environment: "_default".into(),
+        serialized_object: Some("{}".into()),
         ..NodeRow::default()
     }
 }
@@ -30,6 +36,15 @@ fn acl(target: &str, actor: &str) -> AuthzAclActorRow {
         target_authz_id: target.into(),
         permission: "read".into(),
         actor_authz_id: actor.into(),
+    }
+}
+
+fn entity(authz: &str, kind: &str, org_id: &str) -> AuthzEntityRow {
+    AuthzEntityRow {
+        authz_id: authz.into(),
+        entity_type: kind.into(),
+        org_id: Some(org_id.into()),
+        ..AuthzEntityRow::default()
     }
 }
 
@@ -279,4 +294,95 @@ fn reuses_policy_revisions_and_group_association_ids() {
         incoming.policy_group_revision_associations[0].id,
         "association-old"
     );
+}
+
+fn write_snapshot_file(path: &Path, data: StoreSnapshot) {
+    let snapshot = Snapshot {
+        format: SNAPSHOT_FORMAT.into(),
+        version: SNAPSHOT_VERSION,
+        generated_at: "2026-01-01T00:00:00Z".into(),
+        source: SnapshotSource {
+            kind: SnapshotSourceKind::LocalStore,
+            url: None,
+            data_dir: None,
+            layout: None,
+        },
+        secrets_included: false,
+        data,
+    };
+    write_snapshot(&snapshot, path).unwrap();
+}
+
+#[test]
+fn import_merges_a_second_snapshot_by_natural_key() {
+    let first = tempfile::tempdir().unwrap();
+    let second = tempfile::tempdir().unwrap();
+    let target = tempfile::tempdir().unwrap();
+
+    let mut snapshot = StoreSnapshot::default();
+    snapshot.orgs.push(org("acme", "org-a", "org-authz-a"));
+    snapshot
+        .authz_entities
+        .push(entity("org-authz-a", "actor", "org-a"));
+    snapshot
+        .nodes
+        .push(node("org-a", "node-a", "node-authz-a", "web1"));
+    snapshot
+        .authz_entities
+        .push(entity("node-authz-a", "object", "org-a"));
+    write_snapshot_file(&first.path().join("first.json"), snapshot);
+
+    let mut snapshot = StoreSnapshot::default();
+    snapshot.orgs.push(org("acme", "org-b", "org-authz-b"));
+    snapshot
+        .authz_entities
+        .push(entity("org-authz-b", "actor", "org-b"));
+    snapshot
+        .nodes
+        .push(node("org-b", "node-b", "node-authz-b", "web1"));
+    snapshot
+        .authz_entities
+        .push(entity("node-authz-b", "object", "org-b"));
+    write_snapshot_file(&second.path().join("second.json"), snapshot);
+
+    import(target.path(), &first.path().join("first.json")).unwrap();
+    import(target.path(), &second.path().join("second.json")).unwrap();
+
+    let store = SqliteStore::open(&target.path().join("microwave.db")).unwrap();
+    let org = store.find_org("acme").unwrap().unwrap();
+    assert_eq!(org.id, "org-a");
+    let nodes = store.list_nodes(&org.id).unwrap();
+    assert_eq!(nodes.len(), 1);
+    assert_eq!(nodes[0].id, "node-a");
+}
+
+#[test]
+fn a_plain_import_still_rejects_a_user_name_collision() {
+    let first = tempfile::tempdir().unwrap();
+    let second = tempfile::tempdir().unwrap();
+    let target = tempfile::tempdir().unwrap();
+
+    let mut snapshot = StoreSnapshot::default();
+    snapshot.users.push(UserRow {
+        id: "alice-a".into(),
+        authz_id: "alice-authz-a".into(),
+        username: "alice".into(),
+        ..UserRow::default()
+    });
+    write_snapshot_file(&first.path().join("first.json"), snapshot);
+
+    let mut snapshot = StoreSnapshot::default();
+    snapshot.users.push(UserRow {
+        id: "alice-b".into(),
+        authz_id: "alice-authz-b".into(),
+        username: "alice".into(),
+        ..UserRow::default()
+    });
+    write_snapshot_file(&second.path().join("second.json"), snapshot);
+
+    import(target.path(), &first.path().join("first.json")).unwrap();
+    let result = import(target.path(), &second.path().join("second.json"));
+    assert!(result.is_err(), "a plain import must not merge users");
+    let store = SqliteStore::open(&target.path().join("microwave.db")).unwrap();
+    assert_eq!(store.find_user("alice").unwrap().unwrap().id, "alice-a");
 }
