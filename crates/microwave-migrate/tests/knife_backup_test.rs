@@ -1659,7 +1659,7 @@ fn replace_acls_restores_target_state_after_postgres_failure() {
     drop(store);
 
     let mut plan = prepare_knife_backup(&backup).unwrap();
-    plan.snapshot.nodes[0].id = "conflicting-node-id".into();
+    plan.snapshot.cookbook_version_checksums[0].checksum = "missing-checksum".into();
     let error = apply_knife_backup_plan_postgres_with_options(
         &url,
         &plan,
