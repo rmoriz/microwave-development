@@ -519,6 +519,8 @@ organizations/<org>/roles/<name>.json
 organizations/<org>/environments/<name>.json
 organizations/<org>/data_bags/<bag>/<item>
 organizations/<org>/cookbooks/<name>-<version>/...
+organizations/<org>/policies/<name>-<revision>.json
+organizations/<org>/policy_groups/<group>.json
 organizations/<org>/acls/<type>/<name>.json
 organizations/<org>/acls/organization.json
 ```
@@ -559,6 +561,14 @@ Cookbooks are ChefFS directories, not server manifests. The importer:
   `cookbooks`, `cookbook_versions`, and `cookbook_version_checksums` rows;
 - copies each blob to `<bookshelf-dir>/organization-<org_id>/checksum-<md5>`;
 - refuses symlinks and other non-regular files in cookbook directories.
+
+Policy revisions and policy groups are read from `policies/` and
+`policy_groups/`. Policy revision files are `NAME-REVISION.json`; the body's
+`name` and `revision_id` win over the file name, and a disagreement warns.
+Policy groups keep their `policies` map and resolve each revision against the
+policies read for the same organization; an unknown revision warns and skips
+that association. ACLs under `acls/policies` and `acls/policy_groups` are
+applied to the policy and group authz ids.
 
 Environment `cookbook_versions` constraints are preserved in the environment
 body, so the existing dependency solver applies them unchanged.
@@ -668,10 +678,10 @@ web-UI keypair or parse/merge the private-chef secret document at runtime.
 - The `metadata.rb` parser is not a Ruby interpreter. It does not evaluate
   arbitrary Ruby, conditionals, string interpolation, `eval`, or custom
   helper methods. Prefer a `metadata.json` when the source provides one.
-- Cookbook artifacts, policies/policy groups, sandboxes, OAuth applications,
-  search indexes, and `kvpair` secrets are not in a knife backup and are not
-  imported by this command. Snapshot import still carries policies, artifacts,
-  and OAuth registrations when the snapshot contains them.
+- Cookbook artifacts, sandboxes, OAuth applications, search indexes, and
+  `kvpair` secrets are not imported by this command. Snapshot import still
+  carries policies, artifacts, and OAuth registrations when the snapshot
+  contains them.
 - Only the local object store is supported for blobs in this pass. Importing
   into an S3/Garage-backed deployment requires a separate blob upload.
 - Server-secret import is a validated file copy. It does not verify that a TLS
