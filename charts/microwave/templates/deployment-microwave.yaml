@@ -1,0 +1,237 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "microwave.fullname" . }}
+  labels:
+    {{- include "microwave.labels" . | nindent 4 }}
+spec:
+  replicas: {{ .Values.replicas }}
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxUnavailable: 0
+      maxSurge: 1
+  selector:
+    matchLabels:
+      {{- include "microwave.selectorLabels" . | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "microwave.selectorLabels" . | nindent 8 }}
+      annotations:
+        checksum/config: {{ include (print $.Template.BasePath "/configmap-microwave.yaml") . | sha256sum }}
+        checksum/pivotal: {{ .Values.pivotal.rotationNonce | default "static" | sha256sum }}
+        {{- with .Values.microwave.podAnnotations }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+    spec:
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+      {{- with .Values.microwave.priorityClassName }}
+      priorityClassName: {{ . }}
+      {{- end }}
+      {{- with .Values.microwave.hostAliases }}
+      hostAliases:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      initContainers:
+        - name: wait-for-object-store
+          image: "{{ .Values.image.repository }}:{{ .Values.image.tag }}"
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          command:
+            - sh
+            - -ec
+            - |
+              {{- if .Values.garage.enabled }}
+              until curl -fsS -H "Authorization: Bearer ${ADMIN_TOKEN}" \
+                "${ADMIN_URL}/v2/GetBucketInfo?globalAlias=${BUCKET}" >/dev/null 2>&1; do
+                sleep 2
+              done
+              {{- else }}
+              until code=$(curl -s -o /dev/null -w '%{http_code}' "${ENDPOINT}/${BUCKET}"); \
+                [ "$code" = 200 ] || [ "$code" = 403 ]; do
+                sleep 2
+              done
+              {{- end }}
+          env:
+            - name: BUCKET
+              value: {{ include "microwave.objectStoreBucket" . | quote }}
+            - name: ENDPOINT
+              value: {{ include "microwave.objectStoreEndpoint" . | quote }}
+            {{- if .Values.garage.enabled }}
+            - name: ADMIN_URL
+              value: "http://{{ include "microwave.garageSourceName" . }}-headless:3903"
+            - name: ADMIN_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "microwave.garageSecretName" . }}
+                  key: sourceAdminToken
+            {{- end }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: data
+              mountPath: {{ .Values.microwave.dataDir }}
+      containers:
+        - name: microwave
+          image: "{{ .Values.image.repository }}:{{ .Values.image.tag }}"
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          command:
+            - microwave-ctl
+            - service
+            - start
+            - --foreground
+            - --config
+            - {{ .Values.microwave.configPath }}
+          ports:
+            - name: http
+              containerPort: 8000
+          env:
+            - name: MW_CONFIG
+              value: {{ .Values.microwave.configPath }}
+            - name: MW_SERVER__TRUSTED_PROXIES
+              value: {{ join "," .Values.caddy.trustedProxyCIDRs | quote }}
+            - name: MW_DATABASE__BASE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: {{ if .Values.external.postgres.enabled }}{{ required "external.postgres.urlSecret is required" .Values.external.postgres.urlSecret }}{{ else }}{{ include "microwave.postgresName" . }}-app{{ end }}
+                  key: uri
+            - name: MW_DATABASE__URL
+              {{- if and (not .Values.external.postgres.enabled) (eq .Values.postgres.tls.mode "verify-full") }}
+              value: "$(MW_DATABASE__BASE_URL)?sslmode=verify-full&sslrootcert=/etc/microwave/pg/ca.crt"
+              {{- else }}
+              value: "$(MW_DATABASE__BASE_URL)"
+              {{- end }}
+            - name: MW_SEARCH__BACKEND
+              value: opensearch
+            - name: MW_SEARCH__URL
+              value: {{ include "microwave.opensearchURL" . | quote }}
+            - name: MW_OBJECT_STORE__BACKEND
+              value: {{ ternary "s3" "garage" .Values.external.objectStore.enabled | quote }}
+            - name: MW_OBJECT_STORE__BUCKET
+              value: {{ include "microwave.objectStoreBucket" . | quote }}
+            - name: MW_OBJECT_STORE__ENDPOINT
+              value: {{ include "microwave.objectStoreEndpoint" . | quote }}
+            - name: MW_OBJECT_STORE__REGION
+              value: {{ ternary .Values.external.objectStore.region "garage" .Values.external.objectStore.enabled | quote }}
+            - name: MW_OBJECT_STORE__PATH_STYLE
+              value: {{ .Values.objectStore.pathStyle | quote }}
+            - name: MW_OBJECT_STORE__ACCESS_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: {{ if .Values.external.objectStore.enabled }}{{ required "external.existingSecret is required" .Values.external.existingSecret }}{{ else }}{{ include "microwave.garageSecretName" . }}{{ end }}
+                  key: {{ ternary "accessKey" "appAccessKey" .Values.external.objectStore.enabled }}
+            - name: MW_OBJECT_STORE__SECRET_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: {{ if .Values.external.objectStore.enabled }}{{ required "external.existingSecret is required" .Values.external.existingSecret }}{{ else }}{{ include "microwave.garageSecretName" . }}{{ end }}
+                  key: {{ ternary "secretKey" "appSecretKey" .Values.external.objectStore.enabled }}
+            - name: RUST_LOG
+              value: info
+          livenessProbe:
+            exec:
+              command:
+                - sh
+                - -ec
+                - curl -fsS -o /dev/null http://127.0.0.1:8000/version
+            periodSeconds: 30
+            timeoutSeconds: 5
+            failureThreshold: 3
+          readinessProbe:
+            exec:
+              command:
+                - sh
+                - -ec
+                - curl -fsS -o /dev/null http://127.0.0.1:8000/_status
+            periodSeconds: 5
+            timeoutSeconds: 5
+            failureThreshold: 3
+          startupProbe:
+            exec:
+              command:
+                - sh
+                - -ec
+                - curl -fsS -o /dev/null http://127.0.0.1:8000/_status
+            periodSeconds: 3
+            timeoutSeconds: 5
+            failureThreshold: 40
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+            readOnlyRootFilesystem: false
+          resources:
+            {{- toYaml .Values.microwave.resources | nindent 12 }}
+          volumeMounts:
+            - name: data
+              mountPath: {{ .Values.microwave.dataDir }}
+            - name: pivotal
+              mountPath: {{ .Values.microwave.dataDir }}/pivotal.pem
+              subPath: pivotal.pem
+              readOnly: true
+            - name: pivotal
+              mountPath: {{ .Values.microwave.dataDir }}/pivotal.password
+              subPath: pivotal.password
+              readOnly: true
+            - name: config
+              mountPath: {{ .Values.microwave.configPath }}
+              subPath: microwave.toml
+              readOnly: true
+            {{- if and (not .Values.external.postgres.enabled) (eq .Values.postgres.tls.mode "verify-full") }}
+            - name: postgres-ca
+              mountPath: /etc/microwave/pg
+              readOnly: true
+            {{- end }}
+      terminationGracePeriodSeconds: 30
+      volumes:
+        - name: data
+          emptyDir: {}
+        - name: config
+          configMap:
+            name: {{ include "microwave.configMapName" . }}
+        - name: pivotal
+          secret:
+            secretName: {{ include "microwave.pivotalSecretName" . }}
+            defaultMode: 0440
+        {{- if and (not .Values.external.postgres.enabled) (eq .Values.postgres.tls.mode "verify-full") }}
+        - name: postgres-ca
+          secret:
+            secretName: {{ include "microwave.postgresName" . }}-ca
+            items:
+              - key: ca.crt
+                path: ca.crt
+        {{- end }}
+      {{- if .Values.microwave.affinity }}
+      affinity:
+        {{- toYaml .Values.microwave.affinity | nindent 8 }}
+      {{- else }}
+      affinity:
+        podAntiAffinity:
+          preferredDuringSchedulingIgnoredDuringExecution:
+            - weight: 100
+              podAffinityTerm:
+                labelSelector:
+                  matchLabels:
+                    {{- include "microwave.selectorLabels" . | nindent 20 }}
+                topologyKey: kubernetes.io/hostname
+      {{- end }}
+      topologySpreadConstraints:
+        - maxSkew: 1
+          topologyKey: kubernetes.io/hostname
+          whenUnsatisfiable: ScheduleAnyway
+          labelSelector:
+            matchLabels:
+              {{- include "microwave.selectorLabels" . | nindent 14 }}
+      {{- with .Values.microwave.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.microwave.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}

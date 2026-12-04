@@ -10,11 +10,9 @@ replicas: 3
 
 secrets:
   # generate = helm install/upgrade only (uses lookup); existing = GitOps.
+  # The Secret names are fixed: microwave-pivotal, microwave-garage-credentials,
+  # microwave-velero-credentials. In existing mode, create them yourself.
   mode: generate
-  existingSecrets:
-    pivotal: ""
-    garage: ""
-    velero: ""
 
 pivotal:
   # inherit follows secrets.mode.
@@ -51,6 +49,7 @@ microwave:
   hostAliases: []
   resources: {}
   podAnnotations: {}
+  priorityClassName: ""
   nodeSelector: {}
   tolerations: []
   affinity: {}

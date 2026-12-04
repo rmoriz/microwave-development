@@ -1,0 +1,47 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "microwave.configMapName" . }}
+  labels:
+    {{- include "microwave.labels" . | nindent 4 }}
+data:
+  microwave.toml: |
+    [paths]
+    data_dir = {{ .Values.microwave.dataDir | quote }}
+
+    [server]
+    bind = "0.0.0.0:8000"
+    worker_threads = {{ .Values.config.server.workerThreads }}
+    public_url = {{ default (printf "https://%s" .Values.caddy.hosts.api) .Values.config.server.publicUrl | quote }}
+    trusted_proxies = {{ join "," .Values.caddy.trustedProxyCIDRs | quote }}
+    {{- with .Values.config.server.defaultOrgname }}
+    default_orgname = {{ . | quote }}
+    {{- end }}
+
+    [database]
+    driver = "postgres"
+    pool_size = {{ .Values.config.database.poolSize }}
+
+    [search]
+    backend = "opensearch"
+    url = {{ include "microwave.opensearchURL" . | quote }}
+    timeout_ms = {{ .Values.config.search.timeoutMs }}
+    strict_result_acls = {{ .Values.config.search.strictResultAcls }}
+
+    [object_store]
+    backend = {{ ternary "s3" "garage" .Values.external.objectStore.enabled | quote }}
+    bucket = {{ include "microwave.objectStoreBucket" . | quote }}
+    endpoint = {{ include "microwave.objectStoreEndpoint" . | quote }}
+    region = {{ ternary .Values.external.objectStore.region "garage" .Values.external.objectStore.enabled | quote }}
+    path_style = {{ .Values.objectStore.pathStyle }}
+
+    [auth]
+    skew_seconds = {{ .Values.config.auth.skewSeconds }}
+    superuser_name = "pivotal"
+
+    [limits]
+    enabled = {{ .Values.config.limits.enabled }}
+    {{- with .Values.extraConfig }}
+
+    {{- . | nindent 4 }}
+    {{- end }}

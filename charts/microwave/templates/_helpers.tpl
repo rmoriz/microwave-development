@@ -50,27 +50,15 @@ app.kubernetes.io/instance: {{ .Release.Name }}
 {{- end }}
 
 {{- define "microwave.pivotalSecretName" -}}
-{{- if eq (include "microwave.pivotalMode" .) "existing" }}
-{{- required "secrets.existingSecrets.pivotal is required when secrets.mode=existing" .Values.secrets.existingSecrets.pivotal }}
-{{- else }}
 microwave-pivotal
-{{- end }}
 {{- end }}
 
 {{- define "microwave.garageSecretName" -}}
-{{- if eq (include "microwave.secretsMode" .) "existing" }}
-{{- required "secrets.existingSecrets.garage is required when secrets.mode=existing" .Values.secrets.existingSecrets.garage }}
-{{- else }}
 microwave-garage-credentials
-{{- end }}
 {{- end }}
 
 {{- define "microwave.veleroSecretName" -}}
-{{- if eq (include "microwave.secretsMode" .) "existing" }}
-{{- required "secrets.existingSecrets.velero is required when secrets.mode=existing" .Values.secrets.existingSecrets.velero }}
-{{- else }}
 microwave-velero-credentials
-{{- end }}
 {{- end }}
 
 {{- define "microwave.postgresName" -}}

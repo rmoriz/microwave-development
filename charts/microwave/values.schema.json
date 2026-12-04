@@ -8,15 +8,7 @@
     "secrets": {
       "type": "object",
       "properties": {
-        "mode": { "type": "string", "enum": ["generate", "existing"] },
-        "existingSecrets": {
-          "type": "object",
-          "properties": {
-            "pivotal": { "type": "string" },
-            "garage": { "type": "string" },
-            "velero": { "type": "string" }
-          }
-        }
+        "mode": { "type": "string", "enum": ["generate", "existing"] }
       }
     },
     "pivotal": {
