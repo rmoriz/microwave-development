@@ -1,0 +1,63 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "microwave.fullname" . }}-pivotal-script
+  labels:
+    {{- include "microwave.labels" . | nindent 4 }}
+data:
+  sync.sh: |
+    #!/bin/sh
+    set -eu
+
+    ctl() {
+      microwave-ctl --config "$MW_CONFIG" "$@"
+    }
+
+    i=0
+    until ctl status >/dev/null 2>&1; do
+      i=$((i + 1))
+      if [ "$i" -ge 60 ]; then
+        echo "database is not reachable" >&2
+        exit 1
+      fi
+      sleep 2
+    done
+
+    if ! command -v openssl >/dev/null 2>&1; then
+      echo "openssl is required to derive the pivotal public key" >&2
+      exit 1
+    fi
+    openssl rsa -in /secrets/pivotal.pem -pubout -out /tmp/pivotal.pub 2>/dev/null
+
+    if ! ctl user-list | grep -qx 'pivotal'; then
+      ctl user-create pivotal \
+        --password "$(cat /secrets/pivotal.password)" \
+        --public-key-path /tmp/pivotal.pub
+    fi
+
+    keys="$(ctl list-user-keys pivotal --verbose | tr -d '[:space:]')"
+    pub="$(tr -d '[:space:]' </tmp/pivotal.pub)"
+    case "$keys" in
+      *"$pub"*) ;;
+      *) ctl add-user-key pivotal --key-name microwave-pivotal \
+           --public-key-path /tmp/pivotal.pub ;;
+    esac
+
+    printf '{"password":"%s"}' "$(cat /secrets/pivotal.password)" >/tmp/edit.json
+    ctl user-edit pivotal --input /tmp/edit.json
+
+    if [ "${PRUNE_OTHER_KEYS:-false}" = "true" ]; then
+      if ! ctl list-user-keys pivotal | grep -qx 'name: microwave-pivotal'; then
+        ctl add-user-key pivotal --key-name microwave-pivotal \
+          --public-key-path /tmp/pivotal.pub
+      fi
+      ctl list-user-keys pivotal \
+        | sed -n 's/^name: //p' \
+        | while read -r name; do
+            if [ "$name" != "microwave-pivotal" ]; then
+              ctl delete-user-key pivotal "$name"
+            fi
+          done
+    fi
+
+    echo "pivotal sync ok"

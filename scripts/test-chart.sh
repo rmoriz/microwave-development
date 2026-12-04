@@ -65,6 +65,28 @@ test_secrets_existing() {
   assert_has existing 'secretName: microwave-pivotal'
 }
 
+test_pivotal_reconcile() {
+  render default
+  render_only reconcile templates/jobs/pivotal-reconcile.yaml
+  render_only pscript templates/jobs/pivotal-script.yaml
+  assert_has reconcile 'helm.sh/hook: post-install,post-upgrade'
+  assert_has reconcile 'helm.sh/hook-delete-policy: before-hook-creation'
+  assert_has reconcile 'mountPath: /scripts'
+  assert_has reconcile 'name: test-microwave-pivotal-script'
+  assert_has reconcile 'mountPath: /secrets'
+  assert_has reconcile 'MW_DATABASE__URL'
+  assert_has pscript 'microwave-ctl'
+  assert_has pscript 'user-edit'
+  assert_has pscript 'add-user-key'
+  assert_has pscript 'list-user-keys'
+  assert_has pscript 'openssl'
+  assert_has pscript 'microwave-pivotal'
+  assert_not default 'name: test-microwave-pivotal-sync'
+  render sync --set pivotal.sync.enabled=true
+  assert_has sync 'kind: CronJob'
+  assert_has sync 'name: test-microwave-pivotal-sync'
+}
+
 main() {
   helm dependency build "$CHART" >/dev/null
   helm lint --strict "$CHART"

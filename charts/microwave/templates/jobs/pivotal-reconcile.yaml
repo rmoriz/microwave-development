@@ -1,0 +1,86 @@
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: {{ include "microwave.fullname" . }}-pivotal-reconcile-{{ .Release.Revision }}
+  labels:
+    {{- include "microwave.labels" . | nindent 4 }}
+    app.kubernetes.io/component: pivotal
+  annotations:
+    helm.sh/hook: post-install,post-upgrade
+    helm.sh/hook-weight: "10"
+    helm.sh/hook-delete-policy: before-hook-creation
+spec:
+  backoffLimit: 2
+  activeDeadlineSeconds: 900
+  template:
+    metadata:
+      labels:
+        {{- include "microwave.selectorLabels" . | nindent 8 }}
+        app.kubernetes.io/component: pivotal
+    spec:
+      restartPolicy: Never
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 10001
+        runAsGroup: 10001
+        fsGroup: 10001
+      containers:
+        - name: reconcile
+          image: {{ default (printf "%s:%s" .Values.image.repository .Values.image.tag) .Values.pivotal.jobImage }}
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          command: ["sh", "/scripts/sync.sh"]
+          env:
+            - name: MW_CONFIG
+              value: {{ .Values.microwave.configPath }}
+            - name: PRUNE_OTHER_KEYS
+              value: {{ .Values.pivotal.pruneOtherKeys | quote }}
+            - name: MW_DATABASE__BASE_URL
+              valueFrom:
+                secretKeyRef:
+                  name: {{ if .Values.external.postgres.enabled }}{{ required "external.postgres.urlSecret is required" .Values.external.postgres.urlSecret }}{{ else }}{{ include "microwave.postgresName" . }}-app{{ end }}
+                  key: uri
+            - name: MW_DATABASE__URL
+              {{- if and (not .Values.external.postgres.enabled) (eq .Values.postgres.tls.mode "verify-full") }}
+              value: "$(MW_DATABASE__BASE_URL)?sslmode=verify-full&sslrootcert=/etc/microwave/pg/ca.crt"
+              {{- else }}
+              value: "$(MW_DATABASE__BASE_URL)"
+              {{- end }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: script
+              mountPath: /scripts
+              readOnly: true
+            - name: pivotal
+              mountPath: /secrets
+              readOnly: true
+            - name: config
+              mountPath: {{ .Values.microwave.configPath }}
+              subPath: microwave.toml
+              readOnly: true
+            {{- if and (not .Values.external.postgres.enabled) (eq .Values.postgres.tls.mode "verify-full") }}
+            - name: postgres-ca
+              mountPath: /etc/microwave/pg
+              readOnly: true
+            {{- end }}
+      volumes:
+        - name: script
+          configMap:
+            name: {{ include "microwave.fullname" . }}-pivotal-script
+        - name: pivotal
+          secret:
+            secretName: {{ include "microwave.pivotalSecretName" . }}
+            defaultMode: 0440
+        - name: config
+          configMap:
+            name: {{ include "microwave.configMapName" . }}
+        {{- if and (not .Values.external.postgres.enabled) (eq .Values.postgres.tls.mode "verify-full") }}
+        - name: postgres-ca
+          secret:
+            secretName: {{ include "microwave.postgresName" . }}-ca
+            items:
+              - key: ca.crt
+                path: ca.crt
+        {{- end }}
