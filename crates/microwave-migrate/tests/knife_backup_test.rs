@@ -2615,3 +2615,30 @@ fn the_same_artifact_name_and_identifier_stays_independent_per_org() {
             .is_some());
     }
 }
+
+#[test]
+fn cookbook_artifact_without_a_metadata_version_warns() {
+    let root = tempfile::tempdir().unwrap();
+    let backup = fixture(root.path(), "artifact-no-version");
+    let artifact = backup
+        .join("organizations/acme-artifact-no-version/cookbook_artifacts")
+        .join(format!("app-{ARTIFACT_IDENTIFIER}"));
+    write_text(&artifact.join("metadata.rb"), "name 'app'\n");
+    write_text(&artifact.join("recipes/default.rb"), RECIPE);
+
+    let plan = prepare_knife_backup(&backup).unwrap();
+    assert_eq!(plan.snapshot.cookbook_artifact_versions.len(), 1);
+    let manifest: Value = serde_json::from_str(
+        plan.snapshot.cookbook_artifact_versions[0]
+            .serialized_object
+            .as_deref()
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(manifest["version"], "");
+    assert!(plan
+        .summary
+        .warnings
+        .iter()
+        .any(|warning| warning.contains("has no metadata version")));
+}

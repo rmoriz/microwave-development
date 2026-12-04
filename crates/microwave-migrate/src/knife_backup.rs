@@ -2399,7 +2399,18 @@ impl Builder {
                     "cookbook artifact directory {prefix:?} contains metadata name {name:?}; using the metadata name"
                 ));
             }
-            let version = string_field(&metadata_source, "version").unwrap_or_default();
+            let version = match string_field(&metadata_source, "version")
+                .filter(|version| !version.is_empty())
+            {
+                Some(version) => version,
+                None => {
+                    self.warn(format!(
+                        "cookbook artifact {name} at {} has no metadata version",
+                        artifact_dir.display()
+                    ));
+                    String::new()
+                }
+            };
             let mut metadata = metadata_source.as_object().cloned().unwrap_or_default();
             metadata.insert("name".into(), json!(name));
             metadata.insert("version".into(), json!(version));
