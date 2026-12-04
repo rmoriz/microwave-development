@@ -126,7 +126,7 @@ The default tag is `latest`, which moves with every stable release. Pin a
 version or digest when a run has to be reproducible:
 
 ```sh
-MW_IMAGE=ghcr.io/rmoriz/microwave-server:0.7.2 docker compose up -d
+MW_IMAGE=ghcr.io/rmoriz/microwave-server:0.8.0 docker compose up -d
 ```
 
 ## Building from source

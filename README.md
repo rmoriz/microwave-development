@@ -98,11 +98,19 @@ the configured SQLite or PostgreSQL database. A `knife ec backup` directory impo
 directly with `import-knife-backup`, and `from-goiardi` crawls a goiardi server into the same
 snapshot format.
 
-Neither Chef path is lossless: no cookbook blobs without `--bookshelf-dir`, no password hashes or
-`admin` flags, and no client or user private keys. Run both to get closer — the crawl first for
-policies and policy groups, the knife backup last for hashes and admin flags. The full runbook, the
-limits, and the `chef-server.rb` translation table are in
+Neither Chef path is lossless. The live crawl cannot copy password hashes, the `admin` flag, or
+client and user private keys, and it copies cookbook blobs only with `--bookshelf-dir`. A knife
+backup taken with `--with-user-sql` and `--with-key-sql` carries password hashes, the admin flag,
+and all keys; its importer also restores policies, policy groups, cookbook artifacts and their
+blobs. Run the crawl first and the knife backup last when you want both. No path recovers private
+keys or OAuth credentials. The full runbook, the limits, and the `chef-server.rb` translation table
+are in
 [deployment § 11](https://rmoriz.github.io/microwave-development/docs/deployment/#11-migration-from-a-legacy-server).
+
+One lab cutover from Cinc Server to Microwave, including the post-migration status checks and
+measured memory use. This is a single environment, not a benchmark:
+
+![Terminal output showing Microwave active, 14 nodes, 15 clients and 10 cookbooks visible to knife, and a memory table comparing Cinc Server's 2044.3 MiB total PSS with Microwave's 109.3 MiB](docs/images/migration-memory-usage.jpeg)
 
 A goiardi snapshot is the exception: it imports only into a fresh target, carries no password
 hashes, and needs `microwave-ctl password admin` plus `microwave-ctl reindex` afterwards. See
