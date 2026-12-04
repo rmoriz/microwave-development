@@ -19,13 +19,16 @@ import { site } from '../data/site';
         <p>
           <code>import-knife-backup</code> reads the repository written by{' '}
           <code>knife ec backup</code> directly. It preserves users, password
-          hashes when the key dump contains them, organizations, clients, ACLs,
-          cookbooks, and local cookbook blobs.
+          hashes and the admin flag when the backup was taken with{' '}
+          <code>--with-user-sql</code>, all user and client keys with{' '}
+          <code>--with-key-sql</code>, organizations, clients, ACLs, cookbooks,
+          policies, policy groups, cookbook artifacts, and local cookbook
+          blobs.
         </p>
         <p>
-          A knife backup does not contain cookbook artifacts, policies, OAuth
-          applications, search indexes, or <code>kvpair</code> secrets. Those
-          are reconciled separately.
+          A knife backup still does not contain OAuth applications, grants or
+          tokens, search indexes, or <code>kvpair</code> secrets. Those are
+          reconciled separately.
         </p>
       </article>
 

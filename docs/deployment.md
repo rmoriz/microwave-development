@@ -2114,6 +2114,53 @@ microwave-migrate import-knife-backup \
   --dry-run
 ```
 
+#### SQL-assisted exports: password hashes and all keys
+
+A plain `knife ec backup` walks the Chef API. The API never returns password
+hashes and exposes only default keys, so a plain backup cannot preserve
+existing user passwords or multi-key user/client records. Two optional flags
+read the server's PostgreSQL database directly:
+
+```sh
+/opt/opscode/bin/knife ec backup /var/backups/chef-knife \
+  --with-user-sql \
+  --with-key-sql
+```
+
+- `--with-user-sql` writes `key_dump.json`: `username`, `hashed_password`,
+  `salt`, `hash_type`, `admin`, and optional `id`/`authz_id`/`public_key`.
+  This is the only source of legacy password hashes and the real `admin` flag.
+- `--with-key-sql` writes `key_table_dump.json`: every user and client key with
+  `type`, `name`, `org_name`, `key_name`, `public_key`, `key_version`, and
+  `expires_at`.
+
+Both flags need direct PostgreSQL access (a local socket or a forwarded port),
+not just the Chef API. Run them on the server or through a port forward.
+
+`import-knife-backup` reads both files automatically:
+
+- With `key_dump.json`, users keep their password hash, salt, and hash type.
+  Microwave verifies `bcrypt`, `erlang-bcrypt-0.5.0`, `SHA1-bcrypt`,
+  `sha1+bcrypt`, `ec`, `sha1`, `plain`, and `osc`, and upgrades the hash to
+  bcrypt after a successful login. Plaintext passwords are never in the
+  backup.
+- With `key_table_dump.json`, all key names, versions, and expiry timestamps
+  are imported; expired keys stay expired. Without it, only inline default
+  public keys are available.
+- Without either file the import warns and users start with an empty password
+  hash, so they need a reset or an external identity provider.
+
+`key_dump.json` is offline-crackable credential material. Treat the backup
+directory like a password database, restrict access, and do not paste it into
+tickets or logs. The dump does not contain private keys; users and clients keep
+their own private keys.
+
+For a bootstrapped target, add `--merge-users` (and optionally
+`--replace-user-credentials`). By default a merged user keeps the target's
+non-empty password hash and admin state; `--replace-user-credentials` applies
+the backup hash, admin flag, profile, and default key, and removes the target
+default key when the backup has none.
+
 Server-owned private material is not part of a knife backup. Supply it
 explicitly with `--secrets-dir` or `--secrets-archive` when migrating an
 existing installation's `pivotal.pem`, `pivotal.password`, web UI keys,
