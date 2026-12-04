@@ -8,7 +8,7 @@ metadata:
   annotations:
     helm.sh/hook: post-install,post-upgrade,post-rollback
     helm.sh/hook-weight: "10"
-    helm.sh/hook-delete-policy: before-hook-creation
+    helm.sh/hook-delete-policy: before-hook-creation,hook-succeeded
 spec:
   backoffLimit: 2
   activeDeadlineSeconds: 900

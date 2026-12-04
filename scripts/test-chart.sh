@@ -56,6 +56,9 @@ test_microwave() {
   assert_has mw '/_status'
   assert_has mw 'mountPath: /var/lib/microwave/pivotal.pem'
   assert_has mw 'subPath: pivotal.pem'
+  render_only cfgcfg templates/configmap-microwave.yaml
+  assert_has cfgcfg 'trusted_proxies = \['
+  assert_not cfgcfg 'trusted_proxies = "'
   assert_has mw 'MW_SERVER__TRUSTED_PROXIES'
   assert_has mw 'MW_OBJECT_STORE__ENDPOINT'
   assert_has mw 'https://s3.example.com'
@@ -74,7 +77,7 @@ test_pivotal_reconcile() {  render default
   render_only reconcile templates/jobs/pivotal-reconcile.yaml
   render_only pscript templates/jobs/pivotal-script.yaml
   assert_has reconcile 'helm.sh/hook: post-install,post-upgrade'
-  assert_has reconcile 'helm.sh/hook-delete-policy: before-hook-creation'
+  assert_has reconcile 'helm.sh/hook-delete-policy: before-hook-creation,hook-succeeded'
   assert_has reconcile 'mountPath: /scripts'
   assert_has reconcile 'name: test-microwave-pivotal-script'
   assert_has reconcile 'mountPath: /secrets'
@@ -141,6 +144,8 @@ test_postgres() {
   assert_has pg 'microwave-garage-backup:3900'
   assert_has pg 'enablePodAntiAffinity: true'
   assert_has pg 'minSyncReplicas: 1'
+  assert_has pg 'AWS_REGION'
+  assert_has pg 'value: "garage"'
   assert_has default 'port: 5432'
   assert_has pg 'backup.velero.io/backup-volumes-excludes: pgdata'
   assert_has pgsched 'kind: ScheduledBackup'
@@ -169,7 +174,7 @@ test_garage() {
   assert_has default 'name: microwave-garage-rpc'
   assert_has default 'name: microwave-garage-backup-rpc'
   assert_has default 'dxflrs/garage:v2.6.0'
-  assert_has default 'app.kubernetes.io/name: garageBackup'
+  assert_has default 'app.kubernetes.io/name: garagebackup'
   assert_has default 'name: microwave-garage-pdb'
   assert_has default 'requests:'
 }
@@ -183,6 +188,8 @@ test_garage_bootstrap() {
   assert_has boot 'python3'
   assert_has boot 'mountPath: /scripts'
   assert_has boot 'name: microwave-garage-credentials'
+  assert_has boot '96636764160'
+  assert_not boot 'e[+]'
   assert_has gscript '/v2/GetClusterStatus'
   assert_has gscript '/v2/UpdateClusterLayout'
   assert_has gscript '/v2/ApplyClusterLayout'
@@ -192,6 +199,7 @@ test_garage_bootstrap() {
   assert_has bootbackup 'microwave-garage-backup'
   render crds --include-crds
   assert_has crds 'name: garagenodes.deuxfleurs.fr'
+  assert_has crds 'name: clusters.postgresql.cnpg.io'
 }
 
 test_opensearch() {
@@ -223,8 +231,11 @@ test_migrate() {
   assert_has mig '--check'
   assert_has mig 'test-microwave-migrate-config-1'
   assert_has mig 'optional: true'
+  assert_has mig 'hook-succeeded'
   assert_has mig 'pre-rollback'
   assert_has mig '--cacert /var/run/secrets/kubernetes.io/serviceaccount/ca.crt'
+  assert_has mig 'MW_OBJECT_STORE__ACCESS_KEY'
+  assert_has mig 'MW_OBJECT_STORE__SECRET_KEY'
   assert_has cfg 'hook-succeeded'
   assert_has rbac 'hook-succeeded'
   assert_not mig 'name: test-microwave-config'
@@ -263,7 +274,7 @@ test_matrix() {
     --set postgres.provision=false \
     --set external.postgres.urlSecret=pg-url \
     --set garage.enabled=false \
-    --set garageBackup.enabled=false \
+    --set garagebackup.enabled=false \
     --set backup.sourceGarage.enabled=false \
     --set external.objectStore.enabled=true \
     --set external.objectStore.endpoint=https://s3.example.com \

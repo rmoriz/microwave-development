@@ -61,8 +61,17 @@ microwave:
   tolerations: []
   affinity: {}
 
-cnpg:
+cloudnative-pg:
   enabled: true
+  # CRDs are shipped in charts/microwave/crds/ so they exist before the Cluster
+  # CR is applied. The operator webhooks tolerate not being ready yet.
+  crds:
+    create: false
+  webhook:
+    mutating:
+      failurePolicy: Ignore
+    validating:
+      failurePolicy: Ignore
 
 postgres:
   provision: true
@@ -89,12 +98,13 @@ postgres:
     addressingStyle: path
     bucket: cnpg
     prefix: microwave
+    region: garage
 
 upgrade:
   backupBeforeMigration:
     enabled: true
     required: false
-    timeoutSeconds: 900
+    timeoutSeconds: 300
 
 opensearch:
   enabled: true
@@ -171,7 +181,7 @@ garage:
   podAnnotations:
     backup.velero.io/backup-volumes-excludes: "meta,data"
 
-garageBackup:
+garagebackup:
   enabled: true
   fullnameOverride: microwave-garage-backup
   commonLabels:
@@ -292,6 +302,13 @@ backup:
 velero:
   enabled: true
   deployNodeAgent: true
+  initContainers:
+    - name: velero-plugin-for-aws
+      image: velero/velero-plugin-for-aws:v1.13.1
+      imagePullPolicy: IfNotPresent
+      volumeMounts:
+        - mountPath: /target
+          name: plugins
   snapshotsEnabled: false
   credentials:
     useSecret: false

@@ -9,7 +9,7 @@ metadata:
   annotations:
     helm.sh/hook: pre-upgrade,pre-rollback
     helm.sh/hook-weight: "0"
-    helm.sh/hook-delete-policy: before-hook-creation
+    helm.sh/hook-delete-policy: before-hook-creation,hook-succeeded
 spec:
   backoffLimit: 1
   activeDeadlineSeconds: 900
@@ -39,10 +39,10 @@ spec:
             - |
               TOKEN="$(cat /var/run/secrets/kubernetes.io/serviceaccount/token)"
               API="https://kubernetes.default.svc"
-              NAME="{{ include "microwave.postgresName" . }}-pre-{{ .Release.Revision }}"
+              NAME="{{ include "microwave.postgresName" . }}-pre-{{ .Release.Revision }}-{{ now | unixEpoch }}"
               CLUSTER="{{ include "microwave.postgresName" . }}"
               PAYLOAD="$(printf '{"apiVersion":"postgresql.cnpg.io/v1","kind":"Backup","metadata":{"name":"%s"},"spec":{"cluster":{"name":"%s"},"method":"barmanObjectStore"}}' "$NAME" "$CLUSTER")"
-              CODE="$(curl -s --cacert /var/run/secrets/kubernetes.io/serviceaccount/ca.crt -o /tmp/create.json -w '%{http_code}' -X POST \
+              CODE="$(curl -s --max-time 10 --cacert /var/run/secrets/kubernetes.io/serviceaccount/ca.crt -o /tmp/create.json -w '%{http_code}' -X POST \
                 -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
                 --data "$PAYLOAD" \
                 "$API/apis/postgresql.cnpg.io/v1/namespaces/$POD_NAMESPACE/backups")"
@@ -50,14 +50,14 @@ spec:
               i=0
               LIMIT=$(( ${TIMEOUT_SECONDS:-900} / 5 ))
               while [ "$i" -lt "$LIMIT" ]; do
-                CODE="$(curl -s --cacert /var/run/secrets/kubernetes.io/serviceaccount/ca.crt -o /tmp/backup.json -w '%{http_code}' \
+                CODE="$(curl -s --max-time 10 --cacert /var/run/secrets/kubernetes.io/serviceaccount/ca.crt -o /tmp/backup.json -w '%{http_code}' \
                   -H "Authorization: Bearer $TOKEN" \
                   "$API/apis/postgresql.cnpg.io/v1/namespaces/$POD_NAMESPACE/backups/$NAME")"
-                if [ "$CODE" = 200 ] && grep -q '"phase":"completed"' /tmp/backup.json; then
+                if [ "$CODE" = 200 ] && grep -Eq '"phase"[[:space:]]*:[[:space:]]*"completed"' /tmp/backup.json; then
                   echo "pre-migration backup $NAME completed"
                   exit 0
                 fi
-                if grep -q '"phase":"failed"' /tmp/backup.json 2>/dev/null; then
+                if grep -Eq '"phase"[[:space:]]*:[[:space:]]*"(failed|walArchivingFailing)"' /tmp/backup.json 2>/dev/null; then
                   break
                 fi
                 i=$((i + 1))
@@ -108,6 +108,16 @@ spec:
               {{- else }}
               value: "$(MW_DATABASE__BASE_URL)"
               {{- end }}
+            - name: MW_OBJECT_STORE__ACCESS_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "microwave.garageSecretName" . }}
+                  key: appAccessKey
+            - name: MW_OBJECT_STORE__SECRET_KEY
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "microwave.garageSecretName" . }}
+                  key: appSecretKey
           securityContext:
             allowPrivilegeEscalation: false
             capabilities:

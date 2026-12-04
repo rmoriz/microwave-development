@@ -1,15 +1,15 @@
-{{- if and .Values.garageBackup.enabled .Values.networkPolicy.enabled }}
+{{- if and .Values.garagebackup.enabled .Values.networkPolicy.enabled }}
 apiVersion: networking.k8s.io/v1
 kind: NetworkPolicy
 metadata:
-  name: {{ include "microwave.garageBackupName" . }}
+  name: {{ include "microwave.garagebackupName" . }}
   labels:
     {{- include "microwave.labels" . | nindent 4 }}
     app.kubernetes.io/component: garage-backup
 spec:
   podSelector:
     matchLabels:
-      app.kubernetes.io/name: garageBackup
+      app.kubernetes.io/name: garagebackup
       app.kubernetes.io/instance: {{ .Release.Name }}
       app.kubernetes.io/component: garage-backup
   policyTypes:
@@ -37,7 +37,7 @@ spec:
     - from:
         - podSelector:
             matchLabels:
-              app.kubernetes.io/name: garageBackup
+              app.kubernetes.io/name: garagebackup
               app.kubernetes.io/instance: {{ .Release.Name }}
               app.kubernetes.io/component: garage-backup
       ports:

@@ -1,8 +1,12 @@
 Microwave Server installed.
 
-API endpoint: https://{{ .Values.caddy.hosts.api }}
-S3 endpoint:  https://{{ .Values.caddy.hosts.s3 }} (path-style)
+API endpoint: {{ include "microwave.scheme" . }}://{{ .Values.caddy.hosts.api }}
+S3 endpoint:  {{ include "microwave.scheme" . }}://{{ .Values.caddy.hosts.s3 }} (path-style)
+{{- if eq .Values.caddy.tls.mode "secret" }}
 TLS Secret:   {{ default (printf "%s-tls" (include "microwave.caddyName" .)) .Values.caddy.tls.secretName }} (must cover both hosts)
+{{- else if eq .Values.caddy.tls.mode "internal" }}
+TLS:          Caddy internal CA (self-signed)
+{{- end }}
 
 PostgreSQL cluster:
   kubectl -n {{ .Release.Namespace }} get cluster {{ include "microwave.postgresName" . }}
@@ -36,6 +40,6 @@ backup.velero.enabled=false when no Velero exists at all.
 {{- end }}
 
 {{- if and .Values.garage.enabled .Values.caddy.enabled }}
-Source Garage is reachable at https://{{ .Values.caddy.hosts.s3 }}. If pods cannot
+Source Garage is reachable at {{ include "microwave.scheme" . }}://{{ .Values.caddy.hosts.s3 }}. If pods cannot
 hairpin to the LoadBalancer, set microwave.hostAliases to the Caddy Service IP.
 {{- end }}

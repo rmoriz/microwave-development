@@ -45,7 +45,7 @@ spec:
             - name: ZONE_PREFIX
               value: dc1
             - name: CAPACITY_BYTES
-              value: {{ .Values.objectStore.capacityBytes | quote }}
+              value: {{ .Values.objectStore.capacityBytes | int64 | quote }}
             - name: APP_ACCESS
               valueFrom:
                 secretKeyRef:

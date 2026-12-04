@@ -10,7 +10,7 @@ PODS = os.environ["PODS"].split()
 HOSTNAMES = {pod.split(".")[0] for pod in PODS}
 LAYOUT = os.environ.get("LAYOUT", "false").lower() == "true"
 ZONE_PREFIX = os.environ.get("ZONE_PREFIX", "dc1")
-CAPACITY = int(os.environ.get("CAPACITY_BYTES", "10737418240"))
+CAPACITY = int(float(os.environ.get("CAPACITY_BYTES", "10737418240")))
 BUCKET_SPECS = [spec for spec in os.environ.get("BUCKETS", "").split() if spec]
 DEADLINE = time.time() + 300
 

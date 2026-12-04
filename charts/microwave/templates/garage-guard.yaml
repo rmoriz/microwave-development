@@ -1,3 +1,3 @@
-{{- if and (not .Values.garage.enabled) .Values.garageBackup.enabled }}
-{{- fail "the backup Garage reuses the source Garage ServiceAccount; enable garage or set garageBackup.serviceAccount.create=true and name" }}
+{{- if and (not .Values.garage.enabled) .Values.garagebackup.enabled }}
+{{- fail "the backup Garage reuses the source Garage ServiceAccount; enable garage or set garagebackup.serviceAccount.create=true and name" }}
 {{- end }}

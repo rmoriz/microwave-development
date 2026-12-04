@@ -1,4 +1,4 @@
-{{- if and .Values.backup.sourceGarage.enabled .Values.garage.enabled .Values.garageBackup.enabled }}
+{{- if and .Values.backup.sourceGarage.enabled .Values.garage.enabled .Values.garagebackup.enabled }}
 apiVersion: batch/v1
 kind: CronJob
 metadata:
@@ -66,7 +66,7 @@ spec:
                 - name: RCLONE_CONFIG_DST_PROVIDER
                   value: Other
                 - name: RCLONE_CONFIG_DST_ENDPOINT
-                  value: "http://{{ include "microwave.garageBackupName" . }}:3900"
+                  value: "http://{{ include "microwave.garagebackupName" . }}:3900"
                 - name: RCLONE_CONFIG_DST_REGION
                   value: garage
                 - name: RCLONE_CONFIG_DST_FORCE_PATH_STYLE

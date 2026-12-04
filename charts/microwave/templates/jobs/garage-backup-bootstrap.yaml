@@ -1,5 +1,5 @@
-{{- if .Values.garageBackup.enabled }}
-{{- $backup := include "microwave.garageBackupName" . }}
+{{- if .Values.garagebackup.enabled }}
+{{- $backup := include "microwave.garagebackupName" . }}
 {{- $hash := printf "%v-%v-%v" .Values.backup.velero.bucket .Values.postgres.backup.bucket .Values.objectStore.bucket | sha256sum | trunc 8 }}
 apiVersion: batch/v1
 kind: Job

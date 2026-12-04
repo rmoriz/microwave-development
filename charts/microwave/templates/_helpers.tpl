@@ -65,8 +65,8 @@ microwave-garage-credentials
 {{- default "microwave-garage" .Values.garage.fullnameOverride }}
 {{- end }}
 
-{{- define "microwave.garageBackupName" -}}
-{{- default "microwave-garage-backup" .Values.garageBackup.fullnameOverride }}
+{{- define "microwave.garagebackupName" -}}
+{{- default "microwave-garage-backup" .Values.garagebackup.fullnameOverride }}
 {{- end }}
 
 {{- define "microwave.scheme" -}}
@@ -117,7 +117,7 @@ data_dir = {{ .Values.microwave.dataDir | quote }}
 bind = "0.0.0.0:8000"
 worker_threads = {{ .Values.config.server.workerThreads }}
 public_url = {{ default (printf "%s://%s" (include "microwave.scheme" .) .Values.caddy.hosts.api) .Values.config.server.publicUrl | quote }}
-trusted_proxies = {{ join "," .Values.caddy.trustedProxyCIDRs | quote }}
+trusted_proxies = {{ .Values.caddy.trustedProxyCIDRs | toJson }}
 {{- with .Values.config.server.defaultOrgname }}
 default_orgname = {{ . | quote }}
 {{- end }}

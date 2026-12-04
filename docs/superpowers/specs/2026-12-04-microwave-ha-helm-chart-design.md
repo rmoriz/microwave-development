@@ -646,7 +646,7 @@ garage:                          # source instance, official chart values
   deployment: {replicaCount: 3, podManagementPolicy: Parallel}
   garage: {replicationFactor: "3", singleNode: false, kubernetesSkipCrd: true, noClusterRole: true}
   persistence: {meta: {}, data: {}}
-garageBackup:                    # second instance, official chart values
+garagebackup:                    # second instance, official chart values
   enabled: true
   fullnameOverride: microwave-garage-backup
   deployment: {replicaCount: 1}
@@ -674,7 +674,7 @@ networkPolicy: {enabled}
 
 ```
 charts/microwave/
-  Chart.yaml            # deps: cnpg (alias), garage, garageBackup (alias), opensearch, velero
+  Chart.yaml            # deps: cnpg (alias), garage, garagebackup (alias), opensearch, velero
   Chart.lock
   crds/garagenodes.deuxfleurs.fr.yaml   # installed once; both Garage instances skip it
   values.yaml

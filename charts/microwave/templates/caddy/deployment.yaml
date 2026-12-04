@@ -36,6 +36,8 @@ spec:
         - name: caddy
           image: "{{ .Values.caddy.image.repository }}:{{ .Values.caddy.image.tag }}"
           imagePullPolicy: {{ .Values.caddy.image.pullPolicy }}
+          command:
+            - caddy
           args:
             - run
             - --config
@@ -61,12 +63,19 @@ spec:
             allowPrivilegeEscalation: false
             capabilities:
               drop: ["ALL"]
+              # The official image sets a file capability on the caddy binary;
+              # exec fails with EPERM when the permitted set is empty.
+              add: ["NET_BIND_SERVICE"]
           resources:
             {{- toYaml .Values.caddy.resources | nindent 12 }}
           volumeMounts:
             - name: config
               mountPath: /etc/caddy
               readOnly: true
+            - name: data
+              mountPath: /data
+            - name: config-dir
+              mountPath: /config
             {{- if and (ne .Values.caddy.tls.mode "internal") (ne .Values.caddy.tls.mode "disabled") }}
             - name: tls
               mountPath: /etc/caddy/tls
@@ -94,6 +103,10 @@ spec:
         - name: config
           configMap:
             name: {{ include "microwave.caddyName" . }}-config
+        - name: data
+          emptyDir: {}
+        - name: config-dir
+          emptyDir: {}
         {{- if and (ne .Values.caddy.tls.mode "internal") (ne .Values.caddy.tls.mode "disabled") }}
         - name: tls
           secret:

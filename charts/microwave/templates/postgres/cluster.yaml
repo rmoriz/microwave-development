@@ -20,6 +20,15 @@ spec:
     {{- end }}
   resources:
     {{- toYaml .Values.postgres.resources | nindent 4 }}
+  env:
+    - name: AWS_REGION
+      value: {{ .Values.postgres.backup.region | quote }}
+    - name: AWS_DEFAULT_REGION
+      value: {{ .Values.postgres.backup.region | quote }}
+    - name: AWS_REQUEST_CHECKSUM_CALCULATION
+      value: when_required
+    - name: AWS_RESPONSE_CHECKSUM_VALIDATION
+      value: when_required
   bootstrap:
     initdb:
       database: microwave
@@ -38,12 +47,12 @@ spec:
   inheritedMetadata:
     annotations:
       backup.velero.io/backup-volumes-excludes: pgdata
-  {{- if and .Values.postgres.backup.enabled .Values.garageBackup.enabled }}
+  {{- if and .Values.postgres.backup.enabled .Values.garagebackup.enabled }}
   backup:
     retentionPolicy: {{ .Values.postgres.backup.retentionPolicy | quote }}
     barmanObjectStore:
       destinationPath: {{ printf "s3://%s/%s" .Values.postgres.backup.bucket .Values.postgres.backup.prefix | quote }}
-      endpointURL: {{ printf "http://%s:3900" (include "microwave.garageBackupName" .) | quote }}
+      endpointURL: {{ printf "http://%s:3900" (include "microwave.garagebackupName" .) | quote }}
       s3AddressingStyle: {{ .Values.postgres.backup.addressingStyle }}
       s3Credentials:
         accessKeyId:

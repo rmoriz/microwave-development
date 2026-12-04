@@ -178,7 +178,7 @@ external:
 postgres: {provision: false}
 opensearch: {enabled: false}
 garage: {enabled: false}
-garageBackup: {enabled: false}
+garagebackup: {enabled: false}
 backup: {sourceGarage: {enabled: false}}
 velero: {enabled: false}                         # use an existing Velero
 backup: {velero: {enabled: false}}                # no Velero at all
@@ -207,7 +207,7 @@ It must be reachable from the nodes and must match the certificate SAN.
 - **RPC secrets** (`microwave-garage-rpc`, `microwave-garage-backup-rpc`) are
   parent-owned; rotating one requires restarting that Garage instance.
 - If you change `garage.fullnameOverride`, also set
-  `garageBackup.serviceAccount.name` to the source ServiceAccount; the default
+  `garagebackup.serviceAccount.name` to the source ServiceAccount; the default
   is `microwave-garage`.
 - The chart ships **requests** (and some memory limits) for every component so
   pods are Burstable rather than BestEffort. Override `*.resources` for real
@@ -222,7 +222,7 @@ It must be reachable from the nodes and must match the certificate SAN.
   `clusters.postgresql.cnpg.io`, the Velero CRDs and the CNPG operator CRDs.
   Remove them explicitly if you mean to remove the operators.
 - The CNPG and Velero subcharts install cluster-scoped operators. Use
-  `cnpg.enabled=false` / `velero.enabled=false` when the cluster already has
+  `cloudnative-pg.enabled=false` / `velero.enabled=false` when the cluster already has
   them.
 - Caddy serves only the API host when `garage.enabled=false` (external object
   store); the external endpoint is not proxied by this chart.
