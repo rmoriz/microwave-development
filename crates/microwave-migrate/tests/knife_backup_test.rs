@@ -1930,6 +1930,17 @@ fn add_policy_files(backup: &Path, org: &str, alice: &str, pivotal: &str) {
         &org_dir.join("acls/policies/app.json"),
         &acl_document(&[alice, pivotal], &["admins", "ops"]),
     );
+    write_json(
+        &org_dir.join("policy_groups/production.json"),
+        &json!({
+            "name": "production",
+            "policies": {"app": {"revision_id": "1.1.0"}}
+        }),
+    );
+    write_json(
+        &org_dir.join("acls/policy_groups/production.json"),
+        &acl_document(&[alice, pivotal], &["admins"]),
+    );
 }
 
 #[test]
@@ -2012,4 +2023,84 @@ fn missing_policy_directories_are_silent() {
         .warnings
         .iter()
         .any(|warning| warning.to_lowercase().contains("polic")));
+}
+
+#[test]
+fn imports_policy_groups_and_revision_associations() {
+    let root = tempfile::tempdir().unwrap();
+    let backup = fixture(root.path(), "group");
+    add_policy_files(&backup, "acme-group", "alice-group", "pivotal-group");
+
+    let plan = prepare_knife_backup(&backup).unwrap();
+    assert_eq!(plan.summary.policy_groups, 1);
+    assert_eq!(plan.snapshot.policy_groups.len(), 1);
+    assert_eq!(plan.snapshot.policy_group_revision_associations.len(), 1);
+
+    let group = &plan.snapshot.policy_groups[0];
+    assert_eq!(group.name, "production");
+    let association = &plan.snapshot.policy_group_revision_associations[0];
+    assert_eq!(association.policy_group_name, "production");
+    assert_eq!(association.policy_revision_name, "app");
+    assert_eq!(association.policy_revision_revision_id, "1.1.0");
+    let revision = plan
+        .snapshot
+        .policy_revisions
+        .iter()
+        .find(|revision| revision.revision_id == "1.1.0")
+        .unwrap();
+    assert_eq!(association.policy_revision_id, revision.id);
+
+    let data = tempfile::tempdir().unwrap();
+    let bookshelf = data.path().join("bookshelf");
+    apply_knife_backup_plan_sqlite(data.path(), &plan, &bookshelf, Compression::None).unwrap();
+    let store = SqliteStore::open(&database(data.path())).unwrap();
+    let org = store.find_org("acme-group").unwrap().unwrap();
+    assert!(store.find_policy(&org.id, "app").unwrap().is_some());
+    assert!(store
+        .find_policy_revision(&org.id, "app", "1.1.0")
+        .unwrap()
+        .is_some());
+    assert!(store
+        .find_policy_group_association(&org.id, "production", "app")
+        .unwrap()
+        .is_some());
+}
+
+#[test]
+fn policy_groups_warn_and_skip_unknown_revisions() {
+    let root = tempfile::tempdir().unwrap();
+    let backup = fixture(root.path(), "missing-rev");
+    let org_dir = backup.join("organizations/acme-missing-rev");
+    write_json(
+        &org_dir.join("policy_groups/production.json"),
+        &json!({
+            "name": "production",
+            "policies": {"app": {"revision_id": "9.9.9"}}
+        }),
+    );
+
+    let plan = prepare_knife_backup(&backup).unwrap();
+    assert_eq!(plan.snapshot.policy_groups.len(), 1);
+    assert!(plan.snapshot.policy_group_revision_associations.is_empty());
+    assert!(plan
+        .summary
+        .warnings
+        .iter()
+        .any(|warning| warning.contains("unknown revision")));
+}
+
+#[test]
+fn malformed_policy_group_file_warns_and_skips() {
+    let root = tempfile::tempdir().unwrap();
+    let backup = fixture(root.path(), "group-broken");
+    let org_dir = backup.join("organizations/acme-group-broken");
+    write_text(&org_dir.join("policy_groups/broken.json"), "{not json");
+
+    let plan = prepare_knife_backup(&backup).unwrap();
+    assert!(plan.snapshot.policy_groups.is_empty());
+    assert!(plan
+        .summary
+        .warnings
+        .iter()
+        .any(|warning| warning.contains("skipping policy group")));
 }

@@ -20,7 +20,8 @@ use microwave_store::{
     ClientRow, ContainerRow, CookbookRow, CookbookVersionChecksumRow, CookbookVersionRow,
     DataBagItemRow, GlobalContainerRow, GlobalGroupRow, GroupMembers, GroupRow, IdentityRepository,
     NamedObjectRow, NodeRow, OrgRow, OrgUserAssociationRow, OrgUserInviteRow, Permission,
-    PolicyRevisionRow, PolicyRow, StoreError, StoreSnapshot, User, UserPatch, UserRow,
+    PolicyGroupRevisionAssociationRow, PolicyGroupRow, PolicyRevisionRow, PolicyRow, StoreError,
+    StoreSnapshot, User, UserPatch, UserRow,
 };
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
@@ -84,6 +85,7 @@ pub struct KnifeBackupSummary {
     pub cookbook_files: usize,
     pub policies: usize,
     pub policy_revisions: usize,
+    pub policy_groups: usize,
     pub checksums: usize,
     pub acls: usize,
     pub blobs: usize,
@@ -96,8 +98,8 @@ impl KnifeBackupSummary {
         format!(
             "{} users, {} organizations, {} clients, {} keys, {} containers, {} groups, \
              {} nodes, {} roles, {} environments, {} data bags ({} items), {} cookbooks \
-             ({} versions, {} files), {} policies ({} revisions), {} checksums, {} ACLs, \
-             {} blobs",
+             ({} versions, {} files), {} policies ({} revisions), {} policy groups, \
+             {} checksums, {} ACLs, {} blobs",
             self.users,
             self.organizations,
             self.clients,
@@ -114,6 +116,7 @@ impl KnifeBackupSummary {
             self.cookbook_files,
             self.policies,
             self.policy_revisions,
+            self.policy_groups,
             self.checksums,
             self.acls,
             self.blobs
@@ -1133,6 +1136,7 @@ struct Builder {
     seen_cookbook_versions: HashSet<(String, String)>,
     seen_policies: HashSet<(String, String)>,
     seen_policy_revisions: HashSet<(String, String, String)>,
+    seen_policy_groups: HashSet<(String, String)>,
     warning_set: HashSet<String>,
 }
 
@@ -1178,6 +1182,7 @@ impl Builder {
             seen_cookbook_versions: HashSet::new(),
             seen_policies: HashSet::new(),
             seen_policy_revisions: HashSet::new(),
+            seen_policy_groups: HashSet::new(),
             warning_set: HashSet::new(),
         }
     }
@@ -1628,6 +1633,7 @@ impl Builder {
         self.read_data_bags(&name, dir)?;
         self.read_cookbooks(&name, dir)?;
         self.read_policies(&name, dir)?;
+        self.read_policy_groups(&name, dir)?;
         self.read_members(&name, dir)?;
         self.read_invitations(&name, dir)?;
         self.collect_org_acls(&name, dir)?;
@@ -2399,6 +2405,104 @@ impl Builder {
                 updated_at: self.generated_at.clone(),
             });
             self.summary.policy_revisions += 1;
+        }
+        Ok(())
+    }
+
+    fn read_policy_groups(&mut self, org_name: &str, dir: &Path) -> Result<(), MigrateError> {
+        let Some(org_id) = self.org_ids.get(org_name).cloned() else {
+            return Ok(());
+        };
+        let groups_dir = dir.join("policy_groups");
+        if !groups_dir.is_dir() {
+            return Ok(());
+        }
+        for path in json_files_within(dir, &groups_dir)? {
+            let value = match read_json(&path) {
+                Ok(value) => value,
+                Err(error) => {
+                    self.warn(format!("skipping policy group {}: {error}", path.display()));
+                    continue;
+                }
+            };
+            let Some(name) = string_field(&value, "name").or_else(|| file_stem(&path)) else {
+                self.warn(format!(
+                    "skipping policy group {} without a name",
+                    path.display()
+                ));
+                continue;
+            };
+            if !self
+                .seen_policy_groups
+                .insert((org_name.to_string(), name.clone()))
+            {
+                self.warn(format!(
+                    "duplicate policy group {name:?}; keeping the first"
+                ));
+                continue;
+            }
+            let authz_id = stable_id(&format!("policy_group:authz:{org_name}:{name}"));
+            self.ensure_authz(&authz_id, "object", Some(&org_id));
+            self.object_authz.insert(
+                (org_name.to_string(), "policy_group".into(), name.clone()),
+                authz_id.clone(),
+            );
+            self.data.policy_groups.push(PolicyGroupRow {
+                id: stable_id(&format!("policy_group:id:{org_name}:{name}")),
+                org_id: org_id.clone(),
+                name: name.clone(),
+                authz_id: authz_id.clone(),
+                serialized_object: Some(
+                    serde_json::to_string(&value).map_err(MigrateError::InvalidJson)?,
+                ),
+                last_updated_by: String::new(),
+                created_at: self.generated_at.clone(),
+                updated_at: self.generated_at.clone(),
+            });
+            self.summary.policy_groups += 1;
+
+            if let Some(policies) = value.get("policies").and_then(Value::as_object) {
+                for (policy_name, policy) in policies {
+                    let Some(revision_id) = string_field(policy, "revision_id") else {
+                        self.warn(format!(
+                            "policy group {name:?} has no revision for policy {policy_name:?}; skipping"
+                        ));
+                        continue;
+                    };
+                    let Some(revision_row_id) = self
+                        .data
+                        .policy_revisions
+                        .iter()
+                        .find(|revision| {
+                            revision.org_id == org_id
+                                && revision.name == *policy_name
+                                && revision.revision_id == revision_id
+                        })
+                        .map(|revision| revision.id.clone())
+                    else {
+                        self.warn(format!(
+                            "policy group {name:?} references unknown revision {policy_name} {revision_id}; skipping"
+                        ));
+                        continue;
+                    };
+                    self.data.policy_group_revision_associations.push(
+                        PolicyGroupRevisionAssociationRow {
+                            id: stable_id(&format!(
+                                "policy_group_association:{org_name}:{name}:{policy_name}"
+                            )),
+                            org_id: org_id.clone(),
+                            policy_revision_id: revision_row_id,
+                            policy_group_authz_id: authz_id.clone(),
+                            policy_revision_name: policy_name.clone(),
+                            policy_revision_revision_id: revision_id,
+                            policy_group_name: name.clone(),
+                            last_updated_by: String::new(),
+                            created_at: self.generated_at.clone(),
+                            updated_at: self.generated_at.clone(),
+                        },
+                    );
+                }
+            }
         }
         Ok(())
     }
