@@ -1,0 +1,23 @@
+Microwave Server installed.
+
+API endpoint: https://{{ .Values.caddy.hosts.api }}
+S3 endpoint:  https://{{ .Values.caddy.hosts.s3 }} (path-style)
+
+PostgreSQL cluster:
+  kubectl -n {{ .Release.Namespace }} get cluster {{ include "microwave.postgresName" . }}
+
+Pivotal superuser material is in Secret {{ include "microwave.pivotalSecretName" . }} and is
+reconciled into the metadata store by the post-install/post-upgrade Job.
+
+GitOps warning: `helm template` cannot use `lookup`, so set
+  secrets.mode=existing
+and create the credential Secrets yourself. `secrets.mode=generate` is for
+`helm install`/`helm upgrade` only.
+
+Uninstall leaves the Garage CRD `garagenodes.deuxfleurs.fr` behind; the CNPG and
+Velero operators may leave their CRDs too. Remove them with `kubectl delete crd`.
+
+{{- if and .Values.garage.enabled .Values.caddy.enabled }}
+Source Garage is reachable at https://{{ .Values.caddy.hosts.s3 }}. If pods cannot
+hairpin to the LoadBalancer, set microwave.hostAliases to the Caddy Service IP.
+{{- end }}

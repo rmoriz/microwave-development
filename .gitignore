@@ -21,3 +21,6 @@ __pycache__/
 
 # Git worktrees
 /.worktrees/
+
+# Helm dependency cache (Chart.lock is committed)
+/charts/microwave/charts/

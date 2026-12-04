@@ -1,0 +1,61 @@
+{
+  "$schema": "https://json-schema.org/draft-07/schema#",
+  "title": "microwave chart values",
+  "type": "object",
+  "additionalProperties": true,
+  "properties": {
+    "replicas": { "type": "integer", "minimum": 1 },
+    "secrets": {
+      "type": "object",
+      "properties": {
+        "mode": { "type": "string", "enum": ["generate", "existing"] },
+        "existingSecrets": {
+          "type": "object",
+          "properties": {
+            "pivotal": { "type": "string" },
+            "garage": { "type": "string" },
+            "velero": { "type": "string" }
+          }
+        }
+      }
+    },
+    "pivotal": {
+      "type": "object",
+      "properties": {
+        "mode": { "type": "string", "enum": ["inherit", "generate", "existing"] },
+        "pruneOtherKeys": { "type": "boolean" },
+        "rotationNonce": { "type": "string" }
+      }
+    },
+    "postgres": {
+      "type": "object",
+      "properties": {
+        "instances": { "type": "integer", "minimum": 1 },
+        "tls": {
+          "type": "object",
+          "properties": {
+            "mode": { "type": "string", "enum": ["verify-full", "disabled"] }
+          }
+        },
+        "backup": {
+          "type": "object",
+          "properties": {
+            "addressingStyle": { "type": "string", "enum": ["auto", "path", "virtual"] }
+          }
+        }
+      }
+    },
+    "caddy": {
+      "type": "object",
+      "properties": {
+        "replicas": { "type": "integer", "minimum": 1 },
+        "tls": {
+          "type": "object",
+          "properties": {
+            "mode": { "type": "string", "enum": ["secret", "certManager", "internal"] }
+          }
+        }
+      }
+    }
+  }
+}

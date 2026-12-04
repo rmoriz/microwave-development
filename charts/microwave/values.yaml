@@ -1,0 +1,249 @@
+# Defaults for the microwave HA chart. Subchart values are nested under the
+# dependency name (or alias) and passed through unchanged.
+
+image:
+  repository: ghcr.io/rmoriz/microwave-server
+  tag: "0.8.0"
+  pullPolicy: IfNotPresent
+
+replicas: 3
+
+secrets:
+  # generate = helm install/upgrade only (uses lookup); existing = GitOps.
+  mode: generate
+  existingSecrets:
+    pivotal: ""
+    garage: ""
+    velero: ""
+
+pivotal:
+  # inherit follows secrets.mode.
+  mode: inherit
+  pruneOtherKeys: false
+  rotationNonce: ""
+  sync:
+    enabled: false
+    schedule: "*/30 * * * *"
+  jobImage: ""
+
+config:
+  server:
+    workerThreads: 0
+    publicUrl: ""
+    defaultOrgname: ""
+  database:
+    poolSize: 10
+  search:
+    timeoutMs: 30000
+    strictResultAcls: true
+  auth:
+    skewSeconds: 900
+  limits:
+    enabled: true
+  mail: {}
+  otel: {}
+
+extraConfig: ""
+
+microwave:
+  dataDir: /var/lib/microwave
+  configPath: /etc/microwave/microwave.toml
+  hostAliases: []
+  resources: {}
+  podAnnotations: {}
+  nodeSelector: {}
+  tolerations: []
+  affinity: {}
+
+cnpg:
+  enabled: true
+
+postgres:
+  provision: true
+  instances: 3
+  storage:
+    size: 20Gi
+    storageClass: ""
+  resources: {}
+  tls:
+    mode: verify-full
+  backup:
+    enabled: true
+    schedule: "0 2 * * *"
+    retentionPolicy: "30d"
+    addressingStyle: path
+    bucket: cnpg
+    prefix: microwave
+
+upgrade:
+  backupBeforeMigration:
+    enabled: true
+    required: false
+    timeoutSeconds: 900
+
+opensearch:
+  enabled: true
+  clusterName: microwave-opensearch
+  masterService: microwave-opensearch-master
+  replicas: 3
+  singleNode: false
+  persistence:
+    enabled: true
+    size: 20Gi
+    storageClass: ""
+  resources: {}
+  opensearchJavaOpts: "-Xms512M -Xms512M"
+  securityConfig:
+    enabled: false
+  config:
+    opensearch.yml: |
+      plugins.security.disabled: true
+  extraEnvs:
+    - name: DISABLE_SECURITY_PLUGIN
+      value: "true"
+    - name: DISABLE_INSTALL_DEMO_CONFIG
+      value: "true"
+  antiAffinity: soft
+  snapshots:
+    enabled: false
+  podAnnotations:
+    backup.velero.io/backup-volumes-excludes: microwave-opensearch-master
+
+garage:
+  enabled: true
+  fullnameOverride: microwave-garage
+  deployment:
+    kind: StatefulSet
+    replicaCount: 3
+    podManagementPolicy: Parallel
+  garage:
+    replicationFactor: "3"
+    singleNode: false
+    kubernetesSkipCrd: true
+    noClusterRole: true
+  persistence:
+    enabled: true
+    meta:
+      size: 1Gi
+    data:
+      size: 100Gi
+  service:
+    admin:
+      enabled: false
+  environment:
+    - name: GARAGE_ADMIN_TOKEN
+      valueFrom:
+        secretKeyRef:
+          name: microwave-garage-credentials
+          key: sourceAdminToken
+  podAnnotations:
+    backup.velero.io/backup-volumes-excludes: "meta,data"
+
+garageBackup:
+  enabled: true
+  fullnameOverride: microwave-garage-backup
+  deployment:
+    kind: StatefulSet
+    replicaCount: 1
+  garage:
+    replicationFactor: "1"
+    singleNode: true
+    kubernetesSkipCrd: true
+    noClusterRole: true
+  persistence:
+    enabled: true
+    meta:
+      size: 1Gi
+    data:
+      size: 100Gi
+  service:
+    admin:
+      enabled: false
+  environment:
+    - name: GARAGE_ADMIN_TOKEN
+      valueFrom:
+        secretKeyRef:
+          name: microwave-garage-credentials
+          key: backupAdminToken
+  podAnnotations:
+    backup.velero.io/backup-volumes-excludes: "meta,data"
+
+objectStore:
+  bucket: chef-cookbooks
+  pathStyle: true
+  # Layout capacity assigned to each source Garage node (bytes).
+  capacityBytes: 10737418240
+
+external:
+  postgres:
+    enabled: false
+    urlSecret: ""
+  opensearch:
+    enabled: false
+    url: ""
+  objectStore:
+    enabled: false
+    endpoint: ""
+    bucket: ""
+    region: garage
+  # Object-store credentials for external.* are read from this Secret.
+  existingSecret: ""
+
+certManager:
+  enabled: false
+
+caddy:
+  enabled: true
+  replicas: 2
+  image:
+    repository: caddy
+    tag: "2.10-alpine"
+    pullPolicy: IfNotPresent
+  hosts:
+    api: chef.example.com
+    s3: s3.example.com
+  tls:
+    mode: secret
+    secretName: ""
+    email: ""
+  trustedProxyCIDRs: ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"]
+  service:
+    type: LoadBalancer
+    externalTrafficPolicy: Cluster
+    annotations: {}
+  resources: {}
+
+backup:
+  velero:
+    enabled: true
+    schedule: "0 1 * * *"
+    ttl: "720h"
+    bucket: velero
+  sourceGarage:
+    enabled: true
+    schedule: "0 * * * *"
+    image: "rclone/rclone:1.71.0"
+
+velero:
+  enabled: true
+  deployNodeAgent: true
+  snapshotsEnabled: false
+  credentials:
+    useSecret: false
+  configuration:
+    backupStorageLocation:
+      - name: default
+        provider: aws
+        bucket: velero
+        default: true
+        credential:
+          name: microwave-velero-credentials
+          key: cloud
+        config:
+          region: garage
+          s3Url: http://microwave-garage-backup:3900
+          s3ForcePathStyle: "true"
+
+networkPolicy:
+  enabled: true
+  allowProbes: true

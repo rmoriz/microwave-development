@@ -27,6 +27,7 @@ jobs:
       rust: ${{ steps.filter.outputs.rust }}
       homepage: ${{ steps.filter.outputs.homepage }}
       docs: ${{ steps.filter.outputs.docs }}
+      chart: ${{ steps.filter.outputs.chart }}
     steps:
       - uses: actions/checkout@v7
       - uses: dorny/paths-filter@v4
@@ -44,6 +45,9 @@ jobs:
             docs:
               - 'docs/**'
               - 'website/docs/**'
+            chart:
+              - 'charts/**'
+              - 'scripts/test-chart.sh'
 
   fmt:
     needs: changes
@@ -139,6 +143,17 @@ jobs:
         run: |
           bash <(curl -fsSL https://raw.githubusercontent.com/rhysd/actionlint/main/scripts/download-actionlint.bash) 1.7.12
           ./actionlint -ignore 'unexpected key "cache-mode"'
+
+  chart:
+    needs: changes
+    if: needs.changes.outputs.chart == 'true'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v7
+      - uses: azure/setup-helm@v4
+        with:
+          version: v4.3.2
+      - run: ./scripts/test-chart.sh
 
   homepage:
     needs: changes

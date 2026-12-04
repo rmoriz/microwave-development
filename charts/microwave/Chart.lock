@@ -1,0 +1,18 @@
+dependencies:
+- name: cloudnative-pg
+  repository: https://cloudnative-pg.github.io/charts
+  version: 0.29.2
+- name: garage
+  repository: https://garagehq.deuxfleurs.fr/_helm
+  version: 0.10.7
+- name: garage
+  repository: https://garagehq.deuxfleurs.fr/_helm
+  version: 0.10.7
+- name: opensearch
+  repository: https://opensearch-project.github.io/helm-charts/
+  version: 3.11.0
+- name: velero
+  repository: https://vmware-tanzu.github.io/helm-charts
+  version: 12.2.5
+digest: sha256:c621bfc20340fa19d97d503edb73f4da369dd8de6620808e97bfc51ea1d6b235
+generated: "2026-12-04T19:08:19.939712+01:00"

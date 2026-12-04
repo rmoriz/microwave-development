@@ -1,0 +1,29 @@
+apiVersion: v2
+name: microwave
+description: HA Microwave Server with CloudNativePG, OpenSearch, Garage, Caddy and Velero
+type: application
+version: 0.1.0
+appVersion: "0.8.0"
+dependencies:
+  - name: cloudnative-pg
+    alias: cnpg
+    version: 0.29.2
+    repository: https://cloudnative-pg.github.io/charts
+    condition: cnpg.enabled
+  - name: garage
+    version: 0.10.7
+    repository: https://garagehq.deuxfleurs.fr/_helm
+    condition: garage.enabled
+  - name: garage
+    alias: garageBackup
+    version: 0.10.7
+    repository: https://garagehq.deuxfleurs.fr/_helm
+    condition: garageBackup.enabled
+  - name: opensearch
+    version: 3.11.0
+    repository: https://opensearch-project.github.io/helm-charts/
+    condition: opensearch.enabled
+  - name: velero
+    version: 12.2.5
+    repository: https://vmware-tanzu.github.io/helm-charts
+    condition: velero.enabled
