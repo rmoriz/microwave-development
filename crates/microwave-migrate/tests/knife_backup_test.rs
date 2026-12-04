@@ -2244,3 +2244,58 @@ fn imports_policyfile_cookbook_artifacts_with_manifests_and_blobs() {
     }
     assert!(artifact_dir.is_dir());
 }
+
+#[test]
+fn cookbook_artifact_invalid_identifiers_warn_and_are_skipped() {
+    let root = tempfile::tempdir().unwrap();
+    let backup = fixture(root.path(), "bad-artifact");
+    let org_dir = backup.join("organizations/acme-bad-artifact");
+    let artifact = org_dir.join("cookbook_artifacts/app-bad identifier");
+    write_text(&artifact.join("metadata.rb"), METADATA_RB);
+
+    let plan = prepare_knife_backup(&backup).unwrap();
+    assert!(plan.snapshot.cookbook_artifacts.is_empty());
+    assert!(plan
+        .summary
+        .warnings
+        .iter()
+        .any(|warning| warning.contains("invalid identifier")));
+}
+
+#[test]
+fn cookbook_artifact_acls_target_the_artifact_and_reimport_is_stable() {
+    let root = tempfile::tempdir().unwrap();
+    let backup = fixture(root.path(), "artifact-acl");
+    add_artifact_files(&backup, "acme-artifact-acl");
+    let org_dir = backup.join("organizations/acme-artifact-acl");
+    write_json(
+        &org_dir.join("acls/cookbook_artifacts/app.json"),
+        &acl_document(&["alice-artifact-acl", "pivotal-artifact-acl"], &["admins"]),
+    );
+
+    let plan = prepare_knife_backup(&backup).unwrap();
+    let artifact = &plan.snapshot.cookbook_artifacts[0];
+    assert!(plan.acl_targets.contains(&artifact.authz_id));
+
+    let data = tempfile::tempdir().unwrap();
+    let bookshelf = data.path().join("bookshelf");
+    apply_knife_backup_plan_sqlite(data.path(), &plan, &bookshelf, Compression::None).unwrap();
+    let first_checksums = plan.snapshot.cookbook_artifact_version_checksums.len();
+    apply_knife_backup_plan_sqlite(data.path(), &plan, &bookshelf, Compression::None).unwrap();
+
+    let store = SqliteStore::open(&database(data.path())).unwrap();
+    let org = store.find_org("acme-artifact-acl").unwrap().unwrap();
+    let alice = store.find_user("alice-artifact-acl").unwrap().unwrap();
+    let authz = store
+        .find_acl_target(&org.id, "cookbook_artifacts", "app")
+        .unwrap()
+        .unwrap();
+    assert!(store
+        .check_permission(&alice.authz_id, &authz, Permission::Read)
+        .unwrap());
+    let stored = store
+        .find_cookbook_artifact_version(&org.id, "app", ARTIFACT_IDENTIFIER)
+        .unwrap()
+        .unwrap();
+    assert_eq!(stored.checksums.len(), first_checksums);
+}
