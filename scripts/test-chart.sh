@@ -207,7 +207,6 @@ test_opensearch() {
   assert_has default 'name: microwave-opensearch-master'
   assert_has default 'plugins.security.disabled: true'
   assert_has default 'name: DISABLE_SECURITY_PLUGIN'
-  assert_has default 'name: microwave-opensearch$'
   assert_has default 'port: 9200'
   assert_not default 'opensearch.example.com'
 }

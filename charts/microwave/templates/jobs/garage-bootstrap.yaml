@@ -1,6 +1,6 @@
 {{- if and .Values.garage.enabled (not .Values.external.objectStore.enabled) }}
 {{- $source := include "microwave.garageSourceName" . }}
-{{- $hash := printf "%v-%v-%v" .Values.garage.deployment.replicaCount .Values.objectStore.capacityBytes .Values.objectStore.bucket | sha256sum | trunc 8 }}
+{{- $hash := printf "%v-%v-%v-%v" .Values.garage.deployment.replicaCount .Values.objectStore.capacityBytes .Values.objectStore.bucket .Chart.Version | sha256sum | trunc 8 }}
 {{- $pods := list }}
 {{- range $i := until (int .Values.garage.deployment.replicaCount) }}
 {{- $pods = append $pods (printf "%s-%d.%s-headless" $source $i $source) }}
@@ -19,7 +19,7 @@ spec:
   template:
     metadata:
       labels:
-        {{- include "microwave.selectorLabels" . | nindent 8 }}
+        app.kubernetes.io/instance: {{ .Release.Name }}
         app.kubernetes.io/component: garage-bootstrap
     spec:
       restartPolicy: Never

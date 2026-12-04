@@ -16,7 +16,7 @@ spec:
   template:
     metadata:
       labels:
-        {{- include "microwave.selectorLabels" . | nindent 8 }}
+        app.kubernetes.io/instance: {{ .Release.Name }}
         app.kubernetes.io/component: migrate
     spec:
       restartPolicy: Never

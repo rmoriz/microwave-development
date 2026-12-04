@@ -19,7 +19,7 @@ spec:
       template:
         metadata:
           labels:
-            {{- include "microwave.selectorLabels" . | nindent 12 }}
+            app.kubernetes.io/instance: {{ .Release.Name }}
             app.kubernetes.io/component: garage-mirror
         spec:
           restartPolicy: Never

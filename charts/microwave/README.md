@@ -23,24 +23,111 @@ Microwave's multi-replica topology over PostgreSQL is **experimental HA**.
 It has not been load-validated; see `docs/deployment.md` §9 in the repository.
 Prefer vertical capacity plus `pg_dump`/Barman backups where that is acceptable.
 
-## Requirements
+## How it works
+
+The chart separates a stateless request tier from stateful backends.
+
+- **Edge.** Caddy (2 replicas) is the only public component. It terminates TLS
+  (or serves plain HTTP in the local `disabled` mode) and routes two hostnames:
+  the API host to the Microwave Service on 8000, and the S3 host to the Garage
+  S3 API on 3900. It forwards `Host`, `X-Forwarded-Host`, `X-Forwarded-Proto`
+  and `X-Forwarded-For`; `server.trusted_proxies` trusts the proxy range.
+- **Microwave.** Three replicas, no sticky sessions. The server keeps no
+  request state: users, organizations, keys, ACLs, OAuth tokens and sessions
+  live in PostgreSQL; cookbook blobs live in Garage; the search index lives in
+  OpenSearch. Each pod has an `emptyDir` data directory and only shares the
+  `pivotal.pem`/`pivotal.password` Secret. A rolling update uses
+  `maxUnavailable: 0`, and a PDB keeps one replica available for voluntary
+  disruptions.
+- **PostgreSQL.** CloudNativePG runs three instances: one primary, one
+  synchronous standby (`minSyncReplicas: 1`) and one asynchronous standby. The
+  `-rw` Service always points at the primary. `serve --check` and the server
+  apply the embedded schema under an advisory lock, so replicas can start
+  concurrently. WAL archiving and base backups go to the backup Garage through
+  Barman (`s3AddressingStyle: path`, `AWS_REGION=garage`).
+- **OpenSearch.** Three combined master/data/ingest nodes. The security plugin
+  is disabled because the server's `search` configuration has no auth or CA
+  field; OpenSearch is not routed by Caddy and a default-deny NetworkPolicy
+  allows 9200 only from Microwave. The index is derived: `microwave-ctl reindex`
+  rebuilds it from PostgreSQL after a restore.
+- **Garage.** The source cluster has three nodes, one zone per pod, and
+  `replication_factor = 3`. A regular bootstrap Job waits for all nodes, assigns
+  the layout through the v2 admin API, creates the cookbook bucket and imports
+  the S3 keys. The S3 endpoint handed to clients is the public Caddy host,
+  because it appears in presigned `/bookshelf` URLs. A second, single-node Garage
+  receives Velero backups, CNPG backups and the `rclone` mirror of the cookbook
+  bucket.
+- **Pivotal.** The server creates `pivotal` on first start from the mounted
+  Secret. A post-install/post-upgrade/post-rollback Job then verifies the key,
+  adds it if missing, and always re-applies the password, so the Secret wins.
+- **Migrations and backups.** A `pre-upgrade` (and `pre-rollback`) hook runs
+  `microwave-server serve --check` with the new image before the rollout, and
+  optionally triggers a CNPG base backup first. Velero backs up the Kubernetes
+  objects; CNPG owns PostgreSQL PITR; `rclone` mirrors cookbook objects;
+  OpenSearch is rebuilt by reindex.
+
+## Resource requirements
+
+The chart ships requests for every component so pods are `Burstable` rather than
+`BestEffort`. The defaults below are a working starting point, not a capacity
+plan: cookbook count, search volume and request rate decide the real sizing.
+
+| Component | Replicas | CPU request | Memory request | Memory limit | Persistent storage |
+|---|---:|---:|---:|---:|---|
+| Microwave | 3 | 250m | 256Mi | 1Gi | none (`emptyDir`) |
+| PostgreSQL (CNPG) | 3 | 250m | 512Mi | 2Gi | 20Gi each |
+| OpenSearch | 3 | 500m | 1Gi | 2Gi | 20Gi each |
+| Garage source | 3 | 100m | 256Mi | 1Gi | 100Gi data + 1Gi meta each |
+| Garage backup | 1 | 100m | 256Mi | 1Gi | 100Gi data + 1Gi meta |
+| Caddy | 2 | 50m | 64Mi | 256Mi | none |
+| Bootstrap/migration/pivotal Jobs | transient | 100m | 128Mi | 512Mi | none |
+
+Summed over the defaults: **~3.5 vCPU and ~6.4 GiB of requests**, ~19.5 GiB of
+memory limits (overcommitted, not a guarantee), and **~524 GiB of PVCs**.
+The Velero and CloudNativePG operator subcharts default to no requests; budget
+another ~1 vCPU and ~1 GiB for them and for the Kubernetes system pods.
+
+Sizing recommendations:
+
+- **Production HA:** at least **3 worker nodes**, each **4 vCPU / 16 GiB**
+  (12 vCPU / 48 GiB total) and a StorageClass with **~550 GiB** free for the
+  default PVCs. The anti-affinity in the chart is preferred; set a required
+  anti-affinity through the component values if replicas must never share a node.
+  Reduce `postgres.storage.size`, `opensearch.persistence.size`,
+  `garage.persistence.*` and `garagebackup.persistence.*` to fit a smaller
+  volume, or point the object store at external S3.
+- **Single-node demo (Docker Desktop, kind):** **6 vCPU and 10 GiB** with the
+  reduced storage in the local profile below. A 4 vCPU node leaves too little
+  CPU for the third PostgreSQL replica and makes the OpenSearch cluster slow to
+  form. One node is not HA: all replicas share the same failure domain.
+- The defaults allocate ~90 GiB of layout capacity per source Garage node,
+  below the 100 GiB data PVC. Keep `objectStore.capacityBytes` below the data
+  volume; raise it only with the PVC.
+
+## Cluster requirements
 
 - Kubernetes 1.29+ and Helm 3.14+/4.x.
-- Five nodes are recommended (3 server replicas + 3 OpenSearch nodes + 3 Garage
-  nodes spread across at least three nodes; Caddy and the backup Garage can
-  share).
 - A default StorageClass, or explicit `storageClass` values for PostgreSQL,
-  OpenSearch and both Garage instances.
-- A TLS certificate covering both `caddy.hosts.api` and `caddy.hosts.s3`
-  (or cert-manager).
+  OpenSearch and both Garage instances. The hostpath/`local` provisioners work
+  for a demo; use a replicated class in production.
+- A TLS certificate covering both `caddy.hosts.api` and `caddy.hosts.s3`, or
+  cert-manager (`caddy.tls.mode=certManager`).
 - Pods must be able to reach the S3 LoadBalancer address (LB hairpin). Set
   `microwave.hostAliases` if your cloud does not support it.
+- Three or more nodes for real failure tolerance. The chart can schedule on one
+  node, but then a node loss takes the whole stack.
 
 **One release per namespace.** Garage and OpenSearch names are static
 (`microwave-garage`, `microwave-garage-backup`, `microwave-opensearch`) and the
 credential Secrets have fixed names, so two releases in one namespace collide.
 
-## Install
+## Applying the chart
+
+Build the pinned dependencies, then install into a namespace. The install waits
+for the Garage bucket and the pivotal reconcile Job; `--atomic` rolls the
+release back if the readiness checks do not pass.
+
+### Install
 
 ```sh
 helm dependency build charts/microwave
@@ -65,6 +152,65 @@ production set `caddy.tls.mode: secret` (Secret default name
 
 The Garage bucket is created by a regular bootstrap Job. Microwave pods wait
 for it in a `wait-for-object-store` initContainer, so `--wait` works.
+
+### Verify the install
+
+```sh
+kubectl -n microwave get pods
+kubectl -n microwave get cluster microwave-microwave-postgres
+kubectl -n microwave get backupstoragelocation default       # Available
+kubectl -n microwave port-forward svc/microwave-microwave-caddy 8080:80
+curl -H 'Host: chef.example.com' http://127.0.0.1:8080/_status
+```
+
+`/_status` must report `chef_sql`, `bookshelf` and `chef_opensearch` as `pong`.
+With TLS enabled, port-forward 443 and use `https://` with the certificate's
+hostname (or `-k` for the internal CA). The pivotal reconcile Job and both
+Garage bootstrap Jobs must be `Completed`.
+
+### Local profile (Docker Desktop, kind)
+
+The full topology fits on a single node with **6 vCPU and 10 GiB** if storage is
+reduced and the edge uses plain HTTP. The server cannot trust Caddy's internal
+CA for the S3 endpoint, so `caddy.tls.mode=disabled` is the supported local
+mode. The S3 host must be the Caddy Service name, not a public DNS name:
+
+```yaml
+caddy:
+  service: {type: NodePort}
+  hosts:
+    api: localhost
+    s3: mw-microwave-caddy        # <release>-microwave-caddy
+  tls: {mode: disabled}
+postgres:
+  instances: 3
+  storage: {size: 2Gi}
+opensearch:
+  singleNode: false
+  replicas: 3
+  persistence: {size: 2Gi}
+garage:
+  deployment: {replicaCount: 3}
+  garage: {replicationFactor: "3"}
+  persistence:
+    meta: {size: 512Mi}
+    data: {size: 2Gi}
+garagebackup:
+  persistence:
+    meta: {size: 512Mi}
+    data: {size: 2Gi}
+objectStore: {capacityBytes: 1610612736}
+microwave:
+  resources:
+    requests: {cpu: 100m, memory: 128Mi}
+    limits: {memory: 512Mi}
+```
+
+Install with `-f values-dev.yaml`. Access the API with
+`kubectl port-forward -n mw-ha svc/mw-microwave-caddy 8080:80` and
+`curl -H 'Host: localhost' http://127.0.0.1:8080/_status`. A 4 vCPU Docker VM
+is not enough for the full 3/3/3 topology: the third PostgreSQL replica stays
+`Pending` with `Insufficient cpu`.
 
 ### GitOps (Argo CD, Flux)
 
@@ -179,9 +325,12 @@ postgres: {provision: false}
 opensearch: {enabled: false}
 garage: {enabled: false}
 garagebackup: {enabled: false}
-backup: {sourceGarage: {enabled: false}}
-velero: {enabled: false}                         # use an existing Velero
-backup: {velero: {enabled: false}}                # no Velero at all
+backup:
+  sourceGarage: {enabled: false}
+  # Keep this true when an existing Velero with the Velero CRDs is installed;
+  # set it false when there is no Velero at all.
+  velero: {enabled: false}
+velero: {enabled: false}                         # do not install the subchart
 ```
 
 The object-store endpoint appears in presigned URLs handed to `cinc-client`.
