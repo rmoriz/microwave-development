@@ -1905,3 +1905,111 @@ fn admin_reconciliation_failure_restores_admin_flag_and_membership() {
         "failed reconciliation must restore server-admins membership"
     );
 }
+
+fn add_policy_files(backup: &Path, org: &str, alice: &str, pivotal: &str) {
+    let org_dir = backup.join("organizations").join(org);
+    write_json(
+        &org_dir.join("policies/app-1.0.0.json"),
+        &json!({
+            "name": "app",
+            "revision_id": "1.0.0",
+            "run_list": ["recipe[app::default]"],
+            "cookbook_locks": {}
+        }),
+    );
+    write_json(
+        &org_dir.join("policies/app-1.1.0.json"),
+        &json!({
+            "name": "app",
+            "revision_id": "1.1.0",
+            "run_list": ["recipe[app::default]"],
+            "cookbook_locks": {}
+        }),
+    );
+    write_json(
+        &org_dir.join("acls/policies/app.json"),
+        &acl_document(&[alice, pivotal], &["admins", "ops"]),
+    );
+}
+
+#[test]
+fn imports_policies_and_policy_revisions_from_a_knife_backup() {
+    let root = tempfile::tempdir().unwrap();
+    let backup = fixture(root.path(), "policy");
+    add_policy_files(&backup, "acme-policy", "alice-policy", "pivotal-policy");
+
+    let plan = prepare_knife_backup(&backup).unwrap();
+
+    assert_eq!(plan.summary.policies, 1);
+    assert_eq!(plan.summary.policy_revisions, 2);
+    assert_eq!(plan.snapshot.policies.len(), 1);
+    assert_eq!(plan.snapshot.policy_revisions.len(), 2);
+    let policy = &plan.snapshot.policies[0];
+    assert_eq!(policy.name, "app");
+    assert!(plan
+        .snapshot
+        .policy_revisions
+        .iter()
+        .any(|revision| revision.policy_id == policy.id
+            && revision.revision_id == "1.0.0"
+            && revision
+                .serialized_object
+                .as_deref()
+                .unwrap()
+                .contains("app::default")));
+}
+
+#[test]
+fn policy_body_wins_over_the_file_name() {
+    let root = tempfile::tempdir().unwrap();
+    let backup = fixture(root.path(), "policy-mismatch");
+    let org_dir = backup.join("organizations/acme-policy-mismatch");
+    write_json(
+        &org_dir.join("policies/app-9.9.9.json"),
+        &json!({
+            "name": "app",
+            "revision_id": "1.0.0",
+            "run_list": [],
+            "cookbook_locks": {}
+        }),
+    );
+
+    let plan = prepare_knife_backup(&backup).unwrap();
+    assert_eq!(plan.snapshot.policy_revisions.len(), 1);
+    assert_eq!(plan.snapshot.policy_revisions[0].revision_id, "1.0.0");
+    assert!(plan
+        .summary
+        .warnings
+        .iter()
+        .any(|warning| warning.contains("disagrees with its body")));
+}
+
+#[test]
+fn malformed_policy_file_warns_and_skips() {
+    let root = tempfile::tempdir().unwrap();
+    let backup = fixture(root.path(), "policy-broken");
+    let org_dir = backup.join("organizations/acme-policy-broken");
+    write_text(&org_dir.join("policies/broken.json"), "{not json");
+
+    let plan = prepare_knife_backup(&backup).unwrap();
+    assert!(plan.snapshot.policies.is_empty());
+    assert!(plan
+        .summary
+        .warnings
+        .iter()
+        .any(|warning| warning.contains("skipping policy")));
+}
+
+#[test]
+fn missing_policy_directories_are_silent() {
+    let root = tempfile::tempdir().unwrap();
+    let backup = fixture(root.path(), "no-policies");
+
+    let plan = prepare_knife_backup(&backup).unwrap();
+    assert!(plan.snapshot.policies.is_empty());
+    assert!(!plan
+        .summary
+        .warnings
+        .iter()
+        .any(|warning| warning.to_lowercase().contains("polic")));
+}
