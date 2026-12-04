@@ -139,14 +139,13 @@ users present in the global user crawl.
   trust anchors for this crawl;
 - `insecure: bool` — disable certificate-chain and hostname verification.
 
-`Fetcher::new` takes a small `TlsOptions` value. The fetcher names ureq's
-`RootCerts::PlatformVerifier` explicitly, so a normal private CA installed in
-the system trust store verifies as before; strict verification remains the
-default. `--ca-file` replaces the platform roots for this crawl, reads and
-parses the bundle eagerly; an unreadable file, malformed PEM, or a bundle with
-no certificate fails before the first request with a message naming the path.
-A CA:TRUE leaf still fails with `--ca-file` because webpki rejects it as an end
-entity; `--insecure` is the documented escape hatch for that legacy shape.
+`Fetcher::new` takes a small `TlsOptions` value. The fetcher keeps ureq's
+bundled WebPki roots as the default, so strict verification is unchanged;
+`--ca-file` replaces those roots for this crawl and is read and parsed eagerly.
+An unreadable file, malformed PEM, or a bundle with no certificate fails before
+the first request with a message naming the path. A CA:TRUE leaf still fails
+with `--ca-file` because webpki rejects it as an end entity; `--insecure` is
+the documented escape hatch for that legacy shape.
 
 The CLI exposes `--ca-file PATH` and `--insecure`, mutually exclusive. The
 default is strict. `--insecure` prints one warning line to stderr before the

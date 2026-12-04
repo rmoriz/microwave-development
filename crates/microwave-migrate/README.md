@@ -709,13 +709,13 @@ path, body hash, user id, timestamp, and API version required by Chef's
 signature protocol. Relative blob URLs use that signature; absolute presigned
 bookshelf/S3 URLs are fetched directly without adding Chef auth headers.
 
-TLS verification is strict and uses the platform trust store by default, so a
-private CA installed system-wide keeps working. `--ca-file PATH` replaces the
-platform roots with a PEM bundle for this crawl; non-certificate PEM blocks are
-ignored and a bundle without a certificate fails before the first request.
-`--insecure` disables verification and prints a warning. A leaf certificate
-with `basicConstraints: CA:TRUE` needs `--insecure`: webpki rejects it as an
-end-entity certificate, and no trust bundle changes that.
+TLS verification is strict and uses ureq's bundled WebPki roots by default.
+`--ca-file PATH` replaces those roots with a PEM bundle for this crawl;
+non-certificate PEM blocks are ignored and a bundle without a certificate
+fails before the first request. `--insecure` disables verification and prints
+a warning. A leaf certificate with `basicConstraints: CA:TRUE` needs
+`--insecure`: webpki rejects it as an end-entity certificate, and no trust
+bundle changes that.
 
 ### What is crawled
 

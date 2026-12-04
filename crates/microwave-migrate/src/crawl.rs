@@ -96,9 +96,7 @@ impl Fetcher {
             config = config.proxy(Some(proxy));
         }
 
-        let mut tls_config = ureq::tls::TlsConfig::builder()
-            // Keep a private CA installed in the platform store working.
-            .root_certs(ureq::tls::RootCerts::PlatformVerifier);
+        let mut tls_config = ureq::tls::TlsConfig::builder();
         if tls.insecure {
             tls_config = tls_config.disable_verification(true);
         } else if let Some(path) = tls.ca_file {

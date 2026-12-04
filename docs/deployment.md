@@ -1979,8 +1979,14 @@ remote OpenSearch/Elasticsearch documents stay missing until
 
 ### Combining both paths
 
-The two paths overlap in only one direction, so a crawl plus a knife backup gets
-closer to complete than either alone — but the order is fixed:
+The two paths overlap in only one direction, so a crawl plus a knife backup
+would get closer to complete than either alone. **They cannot currently be
+combined in one store:** `from-api` and `import-knife-backup` derive different
+ids for the same default containers and groups, and the target keys those rows
+by `(organization, name)`, so the second import fails on them. Use one path per
+target until name-based reconciliation lands.
+
+The intended order, once that is fixed, is:
 
 1. Run `microwave-migrate from-api` (optionally `--bookshelf-dir`) and import the
    crawl. Policies, policy groups and their ACLs exist only here.
