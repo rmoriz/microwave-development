@@ -10,7 +10,7 @@
 //! deleted; only `incoming` is changed.
 
 use microwave_store::{NamedObjectRow, StoreSnapshot};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 /// Counts from a merge, used by tests and diagnostics.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -37,6 +37,12 @@ struct Index {
     policies: HashMap<(String, String), (String, String)>,
     policy_groups: HashMap<(String, String), (String, String)>,
     cookbook_artifacts: HashMap<(String, String), (i64, String)>,
+    cookbook_versions: HashMap<(String, String, i64, i64, i64), String>,
+    artifact_versions: HashMap<(String, String, String), i64>,
+    policy_revisions: HashMap<(String, String, String), String>,
+    data_bag_items: HashMap<(String, String, String), String>,
+    policy_associations: HashMap<(String, String, String), String>,
+    invites: HashMap<(String, String), String>,
 }
 
 impl Index {
@@ -107,6 +113,77 @@ impl Index {
                 (row.id, row.authz_id.clone()),
             );
         }
+
+        let cookbook_names: HashMap<i64, String> = existing
+            .cookbooks
+            .iter()
+            .map(|row| (row.id, row.name.clone()))
+            .collect();
+        for row in &existing.cookbook_versions {
+            if let Some(name) = cookbook_names.get(&row.cookbook_id) {
+                index.cookbook_versions.insert(
+                    (
+                        row.org_id.clone(),
+                        name.clone(),
+                        row.major,
+                        row.minor,
+                        row.patch,
+                    ),
+                    row.id.clone(),
+                );
+            }
+        }
+        let artifact_names: HashMap<i64, String> = existing
+            .cookbook_artifacts
+            .iter()
+            .map(|row| (row.id, row.name.clone()))
+            .collect();
+        for row in &existing.cookbook_artifact_versions {
+            if let Some(name) = artifact_names.get(&row.cookbook_artifact_id) {
+                index.artifact_versions.insert(
+                    (row.org_id.clone(), name.clone(), row.identifier.clone()),
+                    row.id,
+                );
+            }
+        }
+        let policy_names: HashMap<String, String> = existing
+            .policies
+            .iter()
+            .map(|row| (row.id.clone(), row.name.clone()))
+            .collect();
+        for row in &existing.policy_revisions {
+            if let Some(name) = policy_names.get(&row.policy_id) {
+                index.policy_revisions.insert(
+                    (row.org_id.clone(), name.clone(), row.revision_id.clone()),
+                    row.id.clone(),
+                );
+            }
+        }
+        for row in &existing.data_bag_items {
+            index.data_bag_items.insert(
+                (
+                    row.org_id.clone(),
+                    row.data_bag_name.clone(),
+                    row.item_name.clone(),
+                ),
+                row.id.clone(),
+            );
+        }
+        for row in &existing.policy_group_revision_associations {
+            index.policy_associations.insert(
+                (
+                    row.org_id.clone(),
+                    row.policy_group_name.clone(),
+                    row.policy_revision_name.clone(),
+                ),
+                row.id.clone(),
+            );
+        }
+        for row in &existing.org_user_invites {
+            index
+                .invites
+                .insert((row.org_id.clone(), row.user_id.clone()), row.id.clone());
+        }
         index
     }
 }
@@ -139,6 +216,16 @@ impl Replacements {
     fn map_authz(&self, value: &mut String) {
         if let Some(replacement) = self.authz.get(value) {
             *value = replacement.clone();
+        }
+    }
+
+    fn map_i64(&self, value: &mut i64) {
+        if let Some(replacement) = self
+            .ids
+            .get(&value.to_string())
+            .and_then(|replacement| replacement.parse::<i64>().ok())
+        {
+            *value = replacement;
         }
     }
 }
@@ -277,6 +364,104 @@ pub fn merge_snapshot_into(existing: &StoreSnapshot, incoming: &mut StoreSnapsho
     for invite in &mut incoming.org_user_invites {
         replacements.map_id(&mut invite.user_id);
     }
+
+    let incoming_artifact_names: HashMap<i64, String> = incoming
+        .cookbook_artifacts
+        .iter()
+        .map(|row| (row.id, row.name.clone()))
+        .collect();
+    for row in &mut incoming.cookbook_versions {
+        replacements.map_i64(&mut row.cookbook_id);
+        if let Some(id) = index.cookbook_versions.get(&(
+            row.org_id.clone(),
+            row.name.clone(),
+            row.major,
+            row.minor,
+            row.patch,
+        )) {
+            replacements.remember_id(&row.id, id);
+            row.id = id.clone();
+            summary.reused_children += 1;
+        }
+    }
+    for link in &mut incoming.cookbook_version_checksums {
+        replacements.map_id(&mut link.cookbook_version_id);
+    }
+    let mut seen_cookbook_links = HashSet::new();
+    incoming.cookbook_version_checksums.retain(|link| {
+        seen_cookbook_links.insert((link.cookbook_version_id.clone(), link.checksum.clone()))
+    });
+    for row in &mut incoming.policy_revisions {
+        replacements.map_id(&mut row.policy_id);
+        if let Some(id) = index.policy_revisions.get(&(
+            row.org_id.clone(),
+            row.name.clone(),
+            row.revision_id.clone(),
+        )) {
+            replacements.remember_id(&row.id, id);
+            row.id = id.clone();
+            summary.reused_children += 1;
+        }
+    }
+    for row in &mut incoming.policy_group_revision_associations {
+        replacements.map_id(&mut row.policy_revision_id);
+        replacements.map_authz(&mut row.policy_group_authz_id);
+        if let Some(id) = index.policy_associations.get(&(
+            row.org_id.clone(),
+            row.policy_group_name.clone(),
+            row.policy_revision_name.clone(),
+        )) {
+            replacements.remember_id(&row.id, id);
+            row.id = id.clone();
+            summary.reused_children += 1;
+        }
+    }
+    for row in &mut incoming.cookbook_artifact_versions {
+        replacements.map_i64(&mut row.cookbook_artifact_id);
+        if let Some(name) = incoming_artifact_names.get(&row.cookbook_artifact_id) {
+            if let Some(id) = index.artifact_versions.get(&(
+                row.org_id.clone(),
+                name.clone(),
+                row.identifier.clone(),
+            )) {
+                replacements.remember_id(&row.id.to_string(), &id.to_string());
+                row.id = *id;
+                summary.reused_children += 1;
+            }
+        }
+    }
+    for link in &mut incoming.cookbook_artifact_version_checksums {
+        replacements.map_i64(&mut link.cookbook_artifact_version_id);
+    }
+    let mut seen_artifact_links = HashSet::new();
+    incoming.cookbook_artifact_version_checksums.retain(|link| {
+        seen_artifact_links.insert((
+            link.cookbook_artifact_version_id.to_string(),
+            link.checksum.clone(),
+        ))
+    });
+    for row in &mut incoming.data_bag_items {
+        if let Some(id) = index.data_bag_items.get(&(
+            row.org_id.clone(),
+            row.data_bag_name.clone(),
+            row.item_name.clone(),
+        )) {
+            replacements.remember_id(&row.id, id);
+            row.id = id.clone();
+            summary.reused_children += 1;
+        }
+    }
+    for invite in &mut incoming.org_user_invites {
+        if let Some(id) = index
+            .invites
+            .get(&(invite.org_id.clone(), invite.user_id.clone()))
+        {
+            replacements.remember_id(&invite.id, id);
+            invite.id = id.clone();
+            summary.reused_children += 1;
+        }
+    }
+
     incoming
         .authz_entities
         .retain(|entity| !replacements.authz.contains_key(&entity.authz_id));
