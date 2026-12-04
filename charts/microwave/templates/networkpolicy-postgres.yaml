@@ -1,0 +1,42 @@
+{{- if and .Values.postgres.provision (not .Values.external.postgres.enabled) .Values.networkPolicy.enabled }}
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "microwave.postgresName" . }}
+  labels:
+    {{- include "microwave.labels" . | nindent 4 }}
+    app.kubernetes.io/component: postgres
+spec:
+  podSelector:
+    matchLabels:
+      cnpg.io/cluster: {{ include "microwave.postgresName" . }}
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: microwave
+              app.kubernetes.io/instance: {{ .Release.Name }}
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/component: pivotal
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/component: migrate
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/component: garage-mirror
+      ports:
+        - protocol: TCP
+          port: 5432
+    - from:
+        - podSelector:
+            matchLabels:
+              cnpg.io/cluster: {{ include "microwave.postgresName" . }}
+      ports:
+        - protocol: TCP
+          port: 5432
+        - protocol: TCP
+          port: 8000
+{{- end }}

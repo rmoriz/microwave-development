@@ -48,7 +48,8 @@ spec:
                 "$API/apis/postgresql.cnpg.io/v1/namespaces/$POD_NAMESPACE/backups")"
               case "$CODE" in 200|201|409) ;; *) echo "backup create returned $CODE" >&2 ;; esac
               i=0
-              while [ "$i" -lt 120 ]; do
+              LIMIT=$(( ${TIMEOUT_SECONDS:-900} / 5 ))
+              while [ "$i" -lt "$LIMIT" ]; do
                 CODE="$(curl -sk -o /tmp/backup.json -w '%{http_code}' \
                   -H "Authorization: Bearer $TOKEN" \
                   "$API/apis/postgresql.cnpg.io/v1/namespaces/$POD_NAMESPACE/backups/$NAME")"
@@ -74,6 +75,8 @@ spec:
                   fieldPath: metadata.namespace
             - name: REQUIRED
               value: {{ .Values.upgrade.backupBeforeMigration.required | quote }}
+            - name: TIMEOUT_SECONDS
+              value: {{ .Values.upgrade.backupBeforeMigration.timeoutSeconds | quote }}
           securityContext:
             allowPrivilegeEscalation: false
             capabilities:
@@ -133,6 +136,9 @@ spec:
           secret:
             secretName: {{ include "microwave.pivotalSecretName" . }}
             defaultMode: 0440
+            # Rotation deletes the Secret before the upgrade; the hook must not
+            # deadlock on it.
+            optional: true
         {{- if and (not .Values.external.postgres.enabled) (eq .Values.postgres.tls.mode "verify-full") }}
         - name: postgres-ca
           secret:

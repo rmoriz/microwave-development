@@ -41,10 +41,13 @@ test_microwave() {
   assert_has default 'pivotal.pem:'
   assert_has default 'pivotal.password:'
   assert_has default 'kind: PodDisruptionBudget'
-  assert_has default 'minAvailable: 2'
+  assert_has default 'maxUnavailable: 1'
   assert_has mw 'initContainers:'
   assert_has mw 'name: wait-for-object-store'
   assert_has mw 'livenessProbe:'
+  assert_has mw 'chef_sql'
+  assert_has mw 'bookshelf'
+  assert_has mw '-ge 90'
   assert_has mw 'exec:'
   assert_has mw '/version'
   assert_has mw 'readinessProbe:'
@@ -80,6 +83,8 @@ test_pivotal_reconcile() {  render default
   assert_has pscript 'list-user-keys'
   assert_has pscript 'openssl'
   assert_has pscript 'microwave-pivotal'
+  assert_has pscript '--admin'
+  assert_has pscript 'delete-user-key pivotal microwave-pivotal'
   assert_not default 'name: test-microwave-pivotal-sync'
   render sync --set pivotal.sync.enabled=true
   assert_has sync 'kind: CronJob'
@@ -99,9 +104,10 @@ test_caddy() {
   assert_has caddycfg 'reverse_proxy microwave-garage:3900'
   assert_has caddycfg 'X-Forwarded-Proto'
   assert_has caddycfg 'X-Forwarded-Host'
+  assert_has caddycfg 'tls internal'
   assert_has caddysvc 'type: LoadBalancer'
   assert_has caddysvc 'externalTrafficPolicy: Cluster'
-  assert_has caddypdb 'minAvailable: 1'
+  assert_has caddypdb 'maxUnavailable: 1'
 }
 
 test_postgres() {
@@ -116,6 +122,8 @@ test_postgres() {
   assert_has pg 's3://cnpg/microwave'
   assert_has pg 'microwave-garage-backup:3900'
   assert_has pg 'enablePodAntiAffinity: true'
+  assert_has pg 'minSyncReplicas: 1'
+  assert_has default 'port: 5432'
   assert_has pg 'backup.velero.io/backup-volumes-excludes: pgdata'
   assert_has pgsched 'kind: ScheduledBackup'
   assert_has pgsched 'schedule: "0 2'
@@ -140,6 +148,11 @@ test_garage() {
   assert_has default 'key: sourceAdminToken'
   assert_has default 'key: backupAdminToken'
   assert_has default 'skip_crd = true'
+  assert_has default 'name: microwave-garage-rpc'
+  assert_has default 'name: microwave-garage-backup-rpc'
+  assert_has default 'dxflrs/garage:v2.6.0'
+  assert_has default 'app.kubernetes.io/name: garageBackup'
+  assert_has default 'name: microwave-garage-pdb'
 }
 
 test_garage_bootstrap() {
@@ -190,6 +203,7 @@ test_migrate() {
   assert_has mig 'serve'
   assert_has mig '--check'
   assert_has mig 'test-microwave-migrate-config-1'
+  assert_has mig 'optional: true'
   assert_not mig 'name: test-microwave-config'
   assert_has rbac 'postgresql.cnpg.io'
   assert_has rbac 'resources: \["backups"\]'
@@ -229,11 +243,15 @@ test_matrix() {
     --set opensearch.enabled=false \
     --set external.opensearch.enabled=true \
     --set external.opensearch.url=http://search.example:9200 \
-    --set velero.enabled=false
+    --set velero.enabled=false \
+    --set backup.velero.enabled=false
   assert_not ext 'reverse_proxy microwave-garage:3900'
   assert_not ext 'name: microwave-garage$'
   assert_has ext 'name: s3-creds'
   assert_has ext 'https://s3.example.com'
+  assert_not ext 'kind: Schedule$'
+  assert_not ext 'kind: CronJob'
+  assert_not ext 'name: test-microwave-postgres-backup'
 
   render nonet --set networkPolicy.enabled=false
   assert_not nonet 'kind: NetworkPolicy'
@@ -245,7 +263,26 @@ test_matrix() {
   assert_has sync 'kind: CronJob'
 }
 
+test_no_duplicate_resources() {
+  render default
+  local dir
+  dir="$(mktemp -d)"
+  awk -v dir="$dir" '/^---$/{n++; next} {print > (dir "/doc" n)}' "$WORK/default.yaml"
+  for f in "$dir"/doc*; do
+    kind="$(sed -n 's/^kind: //p' "$f" | head -1)"
+    name="$(sed -n 's/^  name: //p' "$f" | head -1)"
+    if [ -n "$kind" ] && [ -n "$name" ]; then
+      printf '%s|%s|%s\n' "$kind" "$name" "$(cksum < "$f")"
+    fi
+  done | sort -u | cut -d'|' -f1,2 | sort | uniq -d >"$dir/dups"
+  if [ -s "$dir/dups" ]; then
+    fail "duplicate resources: $(tr '\n' ' ' <"$dir/dups")"
+  fi
+  rm -rf "$dir"
+}
+
 main() {
+  python3 -m unittest scripts/tests/test_garage_bootstrap.py
   helm dependency build "$CHART" >/dev/null
   helm lint --strict "$CHART"
   for t in $(declare -F | awk '{print $3}' | grep '^test_'); do

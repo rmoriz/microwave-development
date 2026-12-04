@@ -7,7 +7,7 @@ metadata:
     {{- include "microwave.labels" . | nindent 4 }}
     app.kubernetes.io/name: caddy
 spec:
-  minAvailable: 1
+  maxUnavailable: 1
   selector:
     matchLabels:
       app.kubernetes.io/name: caddy

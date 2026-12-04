@@ -1,13 +1,15 @@
 {{- if .Values.garageBackup.enabled }}
 {{- $backup := include "microwave.garageBackupName" . }}
+{{- $hash := printf "%v-%v-%v" .Values.backup.velero.bucket .Values.postgres.backup.bucket .Values.objectStore.bucket | sha256sum | trunc 8 }}
 apiVersion: batch/v1
 kind: Job
 metadata:
-  name: {{ include "microwave.fullname" . }}-garage-backup-bootstrap
+  name: {{ include "microwave.fullname" . }}-garage-backup-bootstrap-{{ $hash }}
   labels:
     {{- include "microwave.labels" . | nindent 4 }}
     app.kubernetes.io/component: garage-backup-bootstrap
 spec:
+  ttlSecondsAfterFinished: 86400
   backoffLimit: 6
   activeDeadlineSeconds: 900
   template:
@@ -34,8 +36,6 @@ spec:
                   key: backupAdminToken
             - name: PODS
               value: "{{ $backup }}-0.{{ $backup }}-headless"
-            - name: EXPECTED_NODES
-              value: "1"
             - name: LAYOUT
               value: "false"
             - name: VELERO_ACCESS

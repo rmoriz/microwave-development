@@ -8,6 +8,11 @@ metadata:
     app.kubernetes.io/component: postgres
 spec:
   instances: {{ .Values.postgres.instances }}
+  {{- if gt (int .Values.postgres.instances) 1 }}
+  minSyncReplicas: {{ .Values.postgres.sync.minSyncReplicas }}
+  maxSyncReplicas: {{ .Values.postgres.sync.maxSyncReplicas }}
+  failoverDelay: {{ .Values.postgres.sync.failoverDelay }}
+  {{- end }}
   storage:
     size: {{ .Values.postgres.storage.size }}
     {{- with .Values.postgres.storage.storageClass }}
@@ -33,7 +38,7 @@ spec:
   inheritedMetadata:
     annotations:
       backup.velero.io/backup-volumes-excludes: pgdata
-  {{- if .Values.postgres.backup.enabled }}
+  {{- if and .Values.postgres.backup.enabled .Values.garageBackup.enabled }}
   backup:
     retentionPolicy: {{ .Values.postgres.backup.retentionPolicy | quote }}
     barmanObjectStore:

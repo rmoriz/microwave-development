@@ -1,5 +1,6 @@
 {{- if and .Values.garage.enabled (not .Values.external.objectStore.enabled) }}
 {{- $source := include "microwave.garageSourceName" . }}
+{{- $hash := printf "%v-%v-%v" .Values.garage.deployment.replicaCount .Values.objectStore.capacityBytes .Values.objectStore.bucket | sha256sum | trunc 8 }}
 {{- $pods := list }}
 {{- range $i := until (int .Values.garage.deployment.replicaCount) }}
 {{- $pods = append $pods (printf "%s-%d.%s-headless" $source $i $source) }}
@@ -7,11 +8,12 @@
 apiVersion: batch/v1
 kind: Job
 metadata:
-  name: {{ include "microwave.fullname" . }}-garage-bootstrap
+  name: {{ include "microwave.fullname" . }}-garage-bootstrap-{{ $hash }}
   labels:
     {{- include "microwave.labels" . | nindent 4 }}
     app.kubernetes.io/component: garage-bootstrap
 spec:
+  ttlSecondsAfterFinished: 86400
   backoffLimit: 6
   activeDeadlineSeconds: 900
   template:
@@ -38,8 +40,6 @@ spec:
                   key: sourceAdminToken
             - name: PODS
               value: {{ join " " $pods | quote }}
-            - name: EXPECTED_NODES
-              value: {{ .Values.garage.deployment.replicaCount | quote }}
             - name: LAYOUT
               value: "true"
             - name: ZONE_PREFIX

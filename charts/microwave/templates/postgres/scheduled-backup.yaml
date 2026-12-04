@@ -1,4 +1,4 @@
-{{- if and .Values.postgres.provision (not .Values.external.postgres.enabled) .Values.postgres.backup.enabled }}
+{{- if and .Values.postgres.provision (not .Values.external.postgres.enabled) .Values.postgres.backup.enabled .Values.garageBackup.enabled }}
 apiVersion: postgresql.cnpg.io/v1
 kind: ScheduledBackup
 metadata:

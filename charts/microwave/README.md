@@ -45,6 +45,7 @@ credential Secrets have fixed names, so two releases in one namespace collide.
 ```sh
 helm dependency build charts/microwave
 helm install microwave charts/microwave -n microwave --create-namespace \
+  --set caddy.tls.mode=secret \
   --set caddy.hosts.api=chef.example.com \
   --set caddy.hosts.s3=s3.example.com \
   --set caddy.tls.secretName=chef-example-tls \
@@ -71,6 +72,8 @@ The fixed names and keys:
 |---|---|
 | `microwave-pivotal` | `pivotal.pem` (private key, PKCS#1 or PKCS#8), `pivotal.password` |
 | `microwave-garage-credentials` | `sourceAdminToken`, `backupAdminToken`, `appAccessKey`, `appSecretKey`, `cnpgAccessKey`, `cnpgSecretKey`, `veleroAccessKey`, `veleroSecretKey`, `veleroCloud`, `rcloneSourceAccessKey`, `rcloneSourceSecretKey`, `rcloneDestAccessKey`, `rcloneDestSecretKey` |
+| `microwave-garage-rpc` | `rpcSecret` (64 hex chars) |
+| `microwave-garage-backup-rpc` | `rpcSecret` (64 hex chars) |
 
 `veleroCloud` is a Velero credentials file:
 
@@ -89,7 +92,7 @@ permissions; the keys are not generated inside Garage.
 Every `helm upgrade` runs a `pre-upgrade` hook Job with the **new** image:
 
 ```
-microwave-server serve --check --config /etc/microwave/migrate-<revision>.toml
+microwave-server serve --check --config /etc/microwave/microwave.toml
 ```
 
 It applies the embedded schema while the old pods still serve
@@ -171,7 +174,8 @@ opensearch: {enabled: false}
 garage: {enabled: false}
 garageBackup: {enabled: false}
 backup: {sourceGarage: {enabled: false}}
-velero: {enabled: false}                         # if Velero is already installed
+velero: {enabled: false}                         # use an existing Velero
+backup: {velero: {enabled: false}}                # no Velero at all
 ```
 
 The object-store endpoint appears in presigned URLs handed to `cinc-client`.
@@ -182,12 +186,20 @@ It must be reachable from the nodes and must match the certificate SAN.
 - **OpenSearch security is disabled.** The server's `search` config has no
   auth or CA field. OpenSearch is not routed by Caddy and a default-deny
   NetworkPolicy allows 9200 only from Microwave. Do not expose it.
+- **Readiness ignores OpenSearch.** Readiness requires PostgreSQL and the
+  object store; a search outage degrades search but does not remove all
+  replicas from the Service. Liveness is `/version`.
 - **S3 hairpin.** Server-side S3 calls go through the public S3 hostname, the
   same name presigned URLs use. Default `externalTrafficPolicy: Cluster`;
   `microwave.hostAliases` maps the host to the Caddy Service IP when hairpin
   is unavailable.
 - **Static names** mean one release per namespace, and existing-mode Secrets
   must use the names above.
+- The source Garage runs with the subchart's **cluster-scoped** `garagenodes`
+  Role (no CRD write; the CRD comes from `crds/`). The backup Garage reuses the
+  source ServiceAccount.
+- **RPC secrets** (`microwave-garage-rpc`, `microwave-garage-backup-rpc`) are
+  parent-owned; rotating one requires restarting that Garage instance.
 - **`helm uninstall` leaves CRDs behind**: `garagenodes.deuxfleurs.fr`,
   `clusters.postgresql.cnpg.io`, the Velero CRDs and the CNPG operator CRDs.
   Remove them explicitly if you mean to remove the operators.

@@ -12,7 +12,9 @@ metadata:
   {{- end }}
 spec:
   type: {{ .Values.caddy.service.type }}
+  {{- if ne .Values.caddy.service.type "ClusterIP" }}
   externalTrafficPolicy: {{ .Values.caddy.service.externalTrafficPolicy }}
+  {{- end }}
   selector:
     app.kubernetes.io/name: caddy
     app.kubernetes.io/instance: {{ .Release.Name }}

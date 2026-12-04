@@ -1,4 +1,4 @@
-{{- if .Values.backup.sourceGarage.enabled }}
+{{- if and .Values.backup.sourceGarage.enabled .Values.garage.enabled .Values.garageBackup.enabled }}
 apiVersion: batch/v1
 kind: CronJob
 metadata:

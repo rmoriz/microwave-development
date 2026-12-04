@@ -175,15 +175,13 @@ chart dependencies.
   reachable only from Caddy (NetworkPolicy), so the default does not expose
   header spoofing to the internet, and operators can narrow it.
   `server.public_url` is set to `https://<caddy.hosts.api>` unless overridden.
-- Probes: **liveness is a TCP probe on 8000**, never `/_status`, so a database
-  or search outage cannot crashloop the whole Deployment. **Readiness is
-  `GET /_status`**, which returns 500 as soon as a dependency probe fails
-  (`crates/microwave-api/src/lib.rs:205–229`) and therefore reflects real
-  serving ability. Startup: `GET /_status` with a generous budget
-  (`failureThreshold: 40`, `periodSeconds: 3`) so a first start can wait for
-  CloudNativePG and Garage. A backend outage marks every replica not-ready;
-  that is intentional, because a Chef API without its metadata store cannot
-  serve requests.
+- Probes: **liveness is an exec probe on `/version`**, never `/_status`, so a
+  database or search outage cannot crashloop the whole Deployment. **Readiness
+  and startup are exec probes that parse `/_status` and require
+  `chef_sql` and `bookshelf` to be `pong`**, ignoring `chef_index`: PostgreSQL
+  and the object store are required to serve, while OpenSearch is a derived
+  index that can be rebuilt. A search outage degrades search but does not mark
+  every replica not-ready.
 - Resources, nodeSelector, tolerations, `priorityClassName` exposed as values.
 
 ### Credential policy
@@ -196,9 +194,10 @@ the stack silently.
 - **generate (default):** each Secret is rendered only when absent, using
   `lookup` plus `randAlphaNum`/`genPrivateKey`, and stays stable across
   `helm upgrade`.
-- **existing:** the chart renders no credential Secret and reads
-  `existingSecrets.{pivotal,garage,garageBackup,velero,database}`. GitOps always
-  uses this mode. Missing names fail render.
+- **existing:** the chart renders no credential Secret. Create
+  `microwave-pivotal` and `microwave-garage-credentials` yourself with the keys
+  listed in the README. The names are fixed because the Garage subchart values
+  cannot be templated; GitOps always uses this mode.
 - **PostgreSQL is not chart-owned.** CloudNativePG creates and manages
   `<cluster>-app`; the chart consumes that Secret. No database password is ever
   generated or stored by the chart.
@@ -444,6 +443,13 @@ lists them.
   supports `environment`, so `GARAGE_ADMIN_TOKEN` comes from
   `valueFrom.secretKeyRef` on the chart's credentials Secret. The admin Service
   stays internal; the bootstrap Job talks to `<pod>.<fullname>-headless:3903`.
+- The subcharts' RBAC uses static names, so the source instance runs with the
+  chart's ClusterRole (GarageNode CRs cluster-wide; no CRD write because
+  `kubernetesSkipCrd: true`) and the backup reuses the source ServiceAccount
+  with a namespaced Role. The parent chart does not duplicate that RBAC.
+- The RPC secrets are parent-owned (`microwave-garage-rpc`,
+  `microwave-garage-backup-rpc`) because the subchart would regenerate them on
+  every `helm template`; both instances set `existingRpcSecret`.
 - Layout and bucket bootstrap is a **regular Job, not a hook**, with its own
   retry loop. A `post-install` hook cannot seed the bucket before the pods are
   ready, and `helm install --wait` waits for readiness first: the Microwave pods
@@ -514,7 +520,8 @@ lists them.
   - `{$API_HOST}` → `reverse_proxy microwave:8000` with
     `header_up X-Forwarded-Host {host}`, `X-Forwarded-Proto {scheme}`,
     `X-Forwarded-For {remote_host}`, and `Host` preserved.
-  - `{$S3_HOST}` → `reverse_proxy garage:3900`.
+  - `{$S3_HOST}` → `reverse_proxy garage:3900`, only when the bundled source
+    Garage is enabled (an external object store is not proxied).
   - `encode`, request-body limits, and access logs to stdout.
 - TLS: `caddy.tls.mode: secret` (default) mounts an existing TLS Secret for both
   hostnames; `caddy.tls.mode: certManager` renders an optional
@@ -538,7 +545,8 @@ lists them.
   dependency on a CSI snapshot class). `features: EnableCSI` is a values opt-in.
 - BackupStorageLocation: `s3` provider, `bucket: velero`,
   `config.s3Url: http://garage-backup:3900`, `s3ForcePathStyle: "true"`,
-  `region: garage`, credentials Secret rendered from values or adopted.
+  `region: garage`, credential `microwave-garage-credentials` key
+  `veleroCloud` (the same key pair the backup bootstrap Job imports).
 - `Schedule`: `backup.velero.schedule` (default `0 1 * * *`), TTL from values,
   `includedNamespaces: [<release namespace>]`, `excludedResources` for the
   CNPG/OpenSearch/Garage PVCs is **not** enough (Velero excludes volumes by pod
@@ -588,7 +596,6 @@ image: {repository, tag, pullPolicy}
 replicas: 3
 secrets:
   mode: generate|existing        # generate is helm-install only (lookup)
-  existingSecrets: {pivotal, garage, garageBackup, velero, database}
 config:                          # typed; curated TOML renderer
   server: {workerThreads, publicUrl, defaultOrgname}
   database: {poolSize}
@@ -679,7 +686,6 @@ charts/microwave/
     role-cnpg-backup.yaml       # only for the pre-migration Backup gate
     secret-pivotal.yaml
     secret-garage-credentials.yaml
-    secret-velero.yaml
     configmap-microwave.yaml
     deployment-microwave.yaml   # includes the wait-for-object-store init gate
     service-microwave.yaml
@@ -711,7 +717,7 @@ rendering and by targeted unit checks:
 2. `helm template` matrix in `scripts/test-chart.sh`:
    - defaults (all in-cluster, generate mode);
    - `external.*` all true, `backup.velero.mode: disabled`;
-   - `secrets.mode: existing` with full `existingSecrets.*` names;
+   - `secrets.mode: existing` (no credential Secrets rendered; the fixed names are still referenced);
    - `networkPolicy.enabled: false`, `garage.replicas: 1`;
    - cert-manager TLS mode;
    - assert with `kubectl apply --dry-run=client -f -` when a cluster is

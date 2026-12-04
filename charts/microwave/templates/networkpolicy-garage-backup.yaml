@@ -9,7 +9,7 @@ metadata:
 spec:
   podSelector:
     matchLabels:
-      app.kubernetes.io/name: garage
+      app.kubernetes.io/name: garageBackup
       app.kubernetes.io/instance: {{ .Release.Name }}
       app.kubernetes.io/component: garage-backup
   policyTypes:
@@ -37,7 +37,7 @@ spec:
     - from:
         - podSelector:
             matchLabels:
-              app.kubernetes.io/name: garage
+              app.kubernetes.io/name: garageBackup
               app.kubernetes.io/instance: {{ .Release.Name }}
               app.kubernetes.io/component: garage-backup
       ports:

@@ -30,7 +30,7 @@ data:
     openssl rsa -in /secrets/pivotal.pem -pubout -out /tmp/pivotal.pub 2>/dev/null
 
     if ! ctl user-list | grep -qx 'pivotal'; then
-      ctl user-create pivotal \
+      ctl user-create pivotal --admin \
         --password "$(cat /secrets/pivotal.password)" \
         --public-key-path /tmp/pivotal.pub
     fi
@@ -39,8 +39,15 @@ data:
     pub="$(tr -d '[:space:]' </tmp/pivotal.pub)"
     case "$keys" in
       *"$pub"*) ;;
-      *) ctl add-user-key pivotal --key-name microwave-pivotal \
-           --public-key-path /tmp/pivotal.pub ;;
+      *)
+        # actor_keys is keyed by (actor_id, key_name); free the stable name
+        # before registering a rotated key.
+        if ctl list-user-keys pivotal | grep -qx 'name: microwave-pivotal'; then
+          ctl delete-user-key pivotal microwave-pivotal
+        fi
+        ctl add-user-key pivotal --key-name microwave-pivotal \
+          --public-key-path /tmp/pivotal.pub
+        ;;
     esac
 
     printf '{"password":"%s"}' "$(cat /secrets/pivotal.password)" >/tmp/edit.json

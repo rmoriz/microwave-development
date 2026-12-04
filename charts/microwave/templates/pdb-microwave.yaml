@@ -5,7 +5,7 @@ metadata:
   labels:
     {{- include "microwave.labels" . | nindent 4 }}
 spec:
-  minAvailable: 2
+  maxUnavailable: 1
   selector:
     matchLabels:
       {{- include "microwave.selectorLabels" . | nindent 6 }}

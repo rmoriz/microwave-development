@@ -67,6 +67,10 @@ postgres:
   resources: {}
   tls:
     mode: verify-full
+  sync:
+    minSyncReplicas: 1
+    maxSyncReplicas: 1
+    failoverDelay: 0
   backup:
     enabled: true
     schedule: "0 2 * * *"
@@ -92,7 +96,7 @@ opensearch:
     size: 20Gi
     storageClass: ""
   resources: {}
-  opensearchJavaOpts: "-Xms512M -Xms512M"
+  opensearchJavaOpts: "-Xms512M -Xmx512M"
   securityConfig:
     enabled: false
   config:
@@ -114,6 +118,9 @@ garage:
   fullnameOverride: microwave-garage
   commonLabels:
     app.kubernetes.io/component: garage-source
+  image:
+    repository: dxflrs/garage
+    tag: v2.6.0
   deployment:
     kind: StatefulSet
     replicaCount: 3
@@ -122,7 +129,8 @@ garage:
     replicationFactor: "3"
     singleNode: false
     kubernetesSkipCrd: true
-    noClusterRole: true
+    noClusterRole: false
+    existingRpcSecret: microwave-garage-rpc
   persistence:
     enabled: true
     meta:
@@ -146,6 +154,12 @@ garageBackup:
   fullnameOverride: microwave-garage-backup
   commonLabels:
     app.kubernetes.io/component: garage-backup
+  serviceAccount:
+    create: false
+    name: microwave-garage
+  image:
+    repository: dxflrs/garage
+    tag: v2.6.0
   deployment:
     kind: StatefulSet
     replicaCount: 1
@@ -154,6 +168,7 @@ garageBackup:
     singleNode: true
     kubernetesSkipCrd: true
     noClusterRole: true
+    existingRpcSecret: microwave-garage-backup-rpc
   persistence:
     enabled: true
     meta:
@@ -211,7 +226,7 @@ caddy:
     api: chef.example.com
     s3: s3.example.com
   tls:
-    mode: secret
+    mode: internal
     secretName: ""
     email: ""
   trustedProxyCIDRs: ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"]
@@ -254,4 +269,3 @@ velero:
 
 networkPolicy:
   enabled: true
-  allowProbes: true

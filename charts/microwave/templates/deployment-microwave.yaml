@@ -46,14 +46,25 @@ spec:
             - sh
             - -ec
             - |
+              i=0
               {{- if .Values.garage.enabled }}
               until curl -fsS -H "Authorization: Bearer ${ADMIN_TOKEN}" \
                 "${ADMIN_URL}/v2/GetBucketInfo?globalAlias=${BUCKET}" >/dev/null 2>&1; do
+                i=$((i + 1))
+                if [ "$i" -ge 90 ]; then
+                  echo "object store bucket ${BUCKET} did not become available" >&2
+                  exit 1
+                fi
                 sleep 2
               done
               {{- else }}
               until code=$(curl -s -o /dev/null -w '%{http_code}' "${ENDPOINT}/${BUCKET}"); \
                 [ "$code" = 200 ] || [ "$code" = 403 ]; do
+                i=$((i + 1))
+                if [ "$i" -ge 90 ]; then
+                  echo "object store endpoint ${ENDPOINT} did not become available" >&2
+                  exit 1
+                fi
                 sleep 2
               done
               {{- end }}
@@ -148,7 +159,10 @@ spec:
               command:
                 - sh
                 - -ec
-                - curl -fsS -o /dev/null http://127.0.0.1:8000/_status
+                - |
+                  body="$(curl -fsS http://127.0.0.1:8000/_status)" || exit 1
+                  echo "$body" | grep -q '"chef_sql":"pong"' || exit 1
+                  echo "$body" | grep -q '"bookshelf":"pong"' || exit 1
             periodSeconds: 5
             timeoutSeconds: 5
             failureThreshold: 3
@@ -157,7 +171,10 @@ spec:
               command:
                 - sh
                 - -ec
-                - curl -fsS -o /dev/null http://127.0.0.1:8000/_status
+                - |
+                  body="$(curl -fsS http://127.0.0.1:8000/_status)" || exit 1
+                  echo "$body" | grep -q '"chef_sql":"pong"' || exit 1
+                  echo "$body" | grep -q '"bookshelf":"pong"' || exit 1
             periodSeconds: 3
             timeoutSeconds: 5
             failureThreshold: 40
