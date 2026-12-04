@@ -104,6 +104,32 @@ test_caddy() {
   assert_has caddypdb 'minAvailable: 1'
 }
 
+test_postgres() {
+  render default
+  render_only pg templates/postgres/cluster.yaml
+  render_only pgsched templates/postgres/scheduled-backup.yaml
+  assert_has pg 'kind: Cluster'
+  assert_has pg 'instances: 3'
+  assert_has pg 'database: microwave'
+  assert_has pg 'owner: microwave'
+  assert_has pg 's3AddressingStyle: path'
+  assert_has pg 's3://cnpg/microwave'
+  assert_has pg 'microwave-garage-backup:3900'
+  assert_has pg 'enablePodAntiAffinity: true'
+  assert_has pg 'backup.velero.io/backup-volumes-excludes: pgdata'
+  assert_has pgsched 'kind: ScheduledBackup'
+  assert_has pgsched 'schedule: "0 2'
+}
+
+test_postgres_external() {
+  render ext --set external.postgres.enabled=true \
+    --set external.postgres.urlSecret=pg-url --set postgres.provision=false
+  assert_not ext 'name: test-microwave-postgres'
+  assert_not ext 'name: test-microwave-postgres-backup'
+  assert_has ext 'name: pg-url'
+  assert_has ext 'key: uri'
+}
+
 main() {
   helm dependency build "$CHART" >/dev/null
   helm lint --strict "$CHART"

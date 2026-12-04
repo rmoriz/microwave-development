@@ -1,0 +1,15 @@
+{{- if and .Values.postgres.provision (not .Values.external.postgres.enabled) .Values.postgres.backup.enabled }}
+apiVersion: postgresql.cnpg.io/v1
+kind: ScheduledBackup
+metadata:
+  name: {{ include "microwave.postgresName" . }}-backup
+  labels:
+    {{- include "microwave.labels" . | nindent 4 }}
+    app.kubernetes.io/component: postgres
+spec:
+  schedule: {{ .Values.postgres.backup.schedule | quote }}
+  backupOwnerReference: cluster
+  method: barmanObjectStore
+  cluster:
+    name: {{ include "microwave.postgresName" . }}
+{{- end }}

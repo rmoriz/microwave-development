@@ -1,0 +1,55 @@
+{{- if and .Values.postgres.provision (not .Values.external.postgres.enabled) }}
+apiVersion: postgresql.cnpg.io/v1
+kind: Cluster
+metadata:
+  name: {{ include "microwave.postgresName" . }}
+  labels:
+    {{- include "microwave.labels" . | nindent 4 }}
+    app.kubernetes.io/component: postgres
+spec:
+  instances: {{ .Values.postgres.instances }}
+  storage:
+    size: {{ .Values.postgres.storage.size }}
+    {{- with .Values.postgres.storage.storageClass }}
+    storageClass: {{ . }}
+    {{- end }}
+  resources:
+    {{- toYaml .Values.postgres.resources | nindent 4 }}
+  bootstrap:
+    initdb:
+      database: microwave
+      owner: microwave
+  postgresql:
+    parameters:
+      max_connections: {{ add (mul (add .Values.replicas 2) .Values.config.database.poolSize) 20 | quote }}
+    {{- if eq .Values.postgres.tls.mode "disabled" }}
+    pg_hba:
+      - "host all all all scram-sha-256"
+    {{- end }}
+  affinity:
+    enablePodAntiAffinity: true
+    topologyKey: kubernetes.io/hostname
+    podAntiAffinityType: preferred
+  inheritedMetadata:
+    annotations:
+      backup.velero.io/backup-volumes-excludes: pgdata
+  {{- if .Values.postgres.backup.enabled }}
+  backup:
+    retentionPolicy: {{ .Values.postgres.backup.retentionPolicy | quote }}
+    barmanObjectStore:
+      destinationPath: {{ printf "s3://%s/%s" .Values.postgres.backup.bucket .Values.postgres.backup.prefix | quote }}
+      endpointURL: {{ printf "http://%s:3900" (include "microwave.garageBackupName" .) | quote }}
+      s3AddressingStyle: {{ .Values.postgres.backup.addressingStyle }}
+      s3Credentials:
+        accessKeyId:
+          name: {{ include "microwave.garageSecretName" . }}
+          key: cnpgAccessKey
+        secretAccessKey:
+          name: {{ include "microwave.garageSecretName" . }}
+          key: cnpgSecretKey
+      wal:
+        compression: gzip
+      data:
+        compression: gzip
+  {{- end }}
+{{- end }}
