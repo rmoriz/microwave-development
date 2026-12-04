@@ -130,6 +130,38 @@ test_postgres_external() {
   assert_has ext 'key: uri'
 }
 
+test_garage() {
+  render default
+  assert_has default 'name: microwave-garage'
+  assert_has default 'name: microwave-garage-backup'
+  assert_has default 'replication_factor = 3'
+  assert_has default 'replication_factor = 1'
+  assert_has default 'name: GARAGE_ADMIN_TOKEN'
+  assert_has default 'key: sourceAdminToken'
+  assert_has default 'key: backupAdminToken'
+  assert_has default 'skip_crd = true'
+}
+
+test_garage_bootstrap() {
+  render_only boot templates/jobs/garage-bootstrap.yaml
+  render_only bootbackup templates/jobs/garage-backup-bootstrap.yaml
+  render_only gscript templates/jobs/garage-script.yaml
+  assert_not boot 'helm.sh/hook'
+  assert_not bootbackup 'helm.sh/hook'
+  assert_has boot 'python3'
+  assert_has boot 'mountPath: /scripts'
+  assert_has boot 'name: microwave-garage-credentials'
+  assert_has gscript '/v2/GetClusterStatus'
+  assert_has gscript '/v2/UpdateClusterLayout'
+  assert_has gscript '/v2/ApplyClusterLayout'
+  assert_has gscript '/v2/CreateBucket'
+  assert_has gscript '/v2/ImportKey'
+  assert_has gscript '/v2/AllowBucketKey'
+  assert_has bootbackup 'microwave-garage-backup'
+  render crds --include-crds
+  assert_has crds 'name: garagenodes.deuxfleurs.fr'
+}
+
 main() {
   helm dependency build "$CHART" >/dev/null
   helm lint --strict "$CHART"

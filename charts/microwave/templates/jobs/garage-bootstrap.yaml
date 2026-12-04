@@ -1,0 +1,83 @@
+{{- if and .Values.garage.enabled (not .Values.external.objectStore.enabled) }}
+{{- $source := include "microwave.garageSourceName" . }}
+{{- $pods := list }}
+{{- range $i := until (int .Values.garage.deployment.replicaCount) }}
+{{- $pods = append $pods (printf "%s-%d.%s-headless" $source $i $source) }}
+{{- end }}
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: {{ include "microwave.fullname" . }}-garage-bootstrap
+  labels:
+    {{- include "microwave.labels" . | nindent 4 }}
+    app.kubernetes.io/component: garage-bootstrap
+spec:
+  backoffLimit: 6
+  activeDeadlineSeconds: 900
+  template:
+    metadata:
+      labels:
+        {{- include "microwave.selectorLabels" . | nindent 8 }}
+        app.kubernetes.io/component: garage-bootstrap
+    spec:
+      restartPolicy: Never
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65534
+        runAsGroup: 65534
+      containers:
+        - name: bootstrap
+          image: {{ .Values.objectStore.bootstrapImage }}
+          imagePullPolicy: IfNotPresent
+          command: ["python3", "/scripts/bootstrap.py"]
+          env:
+            - name: ADMIN_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "microwave.garageSecretName" . }}
+                  key: sourceAdminToken
+            - name: PODS
+              value: {{ join " " $pods | quote }}
+            - name: EXPECTED_NODES
+              value: {{ .Values.garage.deployment.replicaCount | quote }}
+            - name: LAYOUT
+              value: "true"
+            - name: ZONE_PREFIX
+              value: dc1
+            - name: CAPACITY_BYTES
+              value: {{ .Values.objectStore.capacityBytes | quote }}
+            - name: APP_ACCESS
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "microwave.garageSecretName" . }}
+                  key: appAccessKey
+            - name: APP_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "microwave.garageSecretName" . }}
+                  key: appSecretKey
+            - name: RCLONE_ACCESS
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "microwave.garageSecretName" . }}
+                  key: rcloneSourceAccessKey
+            - name: RCLONE_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "microwave.garageSecretName" . }}
+                  key: rcloneSourceSecretKey
+            - name: BUCKETS
+              value: "{{ .Values.objectStore.bucket }}:$(APP_ACCESS):$(APP_SECRET):owner {{ .Values.objectStore.bucket }}:$(RCLONE_ACCESS):$(RCLONE_SECRET):read"
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: script
+              mountPath: /scripts
+              readOnly: true
+      volumes:
+        - name: script
+          configMap:
+            name: {{ include "microwave.fullname" . }}-garage-script
+{{- end }}

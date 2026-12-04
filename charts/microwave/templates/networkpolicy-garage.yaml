@@ -1,0 +1,51 @@
+{{- if and .Values.garage.enabled .Values.networkPolicy.enabled }}
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ include "microwave.garageSourceName" . }}
+  labels:
+    {{- include "microwave.labels" . | nindent 4 }}
+    app.kubernetes.io/component: garage-source
+spec:
+  podSelector:
+    matchLabels:
+      app.kubernetes.io/name: garage
+      app.kubernetes.io/instance: {{ .Release.Name }}
+      app.kubernetes.io/component: garage-source
+  policyTypes:
+    - Ingress
+  ingress:
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: caddy
+              app.kubernetes.io/instance: {{ .Release.Name }}
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: microwave
+              app.kubernetes.io/instance: {{ .Release.Name }}
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/component: garage-bootstrap
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/component: garage-mirror
+      ports:
+        - protocol: TCP
+          port: 3900
+        - protocol: TCP
+          port: 3903
+    - from:
+        - podSelector:
+            matchLabels:
+              app.kubernetes.io/name: garage
+              app.kubernetes.io/instance: {{ .Release.Name }}
+              app.kubernetes.io/component: garage-source
+      ports:
+        - protocol: TCP
+          port: 3900
+        - protocol: TCP
+          port: 3901
+        - protocol: TCP
+          port: 3903
+{{- end }}

@@ -1,0 +1,85 @@
+{{- if .Values.garageBackup.enabled }}
+{{- $backup := include "microwave.garageBackupName" . }}
+apiVersion: batch/v1
+kind: Job
+metadata:
+  name: {{ include "microwave.fullname" . }}-garage-backup-bootstrap
+  labels:
+    {{- include "microwave.labels" . | nindent 4 }}
+    app.kubernetes.io/component: garage-backup-bootstrap
+spec:
+  backoffLimit: 6
+  activeDeadlineSeconds: 900
+  template:
+    metadata:
+      labels:
+        {{- include "microwave.selectorLabels" . | nindent 8 }}
+        app.kubernetes.io/component: garage-backup-bootstrap
+    spec:
+      restartPolicy: Never
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: 65534
+        runAsGroup: 65534
+      containers:
+        - name: bootstrap
+          image: {{ .Values.objectStore.bootstrapImage }}
+          imagePullPolicy: IfNotPresent
+          command: ["python3", "/scripts/bootstrap.py"]
+          env:
+            - name: ADMIN_TOKEN
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "microwave.garageSecretName" . }}
+                  key: backupAdminToken
+            - name: PODS
+              value: "{{ $backup }}-0.{{ $backup }}-headless"
+            - name: EXPECTED_NODES
+              value: "1"
+            - name: LAYOUT
+              value: "false"
+            - name: VELERO_ACCESS
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "microwave.garageSecretName" . }}
+                  key: veleroAccessKey
+            - name: VELERO_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "microwave.garageSecretName" . }}
+                  key: veleroSecretKey
+            - name: CNPG_ACCESS
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "microwave.garageSecretName" . }}
+                  key: cnpgAccessKey
+            - name: CNPG_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "microwave.garageSecretName" . }}
+                  key: cnpgSecretKey
+            - name: RCLONE_ACCESS
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "microwave.garageSecretName" . }}
+                  key: rcloneDestAccessKey
+            - name: RCLONE_SECRET
+              valueFrom:
+                secretKeyRef:
+                  name: {{ include "microwave.garageSecretName" . }}
+                  key: rcloneDestSecretKey
+            - name: BUCKETS
+              value: "{{ .Values.backup.velero.bucket }}:$(VELERO_ACCESS):$(VELERO_SECRET):owner {{ .Values.postgres.backup.bucket }}:$(CNPG_ACCESS):$(CNPG_SECRET):owner garage-mirror:$(RCLONE_ACCESS):$(RCLONE_SECRET):readwrite"
+          securityContext:
+            allowPrivilegeEscalation: false
+            capabilities:
+              drop: ["ALL"]
+          volumeMounts:
+            - name: script
+              mountPath: /scripts
+              readOnly: true
+      volumes:
+        - name: script
+          configMap:
+            name: {{ include "microwave.fullname" . }}-garage-script
+{{- end }}

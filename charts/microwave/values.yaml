@@ -111,6 +111,8 @@ opensearch:
 garage:
   enabled: true
   fullnameOverride: microwave-garage
+  commonLabels:
+    app.kubernetes.io/component: garage-source
   deployment:
     kind: StatefulSet
     replicaCount: 3
@@ -141,6 +143,8 @@ garage:
 garageBackup:
   enabled: true
   fullnameOverride: microwave-garage-backup
+  commonLabels:
+    app.kubernetes.io/component: garage-backup
   deployment:
     kind: StatefulSet
     replicaCount: 1
@@ -172,6 +176,7 @@ objectStore:
   pathStyle: true
   # Layout capacity assigned to each source Garage node (bytes).
   capacityBytes: 10737418240
+  bootstrapImage: python:3.13-alpine
 
 external:
   postgres:
