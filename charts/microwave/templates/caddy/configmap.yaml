@@ -16,10 +16,12 @@ data:
       redir https://{host}{uri} permanent
     }
 
+    {{- if and .Values.garage.enabled (not .Values.external.objectStore.enabled) }}
     http://{{ .Values.caddy.hosts.s3 }}:8080 {
       redir https://{host}{uri} permanent
     }
 
+    {{- end }}
     https://{{ .Values.caddy.hosts.api }}:8443 {
       {{- if eq .Values.caddy.tls.mode "internal" }}
       tls internal
@@ -36,6 +38,7 @@ data:
       log
     }
 
+    {{- if and .Values.garage.enabled (not .Values.external.objectStore.enabled) }}
     https://{{ .Values.caddy.hosts.s3 }}:8443 {
       {{- if eq .Values.caddy.tls.mode "internal" }}
       tls internal
@@ -49,4 +52,5 @@ data:
       reverse_proxy {{ include "microwave.garageSourceName" . }}:3900
       log
     }
+    {{- end }}
 {{- end }}

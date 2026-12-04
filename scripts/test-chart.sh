@@ -214,6 +214,37 @@ test_backup() {
   assert_has default 'backup.velero.io/backup-volumes-excludes'
 }
 
+test_matrix() {
+  render ext \
+    --set external.postgres.enabled=true \
+    --set postgres.provision=false \
+    --set external.postgres.urlSecret=pg-url \
+    --set garage.enabled=false \
+    --set garageBackup.enabled=false \
+    --set backup.sourceGarage.enabled=false \
+    --set external.objectStore.enabled=true \
+    --set external.objectStore.endpoint=https://s3.example.com \
+    --set external.objectStore.bucket=chef-cookbooks \
+    --set external.existingSecret=s3-creds \
+    --set opensearch.enabled=false \
+    --set external.opensearch.enabled=true \
+    --set external.opensearch.url=http://search.example:9200 \
+    --set velero.enabled=false
+  assert_not ext 'reverse_proxy microwave-garage:3900'
+  assert_not ext 'name: microwave-garage$'
+  assert_has ext 'name: s3-creds'
+  assert_has ext 'https://s3.example.com'
+
+  render nonet --set networkPolicy.enabled=false
+  assert_not nonet 'kind: NetworkPolicy'
+
+  render certmanager --set caddy.tls.mode=certManager --set certManager.enabled=true
+  assert_has certmanager 'kind: Certificate'
+
+  render sync --set pivotal.sync.enabled=true
+  assert_has sync 'kind: CronJob'
+}
+
 main() {
   helm dependency build "$CHART" >/dev/null
   helm lint --strict "$CHART"
