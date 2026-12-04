@@ -2216,6 +2216,14 @@ fn imports_policyfile_cookbook_artifacts_with_manifests_and_blobs() {
         .unwrap()
         .iter()
         .any(|file| file["checksum"] == recipe_checksum));
+    let file_names: Vec<&str> = manifest["all_files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|file| file["name"].as_str().unwrap())
+        .collect();
+    assert!(file_names.contains(&"recipes/default.rb"));
+    assert!(file_names.contains(&"files/fixture.txt"));
     assert!(version
         .metadata
         .as_deref()
@@ -2331,6 +2339,19 @@ fn applies_a_knife_backup_on_top_of_a_live_target() {
             },
         )
         .unwrap();
+    store
+        .create_node(
+            &target_org.id,
+            NewNode {
+                name: "keepme",
+                body: "{}",
+                environment: "_default",
+                policy_name: None,
+                policy_group: None,
+                creator_authz_id: &creator,
+            },
+        )
+        .unwrap();
     drop(store);
 
     let plan = prepare_knife_backup(&backup).unwrap();
@@ -2355,6 +2376,17 @@ fn applies_a_knife_backup_on_top_of_a_live_target() {
     let node_body: Value = serde_json::from_str(&node.serialized_object).unwrap();
     assert_eq!(node_body["name"], "web1");
     assert_eq!(node_body["chef_environment"], "production");
+    assert!(
+        store.find_node(&org.id, "keepme").unwrap().is_some(),
+        "target-only node was deleted"
+    );
+    let checksum = &plan.snapshot.cookbook_version_checksums[0].checksum;
+    assert!(
+        bookshelf
+            .join(format!("organization-{}/checksum-{checksum}", org.id))
+            .is_file(),
+        "cookbook blob was written under the pre-merge organization id"
+    );
 }
 
 #[test]
@@ -2458,4 +2490,128 @@ fn applies_a_knife_backup_on_top_of_a_live_postgres_target() {
     let node_body: Value = serde_json::from_str(&node.serialized_object).unwrap();
     assert_eq!(node_body["name"], "web1");
     assert_eq!(node_body["chef_environment"], "production");
+}
+
+#[test]
+fn replace_acls_clears_target_aces_after_merge() {
+    let root = tempfile::tempdir().unwrap();
+    let backup = fixture(root.path(), "replace-merge");
+    let data = tempfile::tempdir().unwrap();
+    let bookshelf = data.path().join("bookshelf");
+
+    let store = SqliteStore::open(&database(data.path())).unwrap();
+    let org = store
+        .create_org("acme-replace-merge", "Acme Replace")
+        .unwrap();
+    for name in microwave_authz::DEFAULT_CONTAINERS {
+        store.create_container_for_org(&org.id, name).unwrap();
+    }
+    for name in microwave_authz::DEFAULT_GROUPS {
+        store.create_group_for_org(&org.id, name).unwrap();
+    }
+    let creator = store.create_actor().unwrap();
+    let node = store
+        .create_node(
+            &org.id,
+            NewNode {
+                name: "web1",
+                body: "{}",
+                environment: "_default",
+                policy_name: None,
+                policy_group: None,
+                creator_authz_id: &creator,
+            },
+        )
+        .unwrap();
+    let keep = store.create_group_for_org(&org.id, "keep").unwrap();
+    store
+        .set_acl(
+            &node.authz_id,
+            Permission::Create,
+            None,
+            Some(&keep.authz_id),
+        )
+        .unwrap();
+    drop(store);
+
+    let plan = prepare_knife_backup(&backup).unwrap();
+    apply_knife_backup_plan_sqlite_with_options(
+        data.path(),
+        &plan,
+        &bookshelf,
+        Compression::None,
+        &KnifeBackupApplyOptions {
+            replace_acls: true,
+            ..KnifeBackupApplyOptions::default()
+        },
+    )
+    .unwrap();
+
+    let store = SqliteStore::open(&database(data.path())).unwrap();
+    let org = store.find_org("acme-replace-merge").unwrap().unwrap();
+    let node = store.find_node(&org.id, "web1").unwrap().unwrap();
+    let create = store
+        .get_acl_entries(&node.authz_id)
+        .unwrap()
+        .into_iter()
+        .find(|entry| entry.permission == Permission::Create)
+        .unwrap();
+    assert!(
+        !create.groups.contains(&"keep".to_string()),
+        "target-only ACL survived --replace-acls after a merge"
+    );
+}
+
+#[test]
+fn cookbook_artifact_directory_without_a_dash_is_skipped() {
+    let root = tempfile::tempdir().unwrap();
+    let backup = fixture(root.path(), "no-dash-artifact");
+    let artifact = backup.join("organizations/acme-no-dash-artifact/cookbook_artifacts/app");
+    write_text(&artifact.join("metadata.rb"), METADATA_RB);
+
+    let plan = prepare_knife_backup(&backup).unwrap();
+    assert!(plan.snapshot.cookbook_artifacts.is_empty());
+    assert!(plan
+        .summary
+        .warnings
+        .iter()
+        .any(|warning| warning.contains("without a name-identifier directory")));
+}
+
+#[test]
+fn the_same_artifact_name_and_identifier_stays_independent_per_org() {
+    let root = tempfile::tempdir().unwrap();
+    let backup = fixture(root.path(), "artifact-org-one");
+    add_artifact_files(&backup, "acme-artifact-org-one");
+    let second = "acme-artifact-org-two";
+    write_json(
+        &backup.join("organizations").join(second).join("org.json"),
+        &json!({"name": second, "guid": "artifact-org-two-guid"}),
+    );
+    add_artifact_files(&backup, second);
+
+    let plan = prepare_knife_backup(&backup).unwrap();
+    assert_eq!(plan.snapshot.cookbook_artifacts.len(), 2);
+    assert_eq!(plan.snapshot.cookbook_artifact_versions.len(), 2);
+    assert_ne!(
+        plan.snapshot.cookbook_artifacts[0].id,
+        plan.snapshot.cookbook_artifacts[1].id
+    );
+
+    let data = tempfile::tempdir().unwrap();
+    apply_knife_backup_plan_sqlite(
+        data.path(),
+        &plan,
+        &data.path().join("bookshelf"),
+        Compression::None,
+    )
+    .unwrap();
+    let store = SqliteStore::open(&database(data.path())).unwrap();
+    for org_name in ["acme-artifact-org-one", second] {
+        let org = store.find_org(org_name).unwrap().unwrap();
+        assert!(store
+            .find_cookbook_artifact_version(&org.id, "app", ARTIFACT_IDENTIFIER)
+            .unwrap()
+            .is_some());
+    }
 }

@@ -27,9 +27,9 @@ Open gaps: 18 (migration: 7, mail: 1, search: 3, ha: 2, auth: 2, tooling: 3)
 - `docs/deployment.md`
 - `crates/microwave-migrate/README.md`
 
-<a id="gap-knife-artifacts-policies"></a>
+<a id="gap-knife-oauth-applications"></a>
 
-**gap-knife-artifacts-policies** — knife backup import does not import cookbook artifacts, policies/policy groups, or OAuth applications; only snapshot import carries them.
+**gap-knife-oauth-applications** — knife backup import does not import oc-id OAuth applications; snapshot import carries them when present.
 
 - `TODO.md`
 

@@ -12,7 +12,8 @@
 //! `bookshelf/` root before the metadata transaction starts.
 
 use crate::{
-    merge_snapshot_into, runtime, validate_postgres_url, Compression, MigrateError, DATABASE_FILE,
+    merge_snapshot_into, runtime, validate_postgres_url, Compression, MergeSummary, MigrateError,
+    DATABASE_FILE,
 };
 use chrono::{DateTime, NaiveDateTime, SecondsFormat, TimeZone, Utc};
 use microwave_objectstore::{md5_hex, LocalObjectStore, ObjectStore};
@@ -389,7 +390,8 @@ pub fn apply_knife_backup_plan_sqlite_with_options(
     let (mut plan, merged_admins) =
         reconcile_users(&plan, &existing_users, &existing_default_keys, options)?;
     let existing = store.export_snapshot_with_options(false)?;
-    merge_snapshot_into(&existing, &mut plan.snapshot);
+    let merge = merge_snapshot_into(&existing, &mut plan.snapshot);
+    apply_merge_to_plan(&mut plan, &merge);
     write_blobs(bookshelf_dir, &plan.blobs)?;
     let runtime = runtime()?;
     let admin_state = runtime.block_on(capture_server_admin_memberships(&store, &merged_admins))?;
@@ -478,7 +480,8 @@ pub fn apply_knife_backup_plan_postgres_with_options(
     let (mut plan, merged_admins) =
         reconcile_users(&plan, &existing_users, &existing_default_keys, options)?;
     let existing = runtime.block_on(store.export_snapshot_with_options(false))?;
-    merge_snapshot_into(&existing, &mut plan.snapshot);
+    let merge = merge_snapshot_into(&existing, &mut plan.snapshot);
+    apply_merge_to_plan(&mut plan, &merge);
     write_blobs(bookshelf_dir, &plan.blobs)?;
     let admin_state = runtime.block_on(capture_server_admin_memberships(&store, &merged_admins))?;
     let acl_state = if options.replace_acls {
@@ -610,6 +613,30 @@ fn reconcile_global_containers(
         acl_targets,
         group_authz_ids: plan.group_authz_ids.clone(),
     }
+}
+
+/// Apply the natural-key merge replacements to the non-snapshot parts of a
+/// plan: blob locations and the `--replace-acls` target lists.
+fn apply_merge_to_plan(plan: &mut KnifeBackupPlan, merge: &MergeSummary) {
+    for blob in &mut plan.blobs {
+        if let Some(replacement) = merge.org_ids.get(&blob.org_id) {
+            blob.org_id = replacement.clone();
+        }
+    }
+    for target in &mut plan.acl_targets {
+        if let Some(replacement) = merge.authz_ids.get(target) {
+            *target = replacement.clone();
+        }
+    }
+    for group in &mut plan.group_authz_ids {
+        if let Some(replacement) = merge.authz_ids.get(group) {
+            *group = replacement.clone();
+        }
+    }
+    plan.acl_targets.sort();
+    plan.acl_targets.dedup();
+    plan.group_authz_ids.sort();
+    plan.group_authz_ids.dedup();
 }
 
 /// Reuse existing users with the same username.
@@ -2443,7 +2470,7 @@ impl Builder {
                 let segment = cookbook_segment(relative);
                 let filename = relative.rsplit('/').next().unwrap_or(relative);
                 let spec = json!({
-                    "name": filename,
+                    "name": format!("{segment}/{filename}"),
                     "path": relative,
                     "checksum": checksum,
                     "specificity": cookbook_specificity(relative),

@@ -339,13 +339,13 @@ verify = { kind = "grep", path = "docs/deployment.md", pattern = "would undo it:
 
 [[claim]]
 id = "readme-migrate-knife-gaps"
-summary = "Deployment: the knife importer carries no cookbook artifacts, policies or policy groups, or OAuth applications."
+summary = "Deployment: the knife importer restores cookbook artifacts, policies and policy groups, but carries no OAuth applications."
 area = "migration"
 status = "verified"
 surfaces = [
-  { path = "docs/deployment.md", needle = "no cookbook artifacts, no policies or policy groups" },
+  { path = "docs/deployment.md", needle = "carries no OAuth applications" },
 ]
-verify = { kind = "grep", path = "docs/deployment.md", pattern = "cookbook artifacts/policies/policy groups, OAuth applications" }
+verify = { kind = "grep", path = "docs/deployment.md", pattern = "carries no OAuth applications" }
 
 [[claim]]
 id = "readme-migrate-no-password-hashes"
@@ -1222,12 +1222,12 @@ surfaces = [
 verify = { kind = "file", path = "crates/microwave-api/src/search/index.rs" }
 
 [[claim]]
-id = "gap-knife-artifacts-policies"
-summary = "knife backup import does not import cookbook artifacts, policies/policy groups, or OAuth applications; only snapshot import carries them."
+id = "gap-knife-oauth-applications"
+summary = "knife backup import does not import oc-id OAuth applications; snapshot import carries them when present."
 area = "migration"
 status = "gap"
 surfaces = [
-  { path = "TODO.md", needle = "Import cookbook artifacts, policies/policy groups" },
+  { path = "TODO.md", needle = "OAuth applications are not in a knife backup" },
 ]
 verify = { kind = "file", path = "crates/microwave-migrate/src/knife_backup.rs" }
 

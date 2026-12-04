@@ -4,8 +4,8 @@ use microwave_migrate::{
 };
 use microwave_store::{
     AuthzAclActorRow, AuthzEntityRow, ContainerRow, CookbookRow, CookbookVersionChecksumRow,
-    CookbookVersionRow, NodeRow, OrgRow, PolicyGroupRevisionAssociationRow, PolicyGroupRow,
-    PolicyRevisionRow, PolicyRow, SqliteStore, StoreSnapshot, UserRow,
+    CookbookVersionRow, KvPairRow, NodeRow, OrgRow, PolicyGroupRevisionAssociationRow,
+    PolicyGroupRow, PolicyRevisionRow, PolicyRow, SqliteStore, StoreSnapshot, UserRow,
 };
 use std::path::Path;
 
@@ -330,6 +330,11 @@ fn import_merges_a_second_snapshot_by_natural_key() {
     snapshot
         .authz_entities
         .push(entity("node-authz-a", "object", "org-a"));
+    snapshot.kvpair.push(KvPairRow {
+        key: "secret:test".into(),
+        value: Some("keep-me".into()),
+        updated_at: "2026-01-01T00:00:00Z".into(),
+    });
     write_snapshot_file(&first.path().join("first.json"), snapshot);
 
     let mut snapshot = StoreSnapshot::default();
@@ -354,6 +359,11 @@ fn import_merges_a_second_snapshot_by_natural_key() {
     let nodes = store.list_nodes(&org.id).unwrap();
     assert_eq!(nodes.len(), 1);
     assert_eq!(nodes[0].id, "node-a");
+    let exported = store.export_snapshot_with_options(true).unwrap();
+    assert!(exported
+        .kvpair
+        .iter()
+        .any(|row| { row.key == "secret:test" && row.value.as_deref() == Some("keep-me") }));
 }
 
 #[test]

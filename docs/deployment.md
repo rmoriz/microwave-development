@@ -1970,12 +1970,12 @@ database.
 **Neither path is lossless.** A metadata-only `from-api` crawl does not copy
 cookbook blobs, and the legacy API cannot return password hashes or the
 `admin` flag: crawled users start without a password, with admin off, and need
-a password reset or an external identity provider. The knife importer carries
-no cookbook artifacts, no policies or policy groups, and no OAuth
-applications. No migration path recovers client or user private keys, because
-the legacy server never stored them. A migration also does not reindex, so
-remote OpenSearch/Elasticsearch documents stay missing until
-`microwave-ctl reindex` runs afterwards.
+a password reset or an external identity provider. The knife importer restores
+cookbook artifacts, policies and policy groups when the backup contains them,
+but carries no OAuth applications. No migration path recovers client or user private keys,
+because the legacy server never stored them. A migration also
+does not reindex, so remote OpenSearch/Elasticsearch documents stay missing
+until `microwave-ctl reindex` runs afterwards.
 
 ### Combining both paths
 
@@ -1988,7 +1988,9 @@ deleted, and re-running an import is idempotent.
 The order is:
 
 1. Run `microwave-migrate from-api` (optionally `--bookshelf-dir`) and import the
-   crawl. Policies, policy groups and their ACLs exist only here.
+   crawl. Policies, policy groups and their ACLs can come from either path; the
+   crawl carries them from the live API and the knife importer reads them from
+   the backup.
 2. Run `microwave-migrate import-knife-backup` **last**, with `--merge-users
    --replace-user-credentials` and, when you have that material, `--secrets-dir`
    and `--replace-acls`. Password hashes from `key_dump.json`, the real `admin`
@@ -2005,9 +2007,9 @@ Quiesce the source between the runs. The backup is a point-in-time copy and the
 crawl is live, so anything written in between lands inconsistently.
 
 Even combined, neither path covers OAuth applications, grants and tokens,
-`kvpair` rows, Data Collector/telemetry configuration, or policyfile
-`cookbook_artifacts`. Recreate the OAuth applications through the `/id`
-application routes and carry the rest over from the legacy configuration.
+`kvpair` rows, or Data Collector/telemetry configuration. Recreate the OAuth
+applications through the `/id` application routes and carry the rest over from
+the legacy configuration.
 
 Pass `--bookshelf-dir DIR` to also copy cookbook file blobs into a local
 object-store tree at `DIR/organization-<org_id>/checksum-<md5>`. Existing

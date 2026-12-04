@@ -13,7 +13,7 @@ use microwave_store::{NamedObjectRow, StoreSnapshot};
 use std::collections::{HashMap, HashSet};
 
 /// Counts from a merge, used by tests and diagnostics.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
 pub struct MergeSummary {
     /// Organizations whose incoming id differed from the target id.
     pub renamed_orgs: usize,
@@ -21,6 +21,10 @@ pub struct MergeSummary {
     pub reused_rows: usize,
     /// Versioned children or link rows that reused a target id.
     pub reused_children: usize,
+    /// Incoming organization id to target organization id.
+    pub org_ids: HashMap<String, String>,
+    /// Incoming authz id to target authz id.
+    pub authz_ids: HashMap<String, String>,
 }
 
 #[derive(Default)]
@@ -489,6 +493,8 @@ pub fn merge_snapshot_into(existing: &StoreSnapshot, incoming: &mut StoreSnapsho
         replacements.map_authz(&mut row.child_group_authz_id);
     }
 
+    summary.org_ids = org_ids;
+    summary.authz_ids = replacements.authz.clone();
     summary
 }
 
