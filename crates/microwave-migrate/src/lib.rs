@@ -48,7 +48,10 @@ mod crawl;
 mod from_api;
 mod goiardi;
 mod knife_backup;
+mod merge;
 mod server_secrets;
+
+pub use merge::{merge_snapshot_into, MergeSummary};
 
 pub use archive::{
     archive_secrets_included, export_archive, export_archive_postgres,
