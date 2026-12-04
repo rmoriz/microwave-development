@@ -21,6 +21,7 @@ spec:
       annotations:
         checksum/config: {{ include (print $.Template.BasePath "/configmap-microwave.yaml") . | sha256sum }}
         checksum/pivotal: {{ .Values.pivotal.rotationNonce | default "static" | sha256sum }}
+        backup.velero.io/backup-volumes-excludes: data
         {{- with .Values.microwave.podAnnotations }}
         {{- toYaml . | nindent 8 }}
         {{- end }}

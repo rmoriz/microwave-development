@@ -1,0 +1,16 @@
+{{- if .Values.backup.velero.enabled }}
+apiVersion: velero.io/v1
+kind: Schedule
+metadata:
+  name: {{ include "microwave.fullname" . }}-daily
+  labels:
+    {{- include "microwave.labels" . | nindent 4 }}
+    app.kubernetes.io/component: backup
+spec:
+  schedule: {{ .Values.backup.velero.schedule | quote }}
+  template:
+    ttl: {{ .Values.backup.velero.ttl | quote }}
+    includedNamespaces:
+      - {{ .Release.Namespace }}
+    defaultVolumesToFsBackup: true
+{{- end }}

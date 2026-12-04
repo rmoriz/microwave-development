@@ -57,10 +57,6 @@ microwave-pivotal
 microwave-garage-credentials
 {{- end }}
 
-{{- define "microwave.veleroSecretName" -}}
-microwave-velero-credentials
-{{- end }}
-
 {{- define "microwave.postgresName" -}}
 {{- printf "%s-postgres" (include "microwave.fullname" .) | trunc 63 | trimSuffix "-" }}
 {{- end }}

@@ -198,6 +198,22 @@ test_migrate() {
   assert_has rbac 'helm.sh/hook-weight: "-20"'
 }
 
+test_backup() {
+  render default
+  assert_has default 'name: microwave-garage-credentials'
+  assert_has default 'key: veleroCloud'
+  assert_has default 'provider: aws'
+  assert_has default 'microwave-garage-backup:3900'
+  assert_has default 's3ForcePathStyle: "true"'
+  assert_has default 'kind: Schedule'
+  assert_has default 'includedNamespaces:'
+  assert_has default 'ttl: "720h"'
+  assert_has default 'kind: CronJob'
+  assert_has default 'rclone'
+  assert_has default '--max-delete'
+  assert_has default 'backup.velero.io/backup-volumes-excludes'
+}
+
 main() {
   helm dependency build "$CHART" >/dev/null
   helm lint --strict "$CHART"

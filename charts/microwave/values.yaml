@@ -10,8 +10,9 @@ replicas: 3
 
 secrets:
   # generate = helm install/upgrade only (uses lookup); existing = GitOps.
-  # The Secret names are fixed: microwave-pivotal, microwave-garage-credentials,
-  # microwave-velero-credentials. In existing mode, create them yourself.
+  # The Secret names are fixed: microwave-pivotal and
+  # microwave-garage-credentials (which also carries veleroCloud). In existing
+  # mode, create them yourself.
   mode: generate
 
 pivotal:
@@ -244,8 +245,8 @@ velero:
         bucket: velero
         default: true
         credential:
-          name: microwave-velero-credentials
-          key: cloud
+          name: microwave-garage-credentials
+          key: veleroCloud
         config:
           region: garage
           s3Url: http://microwave-garage-backup:3900

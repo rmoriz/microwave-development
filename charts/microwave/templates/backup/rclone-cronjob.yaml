@@ -1,0 +1,94 @@
+{{- if .Values.backup.sourceGarage.enabled }}
+apiVersion: batch/v1
+kind: CronJob
+metadata:
+  name: {{ include "microwave.fullname" . }}-garage-mirror
+  labels:
+    {{- include "microwave.labels" . | nindent 4 }}
+    app.kubernetes.io/component: garage-mirror
+spec:
+  schedule: {{ .Values.backup.sourceGarage.schedule | quote }}
+  concurrencyPolicy: Forbid
+  startingDeadlineSeconds: 600
+  successfulJobsHistoryLimit: 1
+  failedJobsHistoryLimit: 3
+  jobTemplate:
+    spec:
+      backoffLimit: 2
+      activeDeadlineSeconds: 3600
+      template:
+        metadata:
+          labels:
+            {{- include "microwave.selectorLabels" . | nindent 12 }}
+            app.kubernetes.io/component: garage-mirror
+        spec:
+          restartPolicy: Never
+          securityContext:
+            runAsNonRoot: true
+            runAsUser: 65534
+            runAsGroup: 65534
+            fsGroup: 65534
+          containers:
+            - name: rclone
+              image: {{ .Values.backup.sourceGarage.image }}
+              imagePullPolicy: IfNotPresent
+              command: ["/bin/sh", "-ec"]
+              args:
+                - |
+                  rclone sync src:{{ .Values.objectStore.bucket }} dst:garage-mirror \
+                    --checksum \
+                    --max-delete 100 \
+                    --transfers 8 \
+                    --cache-dir /tmp/rclone
+              env:
+                - name: RCLONE_CONFIG_SRC_TYPE
+                  value: s3
+                - name: RCLONE_CONFIG_SRC_PROVIDER
+                  value: Other
+                - name: RCLONE_CONFIG_SRC_ENDPOINT
+                  value: "http://{{ include "microwave.garageSourceName" . }}:3900"
+                - name: RCLONE_CONFIG_SRC_REGION
+                  value: garage
+                - name: RCLONE_CONFIG_SRC_FORCE_PATH_STYLE
+                  value: "true"
+                - name: RCLONE_CONFIG_SRC_ACCESS_KEY_ID
+                  valueFrom:
+                    secretKeyRef:
+                      name: {{ include "microwave.garageSecretName" . }}
+                      key: rcloneSourceAccessKey
+                - name: RCLONE_CONFIG_SRC_SECRET_ACCESS_KEY
+                  valueFrom:
+                    secretKeyRef:
+                      name: {{ include "microwave.garageSecretName" . }}
+                      key: rcloneSourceSecretKey
+                - name: RCLONE_CONFIG_DST_TYPE
+                  value: s3
+                - name: RCLONE_CONFIG_DST_PROVIDER
+                  value: Other
+                - name: RCLONE_CONFIG_DST_ENDPOINT
+                  value: "http://{{ include "microwave.garageBackupName" . }}:3900"
+                - name: RCLONE_CONFIG_DST_REGION
+                  value: garage
+                - name: RCLONE_CONFIG_DST_FORCE_PATH_STYLE
+                  value: "true"
+                - name: RCLONE_CONFIG_DST_ACCESS_KEY_ID
+                  valueFrom:
+                    secretKeyRef:
+                      name: {{ include "microwave.garageSecretName" . }}
+                      key: rcloneDestAccessKey
+                - name: RCLONE_CONFIG_DST_SECRET_ACCESS_KEY
+                  valueFrom:
+                    secretKeyRef:
+                      name: {{ include "microwave.garageSecretName" . }}
+                      key: rcloneDestSecretKey
+              securityContext:
+                allowPrivilegeEscalation: false
+                capabilities:
+                  drop: ["ALL"]
+              volumeMounts:
+                - name: tmp
+                  mountPath: /tmp
+          volumes:
+            - name: tmp
+              emptyDir: {}
+{{- end }}
