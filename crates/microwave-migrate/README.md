@@ -519,6 +519,7 @@ organizations/<org>/roles/<name>.json
 organizations/<org>/environments/<name>.json
 organizations/<org>/data_bags/<bag>/<item>
 organizations/<org>/cookbooks/<name>-<version>/...
+organizations/<org>/cookbook_artifacts/<name>-<identifier>/...
 organizations/<org>/policies/<name>-<revision>.json
 organizations/<org>/policy_groups/<group>.json
 organizations/<org>/acls/<type>/<name>.json
@@ -569,6 +570,14 @@ Policy groups keep their `policies` map and resolve each revision against the
 policies read for the same organization; an unknown revision warns and skips
 that association. ACLs under `acls/policies` and `acls/policy_groups` are
 applied to the policy and group authz ids.
+
+Policyfile cookbook artifacts are read from `cookbook_artifacts/`. Each
+`NAME-IDENTIFIER` directory is a ChefFS cookbook tree; metadata and files are
+hashed and copied into the bookshelf, and the stored manifest is the
+policy-mode form (`name`, `identifier`, `version`, `metadata`, `all_files`,
+and the nine segments). Identifiers must match the server rule
+`[A-Za-z0-9_.:-]{1,255}`; invalid directories warn and are skipped. ACLs under
+`acls/cookbook_artifacts` target the artifact authz id.
 
 Environment `cookbook_versions` constraints are preserved in the environment
 body, so the existing dependency solver applies them unchanged.
@@ -678,10 +687,9 @@ web-UI keypair or parse/merge the private-chef secret document at runtime.
 - The `metadata.rb` parser is not a Ruby interpreter. It does not evaluate
   arbitrary Ruby, conditionals, string interpolation, `eval`, or custom
   helper methods. Prefer a `metadata.json` when the source provides one.
-- Cookbook artifacts, sandboxes, OAuth applications, search indexes, and
-  `kvpair` secrets are not imported by this command. Snapshot import still
-  carries policies, artifacts, and OAuth registrations when the snapshot
-  contains them.
+- Sandboxes, OAuth applications, search indexes, and `kvpair` secrets are not
+  imported by this command. Snapshot import still carries policies, artifacts,
+  and OAuth registrations when the snapshot contains them.
 - Only the local object store is supported for blobs in this pass. Importing
   into an S3/Garage-backed deployment requires a separate blob upload.
 - Server-secret import is a validated file copy. It does not verify that a TLS

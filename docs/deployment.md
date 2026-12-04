@@ -2171,14 +2171,17 @@ separately.
 The supported layout covers users and user ACLs, optional
 `key_dump.json`/`key_table_dump.json`, organizations, members/invitations,
 clients, containers, groups, nodes, roles, environments, data bags/items,
-policies, policy groups, per-object ACLs, and ChefFS cookbook directories
-(`metadata.rb`/`metadata.json`, `status.json`, MD5-addressed files). Policies
-and policy groups are restored with their revision associations and ACLs. See
-the
+policies, policy groups, per-object ACLs, ChefFS cookbook directories
+(`metadata.rb`/`metadata.json`, `status.json`, MD5-addressed files), and
+Policyfile cookbook artifacts (`cookbook_artifacts/<name>-<identifier>/`).
+Policies and policy groups are restored with their revision associations and
+ACLs; cookbook artifacts are restored with their policy-mode manifests,
+checksums and blobs, so policyfile nodes can fetch cookbooks after the
+restore. See the
 [`microwave-migrate` README](../crates/microwave-migrate/README.md#knife-ec-backup-directory-import)
 for the exact supported subset and remaining gaps (arbitrary Ruby in
-`metadata.rb`, cookbook artifacts, OAuth applications, S3/Garage blobs, purge
-semantics, and the absence of client/user private keys).
+`metadata.rb`, OAuth applications, S3/Garage blobs, purge semantics, and the
+absence of client/user private keys).
 Server-secret import copies explicitly supplied files; it does not validate a
 TLS certificate/key pairing or restart a running server.
 
