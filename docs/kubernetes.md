@@ -64,20 +64,20 @@ rather than `BestEffort`. These are starting defaults, not a capacity plan:
 | Component | Replicas | CPU request | Memory request | Memory limit | Persistent storage |
 |---|---:|---:|---:|---:|---|
 | Microwave | 3 | 250m | 256Mi | 1Gi | none (`emptyDir`) |
-| PostgreSQL (CNPG) | 3 | 250m | 512Mi | 2Gi | 20Gi each |
-| OpenSearch | 3 | 500m | 1Gi | 2Gi | 20Gi each |
-| Garage source | 3 | 100m | 256Mi | 1Gi | 100Gi data + 1Gi meta each |
-| Garage backup | 1 | 100m | 256Mi | 1Gi | 100Gi data + 1Gi meta |
+| PostgreSQL (CNPG) | 3 | 250m | 512Mi | 2Gi | 10Gi each |
+| OpenSearch | 3 | 500m | 1Gi | 2Gi | 10Gi each |
+| Garage source | 3 | 100m | 256Mi | 1Gi | 10Gi data + 1Gi meta each |
+| Garage backup | 1 | 100m | 256Mi | 1Gi | 20Gi data + 1Gi meta |
 | Caddy | 2 | 50m | 64Mi | 256Mi | none |
 | Bootstrap/migration/pivotal Jobs | transient | 100m | 128Mi | 512Mi | none |
 
 The defaults sum to roughly **3.5 vCPU and 6.4 GiB of requests**, about
-**19.5 GiB of memory limits** (overcommitted) and **524 GiB of PVCs**. The Velero
+**19.5 GiB of memory limits** (overcommitted) and **114 GiB of PVCs**. The Velero
 and CloudNativePG operator subcharts add their own overhead; budget about
 1 vCPU and 1 GiB for them and the Kubernetes system pods.
 
 - **Production HA:** at least three worker nodes, each 4 vCPU / 16 GiB
-  (12 vCPU / 48 GiB total) and roughly 550 GiB of storage for the default PVCs.
+  (12 vCPU / 48 GiB total) and roughly 130 GiB of storage for the default PVCs.
   The chart's anti-affinity is preferred; make it required if replicas must not
   share a node. Reduce the `*.storage.size` values or use external S3 for a
   smaller volume.
@@ -85,8 +85,10 @@ and CloudNativePG operator subcharts add their own overhead; budget about
   enough for the 3/3/3 topology; the third PostgreSQL replica stays `Pending`.
   One node is not HA.
 
-`objectStore.capacityBytes` (90 GiB by default) is the catalog capacity assigned
-to each source Garage node. Keep it below the data PVC.
+`objectStore.capacityBytes` (8 GiB by default) is the layout capacity assigned
+to each source Garage node. Keep it below the data PVC. Because the source
+cluster uses `replication_factor = 3`, the usable cookbook capacity is roughly
+that per-node figure, not three times it.
 
 ## Applying the chart
 

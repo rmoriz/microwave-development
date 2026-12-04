@@ -188,7 +188,7 @@ test_garage_bootstrap() {
   assert_has boot 'python3'
   assert_has boot 'mountPath: /scripts'
   assert_has boot 'name: microwave-garage-credentials'
-  assert_has boot '96636764160'
+  assert_has boot '8589934592'
   assert_not boot 'e[+]'
   assert_has gscript '/v2/GetClusterStatus'
   assert_has gscript '/v2/UpdateClusterLayout'

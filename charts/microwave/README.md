@@ -75,22 +75,22 @@ plan: cookbook count, search volume and request rate decide the real sizing.
 | Component | Replicas | CPU request | Memory request | Memory limit | Persistent storage |
 |---|---:|---:|---:|---:|---|
 | Microwave | 3 | 250m | 256Mi | 1Gi | none (`emptyDir`) |
-| PostgreSQL (CNPG) | 3 | 250m | 512Mi | 2Gi | 20Gi each |
-| OpenSearch | 3 | 500m | 1Gi | 2Gi | 20Gi each |
-| Garage source | 3 | 100m | 256Mi | 1Gi | 100Gi data + 1Gi meta each |
-| Garage backup | 1 | 100m | 256Mi | 1Gi | 100Gi data + 1Gi meta |
+| PostgreSQL (CNPG) | 3 | 250m | 512Mi | 2Gi | 10Gi each |
+| OpenSearch | 3 | 500m | 1Gi | 2Gi | 10Gi each |
+| Garage source | 3 | 100m | 256Mi | 1Gi | 10Gi data + 1Gi meta each |
+| Garage backup | 1 | 100m | 256Mi | 1Gi | 20Gi data + 1Gi meta |
 | Caddy | 2 | 50m | 64Mi | 256Mi | none |
 | Bootstrap/migration/pivotal Jobs | transient | 100m | 128Mi | 512Mi | none |
 
 Summed over the defaults: **~3.5 vCPU and ~6.4 GiB of requests**, ~19.5 GiB of
-memory limits (overcommitted, not a guarantee), and **~524 GiB of PVCs**.
+memory limits (overcommitted, not a guarantee), and **~114 GiB of PVCs**.
 The Velero and CloudNativePG operator subcharts default to no requests; budget
 another ~1 vCPU and ~1 GiB for them and for the Kubernetes system pods.
 
 Sizing recommendations:
 
 - **Production HA:** at least **3 worker nodes**, each **4 vCPU / 16 GiB**
-  (12 vCPU / 48 GiB total) and a StorageClass with **~550 GiB** free for the
+  (12 vCPU / 48 GiB total) and a StorageClass with **~130 GiB** free for the
   default PVCs. The anti-affinity in the chart is preferred; set a required
   anti-affinity through the component values if replicas must never share a node.
   Reduce `postgres.storage.size`, `opensearch.persistence.size`,
@@ -100,9 +100,11 @@ Sizing recommendations:
   reduced storage in the local profile below. A 4 vCPU node leaves too little
   CPU for the third PostgreSQL replica and makes the OpenSearch cluster slow to
   form. One node is not HA: all replicas share the same failure domain.
-- The defaults allocate ~90 GiB of layout capacity per source Garage node,
-  below the 100 GiB data PVC. Keep `objectStore.capacityBytes` below the data
-  volume; raise it only with the PVC.
+- The defaults allocate 8 GiB of layout capacity per source Garage node to a
+  10 GiB data PVC. With `replication_factor = 3` every object is stored on all
+  three nodes, so the cluster's usable cookbook capacity is about 8 GiB, not
+  3 × 8 GiB. Raise both `garage.persistence.data.size` and
+  `objectStore.capacityBytes` together for a larger corpus.
 
 ## Cluster requirements
 
