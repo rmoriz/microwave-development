@@ -24,6 +24,10 @@ WARNING: caddy.tls.mode=internal; the edge serves a self-signed certificate.
 Set caddy.tls.mode=secret (with caddy.tls.secretName) or caddy.tls.mode=certManager
 for production.
 {{- end }}
+{{- if eq .Values.caddy.tls.mode "disabled" }}
+WARNING: caddy.tls.mode=disabled; the edge serves plain HTTP. This is for local
+or isolated development clusters only.
+{{- end }}
 
 {{- if and (not .Values.velero.enabled) .Values.backup.velero.enabled }}
 Note: velero.enabled=false with backup.velero.enabled=true renders a Schedule for

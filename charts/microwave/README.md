@@ -52,7 +52,13 @@ helm install microwave charts/microwave -n microwave --create-namespace \
   --atomic --wait --timeout 15m
 ```
 
-The default `caddy.tls.mode: secret` expects the Secret to exist (default name
+For a local or isolated cluster (Docker Desktop, kind) use
+`caddy.tls.mode=disabled`: Caddy serves plain HTTP on 8080, the object-store
+endpoint becomes `http://<s3 host>`, and no certificate is needed. Never use
+this outside development.
+
+The default `caddy.tls.mode: internal` serves a self-signed certificate; for
+production set `caddy.tls.mode: secret` (Secret default name
 `microwave-caddy-tls`). `caddy.tls.mode: certManager` renders a
 `cert-manager.io/v1 Certificate` when `certManager.enabled=true`; set
 `certManager.issuerRef.name` to your issuer.

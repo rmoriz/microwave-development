@@ -49,12 +49,12 @@ spec:
               containerPort: 8443
           readinessProbe:
             tcpSocket:
-              port: https
+              port: {{ if eq .Values.caddy.tls.mode "disabled" }}http{{ else }}https{{ end }}
             periodSeconds: 5
             failureThreshold: 3
           livenessProbe:
             tcpSocket:
-              port: https
+              port: {{ if eq .Values.caddy.tls.mode "disabled" }}http{{ else }}https{{ end }}
             periodSeconds: 30
             failureThreshold: 3
           securityContext:
@@ -67,7 +67,7 @@ spec:
             - name: config
               mountPath: /etc/caddy
               readOnly: true
-            {{- if ne .Values.caddy.tls.mode "internal" }}
+            {{- if and (ne .Values.caddy.tls.mode "internal") (ne .Values.caddy.tls.mode "disabled") }}
             - name: tls
               mountPath: /etc/caddy/tls
               readOnly: true
@@ -94,7 +94,7 @@ spec:
         - name: config
           configMap:
             name: {{ include "microwave.caddyName" . }}-config
-        {{- if ne .Values.caddy.tls.mode "internal" }}
+        {{- if and (ne .Values.caddy.tls.mode "internal") (ne .Values.caddy.tls.mode "disabled") }}
         - name: tls
           secret:
             secretName: {{ default (printf "%s-tls" (include "microwave.caddyName" .)) .Values.caddy.tls.secretName }}

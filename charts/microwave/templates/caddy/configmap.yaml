@@ -12,6 +12,29 @@ data:
       admin off
     }
 
+    {{- if eq .Values.caddy.tls.mode "disabled" }}
+    http://{{ .Values.caddy.hosts.api }}:8080 {
+      encode gzip
+      reverse_proxy {{ include "microwave.fullname" . }}:8000 {
+        header_up Host {host}
+        header_up X-Forwarded-Host {host}
+        header_up X-Forwarded-Proto {scheme}
+        header_up X-Forwarded-For {remote_host}
+      }
+      log
+    }
+    {{- if and .Values.garage.enabled (not .Values.external.objectStore.enabled) }}
+
+    http://{{ .Values.caddy.hosts.s3 }}:8080 {
+      encode gzip
+      request_body {
+        max_size 1GB
+      }
+      reverse_proxy {{ include "microwave.garageSourceName" . }}:3900
+      log
+    }
+    {{- end }}
+    {{- else }}
     http://{{ .Values.caddy.hosts.api }}:8080 {
       redir https://{host}{uri} permanent
     }
@@ -52,5 +75,6 @@ data:
       reverse_proxy {{ include "microwave.garageSourceName" . }}:3900
       log
     }
+    {{- end }}
     {{- end }}
 {{- end }}

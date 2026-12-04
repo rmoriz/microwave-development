@@ -69,6 +69,10 @@ microwave-garage-credentials
 {{- default "microwave-garage-backup" .Values.garageBackup.fullnameOverride }}
 {{- end }}
 
+{{- define "microwave.scheme" -}}
+{{- if eq .Values.caddy.tls.mode "disabled" }}http{{ else }}https{{ end }}
+{{- end }}
+
 {{- define "microwave.opensearchURL" -}}
 {{- if .Values.external.opensearch.enabled }}
 {{- required "external.opensearch.url is required when external.opensearch.enabled=true" .Values.external.opensearch.url }}
@@ -81,7 +85,7 @@ microwave-garage-credentials
 {{- if .Values.external.objectStore.enabled }}
 {{- required "external.objectStore.endpoint is required when external.objectStore.enabled=true" .Values.external.objectStore.endpoint }}
 {{- else }}
-{{- printf "https://%s" .Values.caddy.hosts.s3 }}
+{{- printf "%s://%s" (include "microwave.scheme" .) .Values.caddy.hosts.s3 }}
 {{- end }}
 {{- end }}
 
@@ -112,7 +116,7 @@ data_dir = {{ .Values.microwave.dataDir | quote }}
 [server]
 bind = "0.0.0.0:8000"
 worker_threads = {{ .Values.config.server.workerThreads }}
-public_url = {{ default (printf "https://%s" .Values.caddy.hosts.api) .Values.config.server.publicUrl | quote }}
+public_url = {{ default (printf "%s://%s" (include "microwave.scheme" .) .Values.caddy.hosts.api) .Values.config.server.publicUrl | quote }}
 trusted_proxies = {{ join "," .Values.caddy.trustedProxyCIDRs | quote }}
 {{- with .Values.config.server.defaultOrgname }}
 default_orgname = {{ . | quote }}

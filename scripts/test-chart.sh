@@ -116,6 +116,18 @@ test_caddy() {
   assert_has caddypdb 'maxUnavailable: 1'
 }
 
+test_caddy_disabled() {
+  render plain --set caddy.tls.mode=disabled --set caddy.service.type=NodePort
+  render_only plaincfg templates/caddy/configmap.yaml --set caddy.tls.mode=disabled
+  render_only plainsvc templates/caddy/service.yaml --set caddy.tls.mode=disabled --set caddy.service.type=NodePort
+  assert_has plaincfg 'http://chef.example.com:8080'
+  assert_not plaincfg 'tls /etc/caddy/tls'
+  assert_not plaincfg 'tls internal'
+  assert_not plainsvc 'port: 443'
+  assert_has plain 'http://s3.example.com'
+  assert_has plain 'MW_OBJECT_STORE__ENDPOINT'
+}
+
 test_postgres() {
   render default
   render_only pg templates/postgres/cluster.yaml

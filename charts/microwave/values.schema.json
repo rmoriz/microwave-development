@@ -44,7 +44,7 @@
         "tls": {
           "type": "object",
           "properties": {
-            "mode": { "type": "string", "enum": ["secret", "certManager", "internal"] }
+            "mode": { "type": "string", "enum": ["secret", "certManager", "internal", "disabled"] }
           }
         }
       }
