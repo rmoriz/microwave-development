@@ -322,6 +322,10 @@ test_no_duplicate_resources() {
 
 main() {
   python3 -m unittest scripts/tests/test_garage_bootstrap.py
+  helm repo add cnpg https://cloudnative-pg.github.io/charts >/dev/null 2>&1 || true
+  helm repo add garage https://garagehq.deuxfleurs.fr/_helm >/dev/null 2>&1 || true
+  helm repo add opensearch https://opensearch-project.github.io/helm-charts/ >/dev/null 2>&1 || true
+  helm repo add velero https://vmware-tanzu.github.io/helm-charts >/dev/null 2>&1 || true
   helm dependency build "$CHART" >/dev/null
   helm lint --strict "$CHART"
   for t in $(declare -F | awk '{print $3}' | grep '^test_'); do
