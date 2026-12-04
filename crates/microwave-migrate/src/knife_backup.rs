@@ -2778,6 +2778,29 @@ impl Builder {
                 .get(&(acl.org_name.clone()?, acl.name.clone()))
                 .cloned()
                 .map(|authz| (authz, false)),
+            "policies" => self
+                .object_authz
+                .get(&(acl.org_name.clone()?, "policy".into(), acl.name.clone()))
+                .cloned()
+                .map(|authz| (authz, false)),
+            "policy_groups" => self
+                .object_authz
+                .get(&(
+                    acl.org_name.clone()?,
+                    "policy_group".into(),
+                    acl.name.clone(),
+                ))
+                .cloned()
+                .map(|authz| (authz, false)),
+            "cookbook_artifacts" => self
+                .object_authz
+                .get(&(
+                    acl.org_name.clone()?,
+                    "cookbook_artifact".into(),
+                    acl.name.clone(),
+                ))
+                .cloned()
+                .map(|authz| (authz, false)),
             "nodes" | "roles" | "environments" | "data_bags" | "cookbooks" => self
                 .object_authz
                 .get(&(
@@ -3363,6 +3386,9 @@ fn normalize_acl_kind(kind: &str) -> Option<&'static str> {
         "environments" | "environment" => "environments",
         "data_bags" | "data_bag" | "data" => "data_bags",
         "cookbooks" | "cookbook" => "cookbooks",
+        "policies" | "policy" => "policies",
+        "policy_groups" | "policy_group" => "policy_groups",
+        "cookbook_artifacts" | "cookbook_artifact" => "cookbook_artifacts",
         _ => return None,
     })
 }

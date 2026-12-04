@@ -2104,3 +2104,69 @@ fn malformed_policy_group_file_warns_and_skips() {
         .iter()
         .any(|warning| warning.contains("skipping policy group")));
 }
+
+#[test]
+fn policy_acl_files_target_the_policy_and_group() {
+    let root = tempfile::tempdir().unwrap();
+    let backup = fixture(root.path(), "policy-acl");
+    add_policy_files(
+        &backup,
+        "acme-policy-acl",
+        "alice-policy-acl",
+        "pivotal-policy-acl",
+    );
+
+    let plan = prepare_knife_backup(&backup).unwrap();
+    let policy = &plan.snapshot.policies[0];
+    let group = &plan.snapshot.policy_groups[0];
+    assert!(plan.acl_targets.contains(&policy.authz_id));
+    assert!(plan.acl_targets.contains(&group.authz_id));
+
+    let data = tempfile::tempdir().unwrap();
+    apply_knife_backup_plan_sqlite(
+        data.path(),
+        &plan,
+        &data.path().join("bookshelf"),
+        Compression::None,
+    )
+    .unwrap();
+    let store = SqliteStore::open(&database(data.path())).unwrap();
+    let org = store.find_org("acme-policy-acl").unwrap().unwrap();
+    let alice = store.find_user("alice-policy-acl").unwrap().unwrap();
+    let policy_authz = store
+        .find_acl_target(&org.id, "policies", "app")
+        .unwrap()
+        .unwrap();
+    assert!(store
+        .check_permission(&alice.authz_id, &policy_authz, Permission::Read)
+        .unwrap());
+    let group_authz = store
+        .find_acl_target(&org.id, "policy_groups", "production")
+        .unwrap()
+        .unwrap();
+    assert!(store
+        .check_permission(&alice.authz_id, &group_authz, Permission::Read)
+        .unwrap());
+
+    let options = KnifeBackupApplyOptions {
+        replace_acls: true,
+        ..KnifeBackupApplyOptions::default()
+    };
+    apply_knife_backup_plan_sqlite_with_options(
+        data.path(),
+        &plan,
+        &data.path().join("bookshelf"),
+        Compression::None,
+        &options,
+    )
+    .unwrap();
+    let store = SqliteStore::open(&database(data.path())).unwrap();
+    assert!(store
+        .find_acl_target(&org.id, "policies", "app")
+        .unwrap()
+        .is_some());
+    assert!(store
+        .find_acl_target(&org.id, "policy_groups", "production")
+        .unwrap()
+        .is_some());
+}
