@@ -611,6 +611,13 @@ cleared. Failed imports restore the captured previous ACL/group state. All
 flags affect only the selected import and are echoed in the confirmation
 prompt.
 
+Imports merge by natural key. A snapshot imported into a non-empty store reuses
+the target's ids and authz ids for matching organizations, clients, containers,
+groups, nodes, roles, environments, data bags, cookbooks, policies, policy
+groups, cookbook artifacts, and their versions/checksums/associations. Incoming
+content updates the matched row; target-only rows, grants and secret values are
+left alone. Users remain opt-in through `--merge-users`.
+
 ### Server-side private material
 
 Chef Infra Server (Erlang) stores only public keys for users and clients. A
