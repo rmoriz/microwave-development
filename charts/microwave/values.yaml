@@ -190,6 +190,9 @@ external:
 
 certManager:
   enabled: false
+  issuerRef:
+    name: letsencrypt
+    kind: ClusterIssuer
 
 caddy:
   enabled: true

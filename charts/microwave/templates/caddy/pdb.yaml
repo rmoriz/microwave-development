@@ -1,0 +1,15 @@
+{{- if .Values.caddy.enabled }}
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: {{ include "microwave.caddyName" . }}
+  labels:
+    {{- include "microwave.labels" . | nindent 4 }}
+    app.kubernetes.io/name: caddy
+spec:
+  minAvailable: 1
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: caddy
+      app.kubernetes.io/instance: {{ .Release.Name }}
+{{- end }}

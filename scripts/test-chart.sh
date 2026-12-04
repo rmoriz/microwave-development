@@ -65,8 +65,7 @@ test_secrets_existing() {
   assert_has existing 'secretName: microwave-pivotal'
 }
 
-test_pivotal_reconcile() {
-  render default
+test_pivotal_reconcile() {  render default
   render_only reconcile templates/jobs/pivotal-reconcile.yaml
   render_only pscript templates/jobs/pivotal-script.yaml
   assert_has reconcile 'helm.sh/hook: post-install,post-upgrade'
@@ -85,6 +84,24 @@ test_pivotal_reconcile() {
   render sync --set pivotal.sync.enabled=true
   assert_has sync 'kind: CronJob'
   assert_has sync 'name: test-microwave-pivotal-sync'
+}
+
+test_caddy() {
+  render default
+  render_only caddy templates/caddy/deployment.yaml
+  render_only caddycfg templates/caddy/configmap.yaml
+  render_only caddysvc templates/caddy/service.yaml
+  render_only caddypdb templates/caddy/pdb.yaml
+  assert_count caddy 'replicas: 2' 1
+  assert_has caddy 'name: test-microwave-caddy'
+  assert_has caddy 'checksum/caddyfile'
+  assert_has caddycfg 'reverse_proxy test-microwave:8000'
+  assert_has caddycfg 'reverse_proxy microwave-garage:3900'
+  assert_has caddycfg 'X-Forwarded-Proto'
+  assert_has caddycfg 'X-Forwarded-Host'
+  assert_has caddysvc 'type: LoadBalancer'
+  assert_has caddysvc 'externalTrafficPolicy: Cluster'
+  assert_has caddypdb 'minAvailable: 1'
 }
 
 main() {

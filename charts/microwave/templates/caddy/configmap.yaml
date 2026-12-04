@@ -1,0 +1,52 @@
+{{- if .Values.caddy.enabled }}
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "microwave.caddyName" . }}-config
+  labels:
+    {{- include "microwave.labels" . | nindent 4 }}
+data:
+  Caddyfile: |
+    {
+      auto_https off
+      admin off
+    }
+
+    http://{{ .Values.caddy.hosts.api }}:8080 {
+      redir https://{host}{uri} permanent
+    }
+
+    http://{{ .Values.caddy.hosts.s3 }}:8080 {
+      redir https://{host}{uri} permanent
+    }
+
+    https://{{ .Values.caddy.hosts.api }}:8443 {
+      {{- if eq .Values.caddy.tls.mode "internal" }}
+      tls internal
+      {{- else }}
+      tls /etc/caddy/tls/tls.crt /etc/caddy/tls/tls.key
+      {{- end }}
+      encode gzip
+      reverse_proxy {{ include "microwave.fullname" . }}:8000 {
+        header_up Host {host}
+        header_up X-Forwarded-Host {host}
+        header_up X-Forwarded-Proto {scheme}
+        header_up X-Forwarded-For {remote_host}
+      }
+      log
+    }
+
+    https://{{ .Values.caddy.hosts.s3 }}:8443 {
+      {{- if eq .Values.caddy.tls.mode "internal" }}
+      tls internal
+      {{- else }}
+      tls /etc/caddy/tls/tls.crt /etc/caddy/tls/tls.key
+      {{- end }}
+      encode gzip
+      request_body {
+        max_size 1GB
+      }
+      reverse_proxy {{ include "microwave.garageSourceName" . }}:3900
+      log
+    }
+{{- end }}

@@ -1,0 +1,17 @@
+{{- if and .Values.certManager.enabled (eq .Values.caddy.tls.mode "certManager") }}
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: {{ include "microwave.caddyName" . }}
+  labels:
+    {{- include "microwave.labels" . | nindent 4 }}
+    app.kubernetes.io/name: caddy
+spec:
+  secretName: {{ default (printf "%s-tls" (include "microwave.caddyName" .)) .Values.caddy.tls.secretName }}
+  dnsNames:
+    - {{ .Values.caddy.hosts.api | quote }}
+    - {{ .Values.caddy.hosts.s3 | quote }}
+  issuerRef:
+    name: {{ .Values.certManager.issuerRef.name | quote }}
+    kind: {{ .Values.certManager.issuerRef.kind | quote }}
+{{- end }}
