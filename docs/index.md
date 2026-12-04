@@ -15,6 +15,9 @@ Progress.
   migration route from a legacy Chef Infra Server. TLS, SMTP, external
   backends, and the whole runbook are documented in
   [`docs/deployment.md`](./deployment.md).
+- **[Run it on Kubernetes (Helm)](./kubernetes.md)** — the HA chart: the topology,
+  what it needs in CPU, memory and storage, how to install and upgrade it, and
+  the local Docker Desktop profile.
 - **[Run multi-tenant mode (MTM)](./multi-tenant-mode.md)** — opt-in
   per-organization buckets and the strict form: the required settings, the
   live reload, and the move of an existing organization.

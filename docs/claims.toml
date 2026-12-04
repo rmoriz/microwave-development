@@ -28,6 +28,18 @@ surfaces = [ { path = "docker-compose.yml", needle = "PostgreSQL metadata is" } 
 verify = { kind = "grep", path = "docker-compose.yml", pattern = "database.driver" }
 
 [[claim]]
+id = "kubernetes-ha-helm-chart"
+summary = "The HA Helm chart installs the full topology and documents its resource requirements."
+area = "deployment"
+status = "verified"
+surfaces = [
+  { path = "docs/kubernetes.md", needle = "Resource requirements" },
+  { path = "docs/kubernetes.md", needle = "charts/microwave" },
+  { path = "charts/microwave/README.md", needle = "Resource requirements" },
+]
+verify = { kind = "grep", path = "charts/microwave/README.md", pattern = "Resource requirements" }
+
+[[claim]]
 id = "packaging-example-complete"
 summary = "The example configuration documents every supported block without stale disabled notes."
 area = "deployment"

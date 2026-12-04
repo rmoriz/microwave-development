@@ -1,0 +1,173 @@
+# Kubernetes (Helm)
+
+The [`charts/microwave`](https://github.com/rmoriz/microwave-development/blob/main/charts/microwave/README.md)
+chart is the Kubernetes form of the shared-backend topology in
+[Deployment](./deployment.md#9-ha-layout): stateless Microwave replicas in
+front of CloudNativePG, OpenSearch and Garage, with Caddy as the edge and a
+Velero backup plane.
+
+The chart is opinionated and self-contained. One release installs the
+server, its three backends, the edge, the backup Garage, the operators it uses
+and the bootstrap/migration Jobs. It also supports external PostgreSQL,
+OpenSearch and S3 by disabling the bundled components.
+
+Microwave's multi-replica topology over PostgreSQL is **experimental HA** and
+has not been load-validated. The chart does not change that caveat; see
+[Deployment §9](./deployment.md#9-ha-layout).
+
+## How it works
+
+```text
+clients ──TLS──> Caddy ×2 ──> Microwave ×3 ──> PostgreSQL ×3 (CNPG)
+                    │              ├─────────> OpenSearch ×3
+                    └──> Garage ×3 │
+                                   └─────────> Garage backup ×1  <── Velero,
+                                                          CNPG Barman, rclone
+```
+
+- **Microwave** is stateless: users, organizations, keys, ACLs, OAuth tokens
+  and sessions live in PostgreSQL; cookbook blobs in Garage; the search index in
+  OpenSearch. A pod has an `emptyDir` data directory and shares only the pivotal
+  key/password Secret. There are no sticky sessions.
+- **PostgreSQL** is a three-instance CloudNativePG cluster: a primary, one
+  synchronous standby and one asynchronous standby. The read-write Service
+  follows the primary. Schema migrations run inside the server under an advisory
+  lock, so replicas can start concurrently.
+- **OpenSearch** is a derived three-node index. The security plugin is disabled
+  because the server has no search-auth configuration; the cluster is not routed
+  by Caddy and a NetworkPolicy allows 9200 only from Microwave.
+- **Garage** is the source S3 store: three nodes, one zone per pod,
+  `replication_factor = 3`. The bootstrap Job waits for the nodes, assigns the
+  layout through the admin API and creates the bucket and keys. Caddy exposes the
+  S3 API because the endpoint appears in presigned `/bookshelf` URLs.
+- **Caddy** is the only public component and forwards `Host`,
+  `X-Forwarded-Host`, `X-Forwarded-Proto` and `X-Forwarded-For`.
+- **Backups**: Velero backs up Kubernetes objects; CloudNativePG archives WAL
+  and base backups to a second, single-node Garage; an `rclone` CronJob mirrors
+  the cookbook bucket; OpenSearch is rebuilt with `microwave-ctl reindex`.
+- **Pivotal**: a post-install/post-upgrade/post-rollback Job registers the key
+  and re-applies the password from the `microwave-pivotal` Secret.
+- **Migrations**: a `pre-upgrade` (and `pre-rollback`) hook runs
+  `microwave-server serve --check` with the new image before the rollout and can
+  trigger a CNPG base backup first.
+
+See the
+[chart README](https://github.com/rmoriz/microwave-development/blob/main/charts/microwave/README.md)
+for the request flow, the credential contract, backup/restore order and the
+external-backend switches.
+
+## Resource requirements
+
+The chart sets requests for every bundled component, so pods are `Burstable`
+rather than `BestEffort`. These are starting defaults, not a capacity plan:
+
+| Component | Replicas | CPU request | Memory request | Memory limit | Persistent storage |
+|---|---:|---:|---:|---:|---|
+| Microwave | 3 | 250m | 256Mi | 1Gi | none (`emptyDir`) |
+| PostgreSQL (CNPG) | 3 | 250m | 512Mi | 2Gi | 20Gi each |
+| OpenSearch | 3 | 500m | 1Gi | 2Gi | 20Gi each |
+| Garage source | 3 | 100m | 256Mi | 1Gi | 100Gi data + 1Gi meta each |
+| Garage backup | 1 | 100m | 256Mi | 1Gi | 100Gi data + 1Gi meta |
+| Caddy | 2 | 50m | 64Mi | 256Mi | none |
+| Bootstrap/migration/pivotal Jobs | transient | 100m | 128Mi | 512Mi | none |
+
+The defaults sum to roughly **3.5 vCPU and 6.4 GiB of requests**, about
+**19.5 GiB of memory limits** (overcommitted) and **524 GiB of PVCs**. The Velero
+and CloudNativePG operator subcharts add their own overhead; budget about
+1 vCPU and 1 GiB for them and the Kubernetes system pods.
+
+- **Production HA:** at least three worker nodes, each 4 vCPU / 16 GiB
+  (12 vCPU / 48 GiB total) and roughly 550 GiB of storage for the default PVCs.
+  The chart's anti-affinity is preferred; make it required if replicas must not
+  share a node. Reduce the `*.storage.size` values or use external S3 for a
+  smaller volume.
+- **Single-node demo:** 6 vCPU and 10 GiB with reduced storage. Four vCPU is not
+  enough for the 3/3/3 topology; the third PostgreSQL replica stays `Pending`.
+  One node is not HA.
+
+`objectStore.capacityBytes` (90 GiB by default) is the catalog capacity assigned
+to each source Garage node. Keep it below the data PVC.
+
+## Applying the chart
+
+Prerequisites: Kubernetes 1.29+, Helm 3.14+/4.x, a StorageClass, a TLS
+certificate covering both hostnames (or cert-manager), and three or more nodes
+for failure tolerance. Pods must be able to reach the S3 LoadBalancer address
+(hairpin) or `microwave.hostAliases` must map it to the Caddy Service.
+
+```sh
+helm dependency build charts/microwave
+helm install microwave charts/microwave -n microwave --create-namespace \
+  --set caddy.tls.mode=secret \
+  --set caddy.hosts.api=chef.example.com \
+  --set caddy.hosts.s3=s3.example.com \
+  --set caddy.tls.secretName=chef-example-tls \
+  --atomic --wait --timeout 15m
+```
+
+The Garage bucket is created by a regular Job; Microwave pods wait for it in an
+init container, so `--wait` does not deadlock. `--atomic` rolls back if the
+readiness checks fail.
+
+Verify:
+
+```sh
+kubectl -n microwave get pods
+kubectl -n microwave get cluster microwave-microwave-postgres
+kubectl -n microwave get backupstoragelocation default       # Available
+kubectl -n microwave port-forward svc/microwave-microwave-caddy 8080:80
+curl -H 'Host: chef.example.com' http://127.0.0.1:8080/_status
+```
+
+`/_status` must show `chef_sql`, `bookshelf` and `chef_opensearch` as `pong`.
+
+### GitOps
+
+`secrets.mode: generate` uses Helm's `lookup`, which is empty under
+`helm template`; a GitOps render would rotate credentials on every sync. Use
+`secrets.mode: existing` and create the fixed Secrets yourself:
+`microwave-pivotal`, `microwave-garage-credentials`, `microwave-garage-rpc` and
+`microwave-garage-backup-rpc`. The chart README lists every key.
+
+### Upgrades
+
+`helm upgrade --atomic --wait --timeout 15m` runs the pre-upgrade migration
+hook and the pivotal reconcile. Schema changes are forward-only: `helm rollback`
+restores manifests, not the database. Upgrade the CNPG operator in its own
+release/step, not in the same change as the server, because hooks run before
+regular resources.
+
+### Local profile
+
+For Docker Desktop or kind, use plain HTTP on the edge and reduced storage:
+
+```yaml
+caddy:
+  service: {type: NodePort}
+  hosts: {api: localhost, s3: mw-microwave-caddy}
+  tls: {mode: disabled}
+postgres: {instances: 3, storage: {size: 2Gi}}
+opensearch: {singleNode: false, replicas: 3, persistence: {size: 2Gi}}
+garage:
+  deployment: {replicaCount: 3}
+  garage: {replicationFactor: "3"}
+  persistence: {meta: {size: 512Mi}, data: {size: 2Gi}}
+garagebackup:
+  persistence: {meta: {size: 512Mi}, data: {size: 2Gi}}
+objectStore: {capacityBytes: 1610612736}
+```
+
+The S3 host must be the Caddy Service name (`<release>-microwave-caddy`) so the
+server reaches it through the ClusterIP. Use 6 vCPU and 10 GiB; `tls.mode=disabled`
+is for local clusters only.
+
+## Limits worth knowing
+
+- One release per namespace: Garage/OpenSearch names and credential Secrets are
+  fixed.
+- OpenSearch runs without authentication and is internal-only; do not expose it.
+- The backup Garage is a single node in the same cluster. Copy it off-site for
+  real disaster recovery.
+- `helm uninstall` leaves the Garage, CNPG and Velero CRDs behind.
+- Readiness requires PostgreSQL and the object store, not OpenSearch: a search
+  outage degrades search but keeps the API serving.

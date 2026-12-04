@@ -70,6 +70,7 @@ const config: Config = {
           include: [
             'index.md',
             'deployment.md',
+            'kubernetes.md',
             'multi-tenant-mode.md',
             'cookbook.md',
             'mcp.md',
