@@ -1,0 +1,15 @@
+{{- if .Values.opensearch.enabled }}
+apiVersion: policy/v1
+kind: PodDisruptionBudget
+metadata:
+  name: {{ .Values.opensearch.clusterName }}
+  labels:
+    {{- include "microwave.labels" . | nindent 4 }}
+    app.kubernetes.io/name: opensearch
+spec:
+  minAvailable: 2
+  selector:
+    matchLabels:
+      app.kubernetes.io/name: opensearch
+      app.kubernetes.io/instance: {{ .Release.Name }}
+{{- end }}

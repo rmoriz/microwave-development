@@ -162,6 +162,24 @@ test_garage_bootstrap() {
   assert_has crds 'name: garagenodes.deuxfleurs.fr'
 }
 
+test_opensearch() {
+  render default
+  assert_has default 'name: microwave-opensearch-master'
+  assert_has default 'plugins.security.disabled: true'
+  assert_has default 'name: DISABLE_SECURITY_PLUGIN'
+  assert_has default 'name: microwave-opensearch$'
+  assert_has default 'port: 9200'
+  assert_not default 'opensearch.example.com'
+}
+
+test_opensearch_external() {
+  render search --set opensearch.enabled=false \
+    --set external.opensearch.enabled=true \
+    --set external.opensearch.url=http://search.example:9200
+  assert_has search 'http://search.example:9200'
+  assert_not search 'name: microwave-opensearch-master'
+}
+
 main() {
   helm dependency build "$CHART" >/dev/null
   helm lint --strict "$CHART"
