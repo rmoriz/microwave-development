@@ -72,6 +72,8 @@ spec:
             allowPrivilegeEscalation: false
             capabilities:
               drop: ["ALL"]
+          resources:
+            {{- toYaml .Values.jobs.resources | nindent 12 }}
           volumeMounts:
             - name: script
               mountPath: /scripts

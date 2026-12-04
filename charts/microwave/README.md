@@ -128,7 +128,7 @@ Rotation:
    every key except the one named `microwave-pivotal`.
 
 `pivotal.mode` defaults to `inherit` (follow `secrets.mode`). The chart fixes
-`auth.superuser_name` to `pivotal`; a different name fails render.
+`auth.superuser_name` to `pivotal`. Do not override it in `extraConfig`: the mounted files are named `pivotal.pem`/`pivotal.password`.
 
 An optional `pivotal.sync.enabled=true` adds a CronJob with the same script.
 
@@ -200,6 +200,18 @@ It must be reachable from the nodes and must match the certificate SAN.
   source ServiceAccount.
 - **RPC secrets** (`microwave-garage-rpc`, `microwave-garage-backup-rpc`) are
   parent-owned; rotating one requires restarting that Garage instance.
+- If you change `garage.fullnameOverride`, also set
+  `garageBackup.serviceAccount.name` to the source ServiceAccount; the default
+  is `microwave-garage`.
+- The chart ships **requests** (and some memory limits) for every component so
+  pods are Burstable rather than BestEffort. Override `*.resources` for real
+  sizing; the defaults are deliberately small.
+- `objectStore.capacityBytes` defaults to 90 GiB, below the 100 GiB data PVC.
+  Raise it only if the PVC is larger.
+- `post-install,post-upgrade,post-rollback` pivotal reconciliation and the
+  `pre-upgrade,pre-rollback` migration check are wired; the last hook Job is
+  kept for logs until the next upgrade. Hook ConfigMaps/RBAC use
+  `hook-succeeded` cleanup.
 - **`helm uninstall` leaves CRDs behind**: `garagenodes.deuxfleurs.fr`,
   `clusters.postgresql.cnpg.io`, the Velero CRDs and the CNPG operator CRDs.
   Remove them explicitly if you mean to remove the operators.

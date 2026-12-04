@@ -48,6 +48,8 @@ test_microwave() {
   assert_has mw 'chef_sql'
   assert_has mw 'bookshelf'
   assert_has mw '-ge 90'
+  assert_has mw 'requests:'
+  assert_has mw 'memory:'
   assert_has mw 'exec:'
   assert_has mw '/version'
   assert_has mw 'readinessProbe:'
@@ -85,6 +87,10 @@ test_pivotal_reconcile() {  render default
   assert_has pscript 'microwave-pivotal'
   assert_has pscript '--admin'
   assert_has pscript 'delete-user-key pivotal microwave-pivotal'
+  assert_has reconcile 'post-rollback'
+  render_only jobpull templates/jobs/pivotal-reconcile.yaml \
+    --set pivotal.jobImage=example/job:1 --set pivotal.jobPullPolicy=Always
+  assert_has jobpull 'imagePullPolicy: Always'
   assert_not default 'name: test-microwave-pivotal-sync'
   render sync --set pivotal.sync.enabled=true
   assert_has sync 'kind: CronJob'
@@ -153,6 +159,7 @@ test_garage() {
   assert_has default 'dxflrs/garage:v2.6.0'
   assert_has default 'app.kubernetes.io/name: garageBackup'
   assert_has default 'name: microwave-garage-pdb'
+  assert_has default 'requests:'
 }
 
 test_garage_bootstrap() {
@@ -204,6 +211,10 @@ test_migrate() {
   assert_has mig '--check'
   assert_has mig 'test-microwave-migrate-config-1'
   assert_has mig 'optional: true'
+  assert_has mig 'pre-rollback'
+  assert_has mig '--cacert /var/run/secrets/kubernetes.io/serviceaccount/ca.crt'
+  assert_has cfg 'hook-succeeded'
+  assert_has rbac 'hook-succeeded'
   assert_not mig 'name: test-microwave-config'
   assert_has rbac 'postgresql.cnpg.io'
   assert_has rbac 'resources: \["backups"\]'
@@ -226,6 +237,12 @@ test_backup() {
   assert_has default 'rclone'
   assert_has default '--max-delete'
   assert_has default 'backup.velero.io/backup-volumes-excludes'
+  render_only sched templates/backup/schedule.yaml
+  render_only mirror templates/backup/rclone-cronjob.yaml
+  assert_has sched 'kind: Schedule'
+  assert_has sched 'includedNamespaces:'
+  assert_has mirror 'rclone'
+  assert_has mirror '--max-delete'
 }
 
 test_matrix() {
@@ -289,6 +306,11 @@ main() {
     echo "== $t"
     "$t"
   done
+  if command -v kubeconform >/dev/null 2>&1; then
+    echo "== kubeconform"
+    render kubeconform
+    kubeconform -strict -summary -ignore-missing-schemas "$WORK/kubeconform.yaml"
+  fi
   echo "chart tests passed"
 }
 

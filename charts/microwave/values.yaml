@@ -24,6 +24,7 @@ pivotal:
     enabled: false
     schedule: "*/30 * * * *"
   jobImage: ""
+  jobPullPolicy: ""
 
 config:
   server:
@@ -48,7 +49,12 @@ microwave:
   dataDir: /var/lib/microwave
   configPath: /etc/microwave/microwave.toml
   hostAliases: []
-  resources: {}
+  resources:
+    requests:
+      cpu: 250m
+      memory: 256Mi
+    limits:
+      memory: 1Gi
   podAnnotations: {}
   priorityClassName: ""
   nodeSelector: {}
@@ -64,7 +70,12 @@ postgres:
   storage:
     size: 20Gi
     storageClass: ""
-  resources: {}
+  resources:
+    requests:
+      cpu: 250m
+      memory: 512Mi
+    limits:
+      memory: 2Gi
   tls:
     mode: verify-full
   sync:
@@ -95,7 +106,12 @@ opensearch:
     enabled: true
     size: 20Gi
     storageClass: ""
-  resources: {}
+  resources:
+    requests:
+      cpu: 500m
+      memory: 1Gi
+    limits:
+      memory: 2Gi
   opensearchJavaOpts: "-Xms512M -Xmx512M"
   securityConfig:
     enabled: false
@@ -140,6 +156,12 @@ garage:
   service:
     admin:
       enabled: false
+  resources:
+    requests:
+      cpu: 100m
+      memory: 256Mi
+    limits:
+      memory: 1Gi
   environment:
     - name: GARAGE_ADMIN_TOKEN
       valueFrom:
@@ -178,6 +200,12 @@ garageBackup:
   service:
     admin:
       enabled: false
+  resources:
+    requests:
+      cpu: 100m
+      memory: 256Mi
+    limits:
+      memory: 1Gi
   environment:
     - name: GARAGE_ADMIN_TOKEN
       valueFrom:
@@ -190,8 +218,9 @@ garageBackup:
 objectStore:
   bucket: chef-cookbooks
   pathStyle: true
-  # Layout capacity assigned to each source Garage node (bytes).
-  capacityBytes: 10737418240
+  # Layout capacity assigned to each source Garage node (bytes); keep it below
+  # the data PVC size so a full store cannot fill the disk.
+  capacityBytes: 96636764160
   bootstrapImage: python:3.13-alpine
 
 external:
@@ -234,7 +263,20 @@ caddy:
     type: LoadBalancer
     externalTrafficPolicy: Cluster
     annotations: {}
-  resources: {}
+  resources:
+    requests:
+      cpu: 50m
+      memory: 64Mi
+    limits:
+      memory: 256Mi
+
+jobs:
+  resources:
+    requests:
+      cpu: 100m
+      memory: 128Mi
+    limits:
+      memory: 512Mi
 
 backup:
   velero:

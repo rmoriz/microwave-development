@@ -31,7 +31,7 @@ spec:
           containers:
             - name: reconcile
               image: {{ default (printf "%s:%s" .Values.image.repository .Values.image.tag) .Values.pivotal.jobImage }}
-              imagePullPolicy: {{ .Values.image.pullPolicy }}
+              imagePullPolicy: {{ default .Values.image.pullPolicy .Values.pivotal.jobPullPolicy }}
               command: ["sh", "/scripts/sync.sh"]
               env:
                 - name: MW_CONFIG
@@ -53,6 +53,8 @@ spec:
                 allowPrivilegeEscalation: false
                 capabilities:
                   drop: ["ALL"]
+              resources:
+                {{- toYaml .Values.jobs.resources | nindent 16 }}
               volumeMounts:
                 - name: script
                   mountPath: /scripts

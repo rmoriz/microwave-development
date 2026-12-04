@@ -6,7 +6,7 @@ metadata:
     {{- include "microwave.labels" . | nindent 4 }}
     app.kubernetes.io/component: pivotal
   annotations:
-    helm.sh/hook: post-install,post-upgrade
+    helm.sh/hook: post-install,post-upgrade,post-rollback
     helm.sh/hook-weight: "10"
     helm.sh/hook-delete-policy: before-hook-creation
 spec:
@@ -27,7 +27,7 @@ spec:
       containers:
         - name: reconcile
           image: {{ default (printf "%s:%s" .Values.image.repository .Values.image.tag) .Values.pivotal.jobImage }}
-          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          imagePullPolicy: {{ default .Values.image.pullPolicy .Values.pivotal.jobPullPolicy }}
           command: ["sh", "/scripts/sync.sh"]
           env:
             - name: MW_CONFIG
@@ -49,6 +49,8 @@ spec:
             allowPrivilegeEscalation: false
             capabilities:
               drop: ["ALL"]
+          resources:
+            {{- toYaml .Values.jobs.resources | nindent 12 }}
           volumeMounts:
             - name: script
               mountPath: /scripts

@@ -217,7 +217,8 @@ The chart supports both `pivotal.mode: generate` and `pivotal.mode: existing`,
 with `inherit` (follow `secrets.mode`) as the default. The superuser name is
 fixed to `pivotal`: the key file is `<data_dir>/<auth.superuser_name>.pem`, so
 the chart fails render when `config.auth.superuser_name` is anything else rather
-than mount a file the server would ignore.
+than mount a file the server would ignore; `extraConfig` must not silently
+override `superuser_name`, and the README says so.
 
 **Secret shape** (`microwave-pivotal`):
 

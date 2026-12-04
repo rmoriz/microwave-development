@@ -7,7 +7,7 @@ metadata:
     {{- include "microwave.labels" . | nindent 4 }}
     app.kubernetes.io/component: migrate
   annotations:
-    helm.sh/hook: pre-upgrade
+    helm.sh/hook: pre-upgrade,pre-rollback
     helm.sh/hook-weight: "0"
     helm.sh/hook-delete-policy: before-hook-creation
 spec:
@@ -42,7 +42,7 @@ spec:
               NAME="{{ include "microwave.postgresName" . }}-pre-{{ .Release.Revision }}"
               CLUSTER="{{ include "microwave.postgresName" . }}"
               PAYLOAD="$(printf '{"apiVersion":"postgresql.cnpg.io/v1","kind":"Backup","metadata":{"name":"%s"},"spec":{"cluster":{"name":"%s"},"method":"barmanObjectStore"}}' "$NAME" "$CLUSTER")"
-              CODE="$(curl -sk -o /tmp/create.json -w '%{http_code}' -X POST \
+              CODE="$(curl -s --cacert /var/run/secrets/kubernetes.io/serviceaccount/ca.crt -o /tmp/create.json -w '%{http_code}' -X POST \
                 -H "Authorization: Bearer $TOKEN" -H 'Content-Type: application/json' \
                 --data "$PAYLOAD" \
                 "$API/apis/postgresql.cnpg.io/v1/namespaces/$POD_NAMESPACE/backups")"
@@ -50,7 +50,7 @@ spec:
               i=0
               LIMIT=$(( ${TIMEOUT_SECONDS:-900} / 5 ))
               while [ "$i" -lt "$LIMIT" ]; do
-                CODE="$(curl -sk -o /tmp/backup.json -w '%{http_code}' \
+                CODE="$(curl -s --cacert /var/run/secrets/kubernetes.io/serviceaccount/ca.crt -o /tmp/backup.json -w '%{http_code}' \
                   -H "Authorization: Bearer $TOKEN" \
                   "$API/apis/postgresql.cnpg.io/v1/namespaces/$POD_NAMESPACE/backups/$NAME")"
                 if [ "$CODE" = 200 ] && grep -q '"phase":"completed"' /tmp/backup.json; then
@@ -81,6 +81,8 @@ spec:
             allowPrivilegeEscalation: false
             capabilities:
               drop: ["ALL"]
+          resources:
+            {{- toYaml .Values.jobs.resources | nindent 12 }}
       {{- end }}
       containers:
         - name: migrate
@@ -110,6 +112,8 @@ spec:
             allowPrivilegeEscalation: false
             capabilities:
               drop: ["ALL"]
+          resources:
+            {{- toYaml .Values.jobs.resources | nindent 12 }}
           volumeMounts:
             - name: config
               mountPath: {{ .Values.microwave.configPath }}
