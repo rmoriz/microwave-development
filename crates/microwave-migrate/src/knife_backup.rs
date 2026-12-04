@@ -17,7 +17,8 @@ use microwave_objectstore::{md5_hex, LocalObjectStore, ObjectStore};
 use microwave_store::{
     parse_version, AclEntry, ActorKeyRow, ActorType, AuthzAclActorRow, AuthzAclGroupRow,
     AuthzEntityRow, AuthzGroupActorRow, AuthzGroupGroupRow, AuthzRepository, ChecksumRow,
-    ClientRow, ContainerRow, CookbookRow, CookbookVersionChecksumRow, CookbookVersionRow,
+    ClientRow, ContainerRow, CookbookArtifactRow, CookbookArtifactVersionChecksumRow,
+    CookbookArtifactVersionRow, CookbookRow, CookbookVersionChecksumRow, CookbookVersionRow,
     DataBagItemRow, GlobalContainerRow, GlobalGroupRow, GroupMembers, GroupRow, IdentityRepository,
     NamedObjectRow, NodeRow, OrgRow, OrgUserAssociationRow, OrgUserInviteRow, Permission,
     PolicyGroupRevisionAssociationRow, PolicyGroupRow, PolicyRevisionRow, PolicyRow, StoreError,
@@ -83,6 +84,8 @@ pub struct KnifeBackupSummary {
     pub cookbooks: usize,
     pub cookbook_versions: usize,
     pub cookbook_files: usize,
+    pub cookbook_artifacts: usize,
+    pub cookbook_artifact_versions: usize,
     pub policies: usize,
     pub policy_revisions: usize,
     pub policy_groups: usize,
@@ -98,8 +101,9 @@ impl KnifeBackupSummary {
         format!(
             "{} users, {} organizations, {} clients, {} keys, {} containers, {} groups, \
              {} nodes, {} roles, {} environments, {} data bags ({} items), {} cookbooks \
-             ({} versions, {} files), {} policies ({} revisions), {} policy groups, \
-             {} checksums, {} ACLs, {} blobs",
+             ({} versions, {} files), {} cookbook artifacts ({} versions), \
+             {} policies ({} revisions), {} policy groups, {} checksums, {} ACLs, \
+             {} blobs",
             self.users,
             self.organizations,
             self.clients,
@@ -114,6 +118,8 @@ impl KnifeBackupSummary {
             self.cookbooks,
             self.cookbook_versions,
             self.cookbook_files,
+            self.cookbook_artifacts,
+            self.cookbook_artifact_versions,
             self.policies,
             self.policy_revisions,
             self.policy_groups,
@@ -1115,6 +1121,7 @@ struct Builder {
     object_authz: HashMap<(String, String, String), String>,
     cookbook_ids: HashMap<(String, String), i64>,
     cookbook_authz: HashMap<(String, String), String>,
+    cookbook_artifact_ids: HashMap<(String, String), i64>,
     pending_acls: Vec<PendingAcl>,
     acl_targets: HashSet<String>,
     backup_group_authz_ids: HashSet<String>,
@@ -1134,6 +1141,8 @@ struct Builder {
     seen_checksums: HashSet<(String, String)>,
     seen_cookbooks: HashSet<(String, String)>,
     seen_cookbook_versions: HashSet<(String, String)>,
+    seen_cookbook_artifacts: HashSet<(String, String)>,
+    seen_cookbook_artifact_versions: HashSet<(String, String, String)>,
     seen_policies: HashSet<(String, String)>,
     seen_policy_revisions: HashSet<(String, String, String)>,
     seen_policy_groups: HashSet<(String, String)>,
@@ -1161,6 +1170,7 @@ impl Builder {
             object_authz: HashMap::new(),
             cookbook_ids: HashMap::new(),
             cookbook_authz: HashMap::new(),
+            cookbook_artifact_ids: HashMap::new(),
             pending_acls: Vec::new(),
             acl_targets: HashSet::new(),
             backup_group_authz_ids: HashSet::new(),
@@ -1180,6 +1190,8 @@ impl Builder {
             seen_checksums: HashSet::new(),
             seen_cookbooks: HashSet::new(),
             seen_cookbook_versions: HashSet::new(),
+            seen_cookbook_artifacts: HashSet::new(),
+            seen_cookbook_artifact_versions: HashSet::new(),
             seen_policies: HashSet::new(),
             seen_policy_revisions: HashSet::new(),
             seen_policy_groups: HashSet::new(),
@@ -1632,6 +1644,7 @@ impl Builder {
         self.read_named_objects(&name, dir)?;
         self.read_data_bags(&name, dir)?;
         self.read_cookbooks(&name, dir)?;
+        self.read_cookbook_artifacts(&name, dir)?;
         self.read_policies(&name, dir)?;
         self.read_policy_groups(&name, dir)?;
         self.read_members(&name, dir)?;
@@ -2307,6 +2320,198 @@ impl Builder {
         }
         self.summary.cookbook_versions += 1;
         Ok(())
+    }
+
+    // ------------------------------------------------------------------
+    // Cookbook artifacts
+    // ------------------------------------------------------------------
+
+    fn read_cookbook_artifacts(&mut self, org_name: &str, dir: &Path) -> Result<(), MigrateError> {
+        let Some(org_id) = self.org_ids.get(org_name).cloned() else {
+            return Ok(());
+        };
+        for artifact_dir in sorted_entries_within(dir, &dir.join("cookbook_artifacts"))? {
+            reject_symlink(&artifact_dir)?;
+            if !artifact_dir.is_dir() {
+                continue;
+            }
+            let dir_name = dir_name(&artifact_dir).unwrap_or_default();
+            let Some((prefix, identifier)) = dir_name.rsplit_once('-') else {
+                self.warn(format!(
+                    "skipping cookbook artifact {} without a name-identifier directory",
+                    artifact_dir.display()
+                ));
+                continue;
+            };
+            if !valid_artifact_identifier(identifier) {
+                self.warn(format!(
+                    "skipping cookbook artifact {} with invalid identifier {identifier:?}",
+                    artifact_dir.display()
+                ));
+                continue;
+            }
+            let metadata_source = self.read_artifact_metadata(&artifact_dir, prefix)?;
+            let Some(name) = string_field(&metadata_source, "name")
+                .filter(|name| !name.is_empty())
+                .or_else(|| (!prefix.is_empty()).then(|| prefix.to_string()))
+            else {
+                self.warn(format!(
+                    "skipping cookbook artifact {} without a name",
+                    artifact_dir.display()
+                ));
+                continue;
+            };
+            if prefix != name {
+                self.warn(format!(
+                    "cookbook artifact directory {prefix:?} contains metadata name {name:?}; using the metadata name"
+                ));
+            }
+            let version = string_field(&metadata_source, "version").unwrap_or_default();
+            let mut metadata = metadata_source.as_object().cloned().unwrap_or_default();
+            metadata.insert("name".into(), json!(name));
+            metadata.insert("version".into(), json!(version));
+            metadata.entry("attributes").or_insert_with(|| json!({}));
+            metadata.entry("dependencies").or_insert_with(|| json!({}));
+            metadata
+                .entry("long_description")
+                .or_insert_with(|| json!(""));
+
+            let artifact_key = (org_name.to_string(), name.clone());
+            let artifact_id = *self
+                .cookbook_artifact_ids
+                .entry(artifact_key.clone())
+                .or_insert_with(|| {
+                    synthetic_i64(&format!("cookbook_artifact:id:{org_name}:{name}"))
+                });
+            let artifact_authz = self
+                .object_authz
+                .entry((
+                    org_name.to_string(),
+                    "cookbook_artifact".into(),
+                    name.clone(),
+                ))
+                .or_insert_with(|| stable_id(&format!("cookbook_artifact:authz:{org_name}:{name}")))
+                .clone();
+            self.ensure_authz(&artifact_authz, "object", Some(&org_id));
+            if self.seen_cookbook_artifacts.insert(artifact_key) {
+                self.data.cookbook_artifacts.push(CookbookArtifactRow {
+                    id: artifact_id,
+                    org_id: org_id.clone(),
+                    name: name.clone(),
+                    authz_id: artifact_authz,
+                });
+                self.summary.cookbook_artifacts += 1;
+            }
+            if !self.seen_cookbook_artifact_versions.insert((
+                org_name.to_string(),
+                name.clone(),
+                identifier.to_string(),
+            )) {
+                self.warn(format!(
+                    "duplicate cookbook artifact {name} {identifier}; keeping the first"
+                ));
+                continue;
+            }
+
+            let files = collect_cookbook_files(&artifact_dir)?;
+            let mut segments: BTreeMap<&str, Vec<Value>> = BTreeMap::new();
+            let mut all_files = Vec::new();
+            let mut checksums = Vec::new();
+            for (relative, bytes) in &files {
+                let checksum = md5_hex(bytes);
+                checksums.push(checksum.clone());
+                if self
+                    .seen_checksums
+                    .insert((org_id.clone(), checksum.clone()))
+                {
+                    self.data.checksums.push(ChecksumRow {
+                        org_id: org_id.clone(),
+                        checksum: checksum.clone(),
+                        created_at: self.generated_at.clone(),
+                    });
+                    self.summary.checksums += 1;
+                }
+                self.blobs
+                    .entry((org_id.clone(), checksum.clone()))
+                    .or_insert_with(|| bytes.clone());
+                let segment = cookbook_segment(relative);
+                let filename = relative.rsplit('/').next().unwrap_or(relative);
+                let spec = json!({
+                    "name": filename,
+                    "path": relative,
+                    "checksum": checksum,
+                    "specificity": cookbook_specificity(relative),
+                });
+                segments.entry(segment).or_default().push(spec.clone());
+                all_files.push(spec);
+            }
+            checksums.sort();
+            checksums.dedup();
+
+            let mut manifest = Map::new();
+            manifest.insert("name".into(), json!(name));
+            manifest.insert("identifier".into(), json!(identifier));
+            manifest.insert("version".into(), json!(version));
+            manifest.insert("metadata".into(), Value::Object(metadata.clone()));
+            manifest.insert("all_files".into(), Value::Array(all_files));
+            for segment in SEGMENTS {
+                manifest.insert(
+                    segment.into(),
+                    Value::Array(segments.remove(segment).unwrap_or_default()),
+                );
+            }
+            let manifest_text = serde_json::to_string(&Value::Object(manifest))
+                .map_err(MigrateError::InvalidJson)?;
+            let metadata_text = serde_json::to_string(&Value::Object(metadata))
+                .map_err(MigrateError::InvalidJson)?;
+
+            let version_id = synthetic_i64(&format!(
+                "cookbook_artifact_version:id:{org_name}:{name}:{identifier}"
+            ));
+            self.data
+                .cookbook_artifact_versions
+                .push(CookbookArtifactVersionRow {
+                    id: version_id,
+                    cookbook_artifact_id: artifact_id,
+                    org_id: org_id.clone(),
+                    identifier: identifier.to_string(),
+                    metadata: Some(metadata_text),
+                    serialized_object: Some(manifest_text),
+                    created_at: self.generated_at.clone(),
+                    created_by: String::new(),
+                });
+            for checksum in checksums {
+                self.data.cookbook_artifact_version_checksums.push(
+                    CookbookArtifactVersionChecksumRow {
+                        cookbook_artifact_version_id: version_id,
+                        org_id: org_id.clone(),
+                        checksum,
+                    },
+                );
+            }
+            self.summary.cookbook_artifact_versions += 1;
+        }
+        Ok(())
+    }
+
+    fn read_artifact_metadata(
+        &mut self,
+        dir: &Path,
+        fallback_name: &str,
+    ) -> Result<Value, MigrateError> {
+        let json_path = dir.join("metadata.json");
+        let rb_path = dir.join("metadata.rb");
+        if json_path.is_file() {
+            return read_json(&json_path);
+        }
+        if rb_path.is_file() {
+            return parse_metadata_rb(&rb_path);
+        }
+        self.warn(format!(
+            "cookbook artifact {} has no metadata.rb or metadata.json; using the directory name",
+            dir.display()
+        ));
+        Ok(json!({"name": fallback_name}))
     }
 
     // ------------------------------------------------------------------
@@ -3371,6 +3576,14 @@ fn member_username(value: &Value) -> Option<String> {
             value
                 .get("organization_user")
                 .and_then(|user| string_field(user, "username"))
+        })
+}
+
+fn valid_artifact_identifier(identifier: &str) -> bool {
+    !identifier.is_empty()
+        && identifier.len() <= 255
+        && identifier.chars().all(|character| {
+            character.is_ascii_alphanumeric() || matches!(character, '_' | '.' | '-' | ':')
         })
 }
 

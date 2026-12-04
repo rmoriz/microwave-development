@@ -2170,3 +2170,77 @@ fn policy_acl_files_target_the_policy_and_group() {
         .unwrap()
         .is_some());
 }
+
+const ARTIFACT_IDENTIFIER: &str = "deadbeefcafebabe";
+
+fn add_artifact_files(backup: &Path, org: &str) -> std::path::PathBuf {
+    let artifact = backup
+        .join("organizations")
+        .join(org)
+        .join("cookbook_artifacts")
+        .join(format!("app-{ARTIFACT_IDENTIFIER}"));
+    write_text(&artifact.join("metadata.rb"), METADATA_RB);
+    write_text(&artifact.join("recipes/default.rb"), RECIPE);
+    write_text(&artifact.join("files/default/fixture.txt"), COOKBOOK_FILE);
+    artifact
+}
+
+#[test]
+fn imports_policyfile_cookbook_artifacts_with_manifests_and_blobs() {
+    let root = tempfile::tempdir().unwrap();
+    let backup = fixture(root.path(), "artifact");
+    let artifact_dir = add_artifact_files(&backup, "acme-artifact");
+
+    let plan = prepare_knife_backup(&backup).unwrap();
+    assert_eq!(plan.summary.cookbook_artifacts, 1);
+    assert_eq!(plan.summary.cookbook_artifact_versions, 1);
+    assert_eq!(plan.snapshot.cookbook_artifacts.len(), 1);
+    assert_eq!(plan.snapshot.cookbook_artifact_versions.len(), 1);
+
+    let artifact = &plan.snapshot.cookbook_artifacts[0];
+    assert_eq!(artifact.name, "app");
+    let version = &plan.snapshot.cookbook_artifact_versions[0];
+    assert_eq!(version.identifier, ARTIFACT_IDENTIFIER);
+    assert_eq!(version.cookbook_artifact_id, artifact.id);
+
+    let manifest: Value =
+        serde_json::from_str(version.serialized_object.as_deref().unwrap()).unwrap();
+    assert_eq!(manifest["name"], "app");
+    assert_eq!(manifest["identifier"], ARTIFACT_IDENTIFIER);
+    assert_eq!(manifest["version"], "1.2.3");
+    assert!(manifest["cookbook_name"].is_null());
+    let recipe = manifest["recipes"].as_array().unwrap().first().unwrap();
+    let recipe_checksum = recipe["checksum"].as_str().unwrap();
+    assert!(manifest["all_files"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|file| file["checksum"] == recipe_checksum));
+    assert!(version
+        .metadata
+        .as_deref()
+        .unwrap()
+        .contains("\"name\":\"app\""));
+
+    let data = tempfile::tempdir().unwrap();
+    let bookshelf = data.path().join("bookshelf");
+    apply_knife_backup_plan_sqlite(data.path(), &plan, &bookshelf, Compression::None).unwrap();
+    let store = SqliteStore::open(&database(data.path())).unwrap();
+    let org = store.find_org("acme-artifact").unwrap().unwrap();
+    let stored = store
+        .find_cookbook_artifact_version(&org.id, "app", ARTIFACT_IDENTIFIER)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        stored.manifest,
+        *version.serialized_object.as_ref().unwrap()
+    );
+    assert!(!stored.checksums.is_empty());
+    for checksum in &stored.checksums {
+        assert!(bookshelf
+            .join(format!("organization-{}", org.id))
+            .join(format!("checksum-{checksum}"))
+            .is_file());
+    }
+    assert!(artifact_dir.is_dir());
+}
