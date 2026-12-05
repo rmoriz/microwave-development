@@ -1,8 +1,11 @@
+//! Container CRUD and its admin-only authorization rules.
+
 mod support;
 
 use axum::http::StatusCode;
 use microwave_crypto::SignVersion;
 use microwave_store::ActorType;
+use microwave_store::Admin;
 use serde_json::Value;
 use tower::ServiceExt;
 
@@ -23,7 +26,7 @@ async fn request(
             user,
         ))
         .await
-        .unwrap();
+        .expect("router accepts the signed request");
     let status = response.status();
     let value = support::response_json(response).await;
     (status, value)
@@ -38,7 +41,11 @@ async fn create_org(app: &axum::Router) {
         "pivotal",
     )
     .await;
-    assert_eq!(status, StatusCode::CREATED);
+    assert_eq!(
+        status,
+        StatusCode::CREATED,
+        "organization should be created"
+    );
 }
 
 fn add_user(state: &microwave_api::AppState, name: &str) -> String {
@@ -50,32 +57,154 @@ fn add_user(state: &microwave_api::AppState, name: &str) -> String {
             "bcrypt",
             "h",
             "s",
-            false,
+            Admin::No,
         )
-        .unwrap();
+        .expect("user is created");
     state
         .sqlite()
         .add_actor_key(&user.id, ActorType::User, "default", support::PUBLIC_KEY)
-        .unwrap();
+        .expect("actor key is added");
     user.authz_id
 }
 
 fn associate_user(state: &microwave_api::AppState, username: &str) {
-    let org = state.sqlite().find_org("acme").unwrap().unwrap();
-    let user = state.sqlite().find_user(username).unwrap().unwrap();
+    let org = state
+        .sqlite()
+        .find_org("acme")
+        .expect("org lookup succeeds")
+        .expect("acme exists");
+    let user = state
+        .sqlite()
+        .find_user(username)
+        .expect("user lookup succeeds")
+        .expect("user exists");
     state
         .sqlite()
         .associate_user_org(&org.id, &user.id)
-        .unwrap();
+        .expect("user is associated");
 }
 
 fn add_member(state: &microwave_api::AppState, org_name: &str, group: &str, authz_id: &str) {
-    let org = state.sqlite().find_org(org_name).unwrap().unwrap();
-    let group = state.sqlite().find_group(&org.id, group).unwrap().unwrap();
+    let org = state
+        .sqlite()
+        .find_org(org_name)
+        .expect("org lookup succeeds")
+        .expect("org exists");
+    let group = state
+        .sqlite()
+        .find_group(&org.id, group)
+        .expect("group lookup succeeds")
+        .expect("group exists");
     state
         .sqlite()
         .add_group_member(&group.authz_id, authz_id)
-        .unwrap();
+        .expect("group membership is added");
+}
+
+/// Creating a container validates its id, rejects duplicates, and is
+/// admin-only.
+async fn assert_creation_rules(app: &axum::Router) {
+    let (status, created) = request(
+        app,
+        "POST",
+        "/organizations/acme/containers",
+        br#"{"id":"test-container","containerpath":"/"}"#,
+        "admin",
+    )
+    .await;
+    assert_eq!(status, StatusCode::CREATED, "container should be created");
+    assert_eq!(
+        created["uri"], "http://0.0.0.0:8000/organizations/acme/containers/test-container",
+        "created container should point at its named url"
+    );
+    let (status, _) = request(
+        app,
+        "POST",
+        "/organizations/acme/containers",
+        br#"{"id":"test-container","containerpath":"/"}"#,
+        "admin",
+    )
+    .await;
+    assert_eq!(status, StatusCode::CONFLICT, "duplicate id should conflict");
+    let (status, _) = request(
+        app,
+        "POST",
+        "/organizations/acme/containers",
+        br#"{"containerpath":"/"}"#,
+        "admin",
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::BAD_REQUEST,
+        "invalid create body should be rejected"
+    );
+    let (status, _) = request(
+        app,
+        "POST",
+        "/organizations/acme/containers",
+        br#"{"id":"bad container","containerpath":"/"}"#,
+        "admin",
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::BAD_REQUEST,
+        "invalid create body should be rejected"
+    );
+    let (status, _) = request(
+        app,
+        "POST",
+        "/organizations/acme/containers",
+        br#"{"id":"by-normal","containerpath":"/"}"#,
+        "normal",
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "non-admin should not create");
+}
+
+/// Deleting a container is admin-only, and the container is gone afterwards.
+async fn assert_deletion_rules(app: &axum::Router) {
+    let (status, _) = request(
+        app,
+        "DELETE",
+        "/organizations/acme/containers/clients",
+        b"",
+        "admin",
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "non-admin should not delete");
+    let (status, _) = request(
+        app,
+        "DELETE",
+        "/organizations/acme/containers/test-container",
+        b"",
+        "normal",
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "non-admin should not delete");
+    let (status, _) = request(
+        app,
+        "DELETE",
+        "/organizations/acme/containers/test-container",
+        b"",
+        "admin",
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "admin delete should succeed");
+    let (status, _) = request(
+        app,
+        "GET",
+        "/organizations/acme/containers/test-container",
+        b"",
+        "admin",
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::NOT_FOUND,
+        "deleted container should be gone"
+    );
 }
 
 #[tokio::test]
@@ -110,55 +239,7 @@ async fn container_crud_and_authorization() {
     .await;
     assert_eq!(status, StatusCode::FORBIDDEN);
 
-    let (status, created) = request(
-        &app,
-        "POST",
-        "/organizations/acme/containers",
-        br#"{"id":"test-container","containerpath":"/"}"#,
-        "admin",
-    )
-    .await;
-    assert_eq!(status, StatusCode::CREATED);
-    assert_eq!(
-        created["uri"],
-        "http://0.0.0.0:8000/organizations/acme/containers/test-container"
-    );
-    let (status, _) = request(
-        &app,
-        "POST",
-        "/organizations/acme/containers",
-        br#"{"id":"test-container","containerpath":"/"}"#,
-        "admin",
-    )
-    .await;
-    assert_eq!(status, StatusCode::CONFLICT);
-    let (status, _) = request(
-        &app,
-        "POST",
-        "/organizations/acme/containers",
-        br#"{"containerpath":"/"}"#,
-        "admin",
-    )
-    .await;
-    assert_eq!(status, StatusCode::BAD_REQUEST);
-    let (status, _) = request(
-        &app,
-        "POST",
-        "/organizations/acme/containers",
-        br#"{"id":"bad container","containerpath":"/"}"#,
-        "admin",
-    )
-    .await;
-    assert_eq!(status, StatusCode::BAD_REQUEST);
-    let (status, _) = request(
-        &app,
-        "POST",
-        "/organizations/acme/containers",
-        br#"{"id":"by-normal","containerpath":"/"}"#,
-        "normal",
-    )
-    .await;
-    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_creation_rules(&app).await;
 
     let (status, container) = request(
         &app,
@@ -186,40 +267,5 @@ async fn container_crud_and_authorization() {
     .await;
     assert_eq!(status, StatusCode::FORBIDDEN);
 
-    let (status, _) = request(
-        &app,
-        "DELETE",
-        "/organizations/acme/containers/clients",
-        b"",
-        "admin",
-    )
-    .await;
-    assert_eq!(status, StatusCode::FORBIDDEN);
-    let (status, _) = request(
-        &app,
-        "DELETE",
-        "/organizations/acme/containers/test-container",
-        b"",
-        "normal",
-    )
-    .await;
-    assert_eq!(status, StatusCode::FORBIDDEN);
-    let (status, _) = request(
-        &app,
-        "DELETE",
-        "/organizations/acme/containers/test-container",
-        b"",
-        "admin",
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK);
-    let (status, _) = request(
-        &app,
-        "GET",
-        "/organizations/acme/containers/test-container",
-        b"",
-        "admin",
-    )
-    .await;
-    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_deletion_rules(&app).await;
 }

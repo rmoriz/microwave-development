@@ -1,3 +1,5 @@
+//! Node CRUD and payload validation across the API versions.
+
 mod support;
 
 use axum::http::StatusCode;
@@ -17,8 +19,12 @@ async fn create_org(app: &axum::Router) {
             "pivotal",
         ))
         .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::CREATED);
+        .expect("the router handles the organization create request");
+    assert_eq!(
+        response.status(),
+        StatusCode::CREATED,
+        "creating the acme fixture organization must succeed"
+    );
 }
 
 async fn request(app: &axum::Router, method: &str, path: &str, body: &[u8]) -> Response {
@@ -79,9 +85,18 @@ async fn list_environment_nodes(app: &axum::Router, environment: &str) -> Respon
 }
 
 async fn assert_error(response: Response, status: StatusCode, message: &str) {
-    assert_eq!(response.status(), status);
+    assert_eq!(
+        response.status(),
+        status,
+        "expected status {status}, got {}",
+        response.status()
+    );
     let body = support::response_json(response).await;
-    assert_eq!(body, json!({ "error": [message] }));
+    assert_eq!(
+        body,
+        json!({ "error": [message] }),
+        "expected the Chef error envelope carrying {message:?}, got {body}"
+    );
 }
 
 #[tokio::test]

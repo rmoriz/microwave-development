@@ -5,6 +5,14 @@ use rusqlite::{params, OptionalExtension};
 impl SqliteStore {
     /// Read a raw key/value pair. Commands use namespaced keys so unrelated
     /// features cannot collide.
+    ///
+    /// Returns `None` when the key has never been written. A row that exists
+    /// with a `NULL` value also reads as `None`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Sqlite`] when the lookup fails, for example because
+    /// the connection is closed.
     pub fn get_kv(&self, key: &str) -> Result<Option<String>, StoreError> {
         let connection = self.connection();
         Ok(connection
@@ -15,6 +23,14 @@ impl SqliteStore {
     }
 
     /// Insert or replace a raw key/value pair.
+    ///
+    /// The write is committed before the call returns and replaces any previous
+    /// value for `key` in place.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Sqlite`] when the upsert fails, for example because
+    /// the connection is closed.
     pub fn set_kv(&self, key: &str, value: &str) -> Result<(), StoreError> {
         let connection = self.connection();
         connection.execute(
@@ -27,6 +43,11 @@ impl SqliteStore {
     }
 
     /// Remove a raw key/value pair. Returns `true` when a row was deleted.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Sqlite`] when the delete fails, for example because
+    /// the connection is closed.
     pub fn remove_kv(&self, key: &str) -> Result<bool, StoreError> {
         let connection = self.connection();
         let changed = connection.execute("DELETE FROM kvpair WHERE key = ?1", [key])?;

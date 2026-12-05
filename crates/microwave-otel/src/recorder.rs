@@ -1,4 +1,4 @@
-//! Recorder implementation over synchronous OTel instruments.
+//! Recorder implementation over synchronous `OTel` instruments.
 //!
 //! One instrument per catalogue row is registered here on the
 //! `microwave-server` meter. Attribute names follow the metric catalogue in
@@ -50,7 +50,10 @@ pub(crate) const INSTRUMENTS: &[InstrumentSpec] = &[
 
 /// The catalogue row for an instrument name.
 fn spec(otlp: &'static str) -> &'static InstrumentSpec {
-    debug_assert!(CATALOGUE.iter().any(|(name, _)| *name == otlp));
+    debug_assert!(
+        CATALOGUE.iter().any(|(name, _)| *name == otlp),
+        "{otlp} must be a catalogue name"
+    );
     INSTRUMENTS
         .iter()
         .find(|spec| spec.otlp == otlp)
@@ -237,8 +240,8 @@ mod tests {
             .get_finished_metrics()
             .unwrap()
             .iter()
-            .flat_map(|resource| resource.scope_metrics())
-            .flat_map(|scope| scope.metrics())
+            .flat_map(opentelemetry_sdk::metrics::data::ResourceMetrics::scope_metrics)
+            .flat_map(opentelemetry_sdk::metrics::data::ScopeMetrics::metrics)
             .filter(|metric| metric.name() == name)
             .flat_map(|metric| match metric.data() {
                 AggregatedMetrics::F64(MetricData::Histogram(histogram)) => histogram
@@ -256,8 +259,8 @@ mod tests {
             .get_finished_metrics()
             .unwrap()
             .iter()
-            .flat_map(|resource| resource.scope_metrics())
-            .flat_map(|scope| scope.metrics())
+            .flat_map(opentelemetry_sdk::metrics::data::ResourceMetrics::scope_metrics)
+            .flat_map(opentelemetry_sdk::metrics::data::ScopeMetrics::metrics)
             .filter(|metric| metric.name() == name)
             .flat_map(|metric| match metric.data() {
                 AggregatedMetrics::U64(MetricData::Sum(sum)) => sum
@@ -275,13 +278,14 @@ mod tests {
             .get_finished_metrics()
             .unwrap()
             .iter()
-            .flat_map(|resource| resource.scope_metrics())
-            .flat_map(|scope| scope.metrics())
+            .flat_map(opentelemetry_sdk::metrics::data::ResourceMetrics::scope_metrics)
+            .flat_map(opentelemetry_sdk::metrics::data::ScopeMetrics::metrics)
             .find(|metric| metric.name() == name)
             .and_then(|metric| match metric.data() {
-                AggregatedMetrics::U64(MetricData::Gauge(gauge)) => {
-                    gauge.data_points().next().map(|point| point.value())
-                }
+                AggregatedMetrics::U64(MetricData::Gauge(gauge)) => gauge
+                    .data_points()
+                    .next()
+                    .map(opentelemetry_sdk::metrics::data::GaugeDataPoint::value),
                 _ => None,
             })
     }
@@ -292,8 +296,8 @@ mod tests {
             .get_finished_metrics()
             .unwrap()
             .iter()
-            .flat_map(|resource| resource.scope_metrics())
-            .flat_map(|scope| scope.metrics())
+            .flat_map(opentelemetry_sdk::metrics::data::ResourceMetrics::scope_metrics)
+            .flat_map(opentelemetry_sdk::metrics::data::ScopeMetrics::metrics)
             .filter(|metric| metric.name() == name)
             .map(|metric| match metric.data() {
                 AggregatedMetrics::F64(MetricData::Histogram(histogram)) => {
@@ -310,8 +314,8 @@ mod tests {
             .get_finished_metrics()
             .unwrap()
             .iter()
-            .flat_map(|resource| resource.scope_metrics())
-            .flat_map(|scope| scope.metrics())
+            .flat_map(opentelemetry_sdk::metrics::data::ResourceMetrics::scope_metrics)
+            .flat_map(opentelemetry_sdk::metrics::data::ScopeMetrics::metrics)
             .find(|metric| metric.name() == name)
             .and_then(|metric| match metric.data() {
                 AggregatedMetrics::F64(MetricData::Histogram(histogram)) => histogram
@@ -327,7 +331,8 @@ mod tests {
     async fn records_into_an_in_memory_provider() {
         let metrics = Arc::new(Metrics::new());
         let exporter = opentelemetry_sdk::metrics::InMemoryMetricExporter::default();
-        let guard = super::testing::init_with_exporter(metrics.clone(), exporter.clone()).unwrap();
+        let guard =
+            super::testing::init_with_exporter(Arc::clone(&metrics), exporter.clone()).unwrap();
         metrics.record_http(
             "/_status",
             "GET",
@@ -382,7 +387,7 @@ mod tests {
     async fn maps_the_request_attributes_and_the_scheme() {
         let metrics = Arc::new(Metrics::new());
         let exporter = InMemoryMetricExporter::default();
-        let guard = testing::init_with_exporter(metrics.clone(), exporter.clone()).unwrap();
+        let guard = testing::init_with_exporter(Arc::clone(&metrics), exporter.clone()).unwrap();
         metrics.record_http(
             "/organizations/acme/nodes",
             "GET",
@@ -413,7 +418,7 @@ mod tests {
     async fn records_limits_decisions() {
         let metrics = Arc::new(Metrics::new());
         let exporter = InMemoryMetricExporter::default();
-        let guard = testing::init_with_exporter(metrics.clone(), exporter.clone()).unwrap();
+        let guard = testing::init_with_exporter(Arc::clone(&metrics), exporter.clone()).unwrap();
         metrics.record_limit("org", "acme", "rejected");
         guard.force_flush().await.unwrap();
 
@@ -422,11 +427,7 @@ mod tests {
                 .into_iter()
                 .map(|kv| (kv.key.to_string(), kv.value.to_string()))
                 .collect();
-        assert!(
-            !attributes.is_empty(),
-            "{:?}",
-            exported_names(&exporter).await
-        );
+        assert!(!attributes.is_empty(), "{:?}", exported_names(&exporter));
         assert_eq!(attributes["scope"], "org");
         assert_eq!(attributes["microwave.organization"], "acme");
         assert_eq!(attributes["outcome"], "rejected");
@@ -436,7 +437,7 @@ mod tests {
     async fn the_views_cap_only_the_request_histogram() {
         let metrics = Arc::new(Metrics::new());
         let exporter = InMemoryMetricExporter::default();
-        let guard = testing::init_with_exporter(metrics.clone(), exporter.clone()).unwrap();
+        let guard = testing::init_with_exporter(Arc::clone(&metrics), exporter.clone()).unwrap();
 
         // One series above the default cap: the registry collapses the overflow
         // itself, so only the view can bring the count back down.
@@ -466,7 +467,7 @@ mod tests {
         );
     }
 
-    async fn exported_names(exporter: &InMemoryMetricExporter) -> Vec<String> {
+    fn exported_names(exporter: &InMemoryMetricExporter) -> Vec<String> {
         exporter
             .get_finished_metrics()
             .unwrap()
@@ -484,7 +485,7 @@ mod tests {
     async fn exports_the_registry_gauges() {
         let metrics = Arc::new(Metrics::new());
         let exporter = InMemoryMetricExporter::default();
-        let guard = testing::init_with_exporter(metrics.clone(), exporter.clone()).unwrap();
+        let guard = testing::init_with_exporter(Arc::clone(&metrics), exporter.clone()).unwrap();
         metrics.set_nodes(3);
         metrics.set_maintenance(true);
         metrics.set_keygen(KeygenGauges {
@@ -499,7 +500,7 @@ mod tests {
         metrics.adjust_limits_in_flight("org", 3);
         guard.force_flush().await.unwrap();
 
-        let names = exported_names(&exporter).await;
+        let names = exported_names(&exporter);
         for name in [
             "microwave.server.nodes",
             "microwave.server.maintenance",
@@ -520,9 +521,12 @@ mod tests {
     struct FailingExporter;
 
     impl PushMetricExporter for FailingExporter {
-        async fn export(&self, _metrics: &ResourceMetrics) -> OTelSdkResult {
-            Err(opentelemetry_sdk::error::OTelSdkError::InternalFailure(
-                "boom".to_string(),
+        fn export(
+            &self,
+            _metrics: &ResourceMetrics,
+        ) -> impl std::future::Future<Output = OTelSdkResult> + Send {
+            std::future::ready(Err(
+                opentelemetry_sdk::error::OTelSdkError::InternalFailure("boom".to_string()),
             ))
         }
 
@@ -542,8 +546,11 @@ mod tests {
     struct WorkingExporter;
 
     impl PushMetricExporter for WorkingExporter {
-        async fn export(&self, _metrics: &ResourceMetrics) -> OTelSdkResult {
-            Ok(())
+        fn export(
+            &self,
+            _metrics: &ResourceMetrics,
+        ) -> impl std::future::Future<Output = OTelSdkResult> + Send {
+            std::future::ready(Ok(()))
         }
 
         fn force_flush(&self) -> OTelSdkResult {
@@ -564,7 +571,7 @@ mod tests {
         let metrics = Arc::new(Metrics::new());
         let failing = TrackingExporter::new(
             FailingExporter,
-            metrics.clone(),
+            Arc::clone(&metrics),
             "http://collector:4318".to_string(),
         );
         failing
@@ -577,7 +584,7 @@ mod tests {
 
         let working = TrackingExporter::new(
             WorkingExporter,
-            metrics.clone(),
+            Arc::clone(&metrics),
             "http://collector:4318".to_string(),
         );
         working.export(&ResourceMetrics::default()).await.unwrap();

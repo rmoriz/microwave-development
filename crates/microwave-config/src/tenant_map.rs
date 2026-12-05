@@ -13,6 +13,10 @@ use std::fmt;
 
 /// One inconsistency in the tenant map.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "the tenant-map diagnostics are a closed set that callers render exhaustively"
+)]
 pub enum TenantIssue {
     /// The tenant map maps an organization that does not exist.
     UnknownOrg(String),

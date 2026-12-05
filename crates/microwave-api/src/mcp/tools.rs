@@ -1,3 +1,4 @@
+//! The MCP tool implementations exposed over the organization endpoint.
 use crate::cookbooks::{render_manifest, resolve_version, sort_versions_descending};
 use crate::mcp::context::McpContext;
 use crate::mcp::cookbook_upload::{build_manifest, UploadCookbookArgs};
@@ -16,6 +17,26 @@ use serde_json::{json, Value};
 use std::collections::BTreeMap;
 use std::time::Instant;
 
+/// Whether a run listing keeps failed runs only.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum FailuresOnly {
+    /// Keep only runs that had failures.
+    Only,
+    /// Keep every run.
+    Ignored,
+}
+
+impl FailuresOnly {
+    /// Interpret the optional tool argument, defaulting to every run.
+    fn of(flag: Option<bool>) -> Self {
+        if flag.unwrap_or(false) {
+            Self::Only
+        } else {
+            Self::Ignored
+        }
+    }
+}
+
 /// MCP server bound to one authenticated organization principal.
 #[derive(Clone)]
 pub struct McpServer {
@@ -23,7 +44,14 @@ pub struct McpServer {
     tool_router: ToolRouter<Self>,
 }
 
+impl std::fmt::Debug for McpServer {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("McpServer").finish_non_exhaustive()
+    }
+}
+
 impl McpServer {
+    /// A server serving the read tools, plus the write tools when enabled.
     pub fn new(ctx: McpContext) -> Self {
         let mut tool_router = Self::read_tool_router();
         if ctx.writes {
@@ -580,7 +608,11 @@ impl McpServer {
             &args.version,
             &manifest,
             2,
-            args.force,
+            if args.force {
+                crate::cookbooks::Overwrite::Allowed
+            } else {
+                crate::cookbooks::Overwrite::Rejected
+            },
         )
         .await?;
         let frozen = response
@@ -981,7 +1013,7 @@ impl McpServer {
             .run_filter(
                 node_name,
                 status,
-                failures_only.unwrap_or(false),
+                FailuresOnly::of(failures_only),
                 since,
                 limit,
             )
@@ -1013,7 +1045,7 @@ impl McpServer {
             .run_filter(
                 node_name,
                 status,
-                failures_only.unwrap_or(false),
+                FailuresOnly::of(failures_only),
                 since,
                 limit,
             )
@@ -1034,7 +1066,7 @@ impl McpServer {
         &self,
         node_name: Option<String>,
         status: Option<String>,
-        failures_only: bool,
+        failures_only: FailuresOnly,
         since: Option<String>,
         limit: Option<u32>,
     ) -> Result<NodeRunFilter, ApiError> {
@@ -1053,7 +1085,7 @@ impl McpServer {
             node_name,
             status,
             since,
-            failures_only,
+            failures_only: failures_only == FailuresOnly::Only,
             limit: fetch,
         })
     }
@@ -1289,7 +1321,7 @@ where
             principal = %ctx.principal.name,
             tool = tool,
             target = target,
-            duration_ms = elapsed.as_millis() as u64,
+            duration_ms = u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX),
             result_count = result_count,
             outcome = outcome,
             "mcp tool call"
@@ -1299,7 +1331,7 @@ where
             organization = %ctx.org.name,
             principal = %ctx.principal.name,
             tool = tool,
-            duration_ms = elapsed.as_millis() as u64,
+            duration_ms = u64::try_from(elapsed.as_millis()).unwrap_or(u64::MAX),
             result_count = result_count,
             outcome = outcome,
             "mcp tool call"
@@ -1353,6 +1385,10 @@ fn api_error_result(error: ApiError) -> CallToolResult {
     CallToolResult::error(vec![ContentBlock::text(message)])
 }
 
+#[expect(
+    clippy::unused_async_trait_impl,
+    reason = "the `tool_handler` macro owns these trait methods and emits them as async"
+)]
 #[tool_handler(router = self.tool_router)]
 impl ServerHandler for McpServer {
     fn get_info(&self) -> ServerConfig {

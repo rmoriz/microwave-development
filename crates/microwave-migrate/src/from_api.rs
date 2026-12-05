@@ -94,12 +94,23 @@ pub struct BlobDownloadSummary {
 }
 
 /// Crawl a live legacy Chef Infra Server and write a snapshot.
+///
+/// # Errors
+///
+/// Returns [`MigrateError::Read`] when the signing key cannot be read,
+/// [`MigrateError::Config`] for an invalid URL, API version, or TLS setting,
+/// the API/transport variants when a request fails, and
+/// [`MigrateError::Write`] when the snapshot cannot be written.
 pub fn from_api_with_options(options: &FromApiOptions) -> Result<(), MigrateError> {
     from_api_with_options_with_summary(options).map(|_| ())
 }
 
 /// Crawl a live legacy Chef Infra Server, write a snapshot, and return the
 /// counts from the optional cookbook blob copy.
+///
+/// # Errors
+///
+/// Returns the same variants as [`from_api_with_options`].
 pub fn from_api_with_options_with_summary(
     options: &FromApiOptions,
 ) -> Result<BlobDownloadSummary, MigrateError> {
@@ -110,12 +121,25 @@ pub fn from_api_with_options_with_summary(
 
 /// Crawl a live legacy Chef Infra Server and return the snapshot without
 /// writing it.
+///
+/// # Errors
+///
+/// Returns [`MigrateError::Read`] when the signing key cannot be read,
+/// [`MigrateError::Config`] for an invalid URL, API version, or TLS setting,
+/// and the API/transport variants when a request fails.
 pub fn crawl_from_api(options: &FromApiOptions) -> Result<Snapshot, MigrateError> {
     crawl_from_api_with_summary(options).map(|(snapshot, _)| snapshot)
 }
 
 /// Crawl a live legacy Chef Infra Server and return the snapshot plus the
 /// optional cookbook blob counts without writing the snapshot.
+///
+/// # Errors
+///
+/// Returns [`MigrateError::Read`] when the signing key cannot be read,
+/// [`MigrateError::Config`] for an invalid URL, API version, or TLS setting,
+/// the API/transport variants when a request fails, and
+/// [`MigrateError::ObjectStore`] when a blob cannot be stored.
 pub fn crawl_from_api_with_summary(
     options: &FromApiOptions,
 ) -> Result<(Snapshot, BlobDownloadSummary), MigrateError> {
@@ -229,16 +253,13 @@ impl Crawler {
     fn crawl(&mut self, only_org: Option<&str>) -> Result<(), MigrateError> {
         self.crawl_users()?;
 
-        match only_org {
-            Some(name) => {
-                let org = self.fetch_org(name)?;
+        if let Some(name) = only_org {
+            let org = self.fetch_org(name)?;
+            self.crawl_org(&org)?;
+        } else {
+            let orgs = self.list_orgs()?;
+            for org in orgs {
                 self.crawl_org(&org)?;
-            }
-            None => {
-                let orgs = self.list_orgs()?;
-                for org in orgs {
-                    self.crawl_org(&org)?;
-                }
             }
         }
         self.apply_pending_acls()?;
@@ -686,10 +707,7 @@ impl Crawler {
                 }
             }
             for child in groups {
-                if let Some(child_authz) = self
-                    .group_authz
-                    .get(&(org.name.clone(), child.clone()))
-                    .cloned()
+                if let Some(child_authz) = self.group_authz.get(&(org.name.clone(), child)).cloned()
                 {
                     self.data.authz_group_groups.push(AuthzGroupGroupRow {
                         parent_group_authz_id: group_authz.clone(),
@@ -867,7 +885,7 @@ impl Crawler {
                 &authz_id,
             );
 
-            let items_path = entry.url.clone().unwrap_or_else(|| {
+            let items_path = entry.url.unwrap_or_else(|| {
                 format!(
                     "/organizations/{}/data/{}",
                     encode_segment(&org.name),
@@ -1146,7 +1164,7 @@ impl Crawler {
                     id: row_id,
                     org_id: org.id.clone(),
                     policy_id: id.clone(),
-                    revision_id: revision_id.clone(),
+                    revision_id,
                     name: name.clone(),
                     serialized_object: Some(raw),
                     last_updated_by: String::new(),
@@ -1218,7 +1236,7 @@ impl Crawler {
                         org_id: org.id.clone(),
                         policy_revision_id,
                         policy_group_authz_id: authz_id.clone(),
-                        policy_revision_name: policy_name.clone(),
+                        policy_revision_name: policy_name,
                         policy_revision_revision_id: revision_id,
                         policy_group_name: name.clone(),
                         last_updated_by: String::new(),
@@ -1267,26 +1285,21 @@ impl Crawler {
             if let Some(primary) = &request.primary {
                 let url = self.fetcher.resolve(primary);
                 if let Some(value) = self.fetcher.get_optional_json(&url)? {
-                    self.apply_acl(&value, &request.target_authz, request.org_name.as_deref())?;
+                    self.apply_acl(&value, &request.target_authz, request.org_name.as_deref());
                     continue;
                 }
             }
             let url = self.fetcher.resolve(&request.fallback);
             if let Some(value) = self.fetcher.get_optional_json(&url)? {
-                self.apply_acl(&value, &request.target_authz, request.org_name.as_deref())?;
+                self.apply_acl(&value, &request.target_authz, request.org_name.as_deref());
             }
         }
         Ok(())
     }
 
-    fn apply_acl(
-        &mut self,
-        value: &Value,
-        target_authz: &str,
-        org_name: Option<&str>,
-    ) -> Result<(), MigrateError> {
+    fn apply_acl(&mut self, value: &Value, target_authz: &str, org_name: Option<&str>) {
         let Some(permissions) = value.as_object() else {
-            return Ok(());
+            return;
         };
         let org_name = org_name.unwrap_or_default();
         for (permission, entries) in permissions {
@@ -1342,7 +1355,6 @@ impl Crawler {
                 }
             }
         }
-        Ok(())
     }
 
     fn resolve_actor(&self, org_name: &str, name: &str) -> Option<String> {
@@ -1559,6 +1571,11 @@ fn string_array(value: &Value, key: &str) -> Vec<String> {
 ///
 /// Exposed for tests and for callers that want to validate a key before
 /// starting a crawl. The key is never written into a snapshot.
+///
+/// # Errors
+///
+/// Returns [`MigrateError::Read`] when the file cannot be opened or is not
+/// valid UTF-8.
 pub fn read_private_key(path: &Path) -> Result<String, MigrateError> {
     crate::crawl::read_private_key(path)
 }

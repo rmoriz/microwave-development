@@ -1,3 +1,6 @@
+//! The `/license` endpoint reports the configured node limit next to a global
+//! node count.
+
 mod support;
 
 use axum::http::StatusCode;

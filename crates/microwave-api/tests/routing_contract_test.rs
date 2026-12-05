@@ -24,7 +24,11 @@ async fn create_org(app: &Router) {
         br#"{"name":"acme","full_name":"Acme Corp"}"#,
     )
     .await;
-    assert_eq!(response.status(), StatusCode::CREATED);
+    assert_eq!(
+        response.status(),
+        StatusCode::CREATED,
+        "creating the acme fixture organization must succeed"
+    );
 }
 
 async fn request(app: &Router, method: &str, path: &str, body: &[u8]) -> Response {
@@ -37,7 +41,7 @@ async fn request(app: &Router, method: &str, path: &str, body: &[u8]) -> Respons
             "pivotal",
         ))
         .await
-        .unwrap()
+        .expect("the router handles the signed request")
 }
 
 async fn request_signed_for(

@@ -3,7 +3,7 @@
 //! A snapshot only goes live after each configured bucket answered a single
 //! `HEAD <bucket>`, so a typo or a key without `HeadBucket` rights shows up
 //! before traffic moves. The probe never creates a bucket and speaks plain S3,
-//! so it works against AWS S3, Garage and MinIO alike.
+//! so it works against AWS S3, Garage and `MinIO` alike.
 //!
 //! The 1.5 s per-request bound lives in [`S3ObjectStore::health_check`]; this
 //! module only bounds how many requests run at once.
@@ -22,6 +22,13 @@ const MAX_CONCURRENT_PROBES: usize = 8;
 /// The endpoint and bucket come from the caller, the scalar settings (region,
 /// credentials, path style) from `config`. Built for `microwave-ctl
 /// diagnostics --probe`, which has no store instance yet.
+///
+/// # Errors
+///
+/// Returns [`ObjectStoreError::InvalidConfig`] when `S3Config::new` rejects the
+/// merged settings, and [`ObjectStoreError::BucketProbe`] when the endpoint
+/// answers with a non-success status or does not answer within the health-check
+/// timeout.
 pub async fn probe_endpoint(
     endpoint: &str,
     bucket: &str,
@@ -51,6 +58,16 @@ pub async fn probe_endpoint(
 /// moves.
 ///
 /// Returns `Ok` without touching the snapshot when `verify_buckets` is off.
+///
+/// # Errors
+///
+/// Returns [`ObjectStoreError::BucketProbe`] for the first bucket that fails,
+/// naming the bucket and wrapping the backend error.
+///
+/// # Panics
+///
+/// Panics only if the internal probe semaphore is closed, which nothing in this
+/// module does; the permit is therefore always granted.
 pub async fn verify_buckets(
     config: &ObjectStoreConfig,
     snapshot: &TenantSnapshot,

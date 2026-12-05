@@ -1,3 +1,6 @@
+//! The dependency solver refuses cookbooks the caller cannot read and names
+//! them in the error payload.
+
 mod support;
 
 use axum::http::StatusCode;
@@ -22,13 +25,17 @@ async fn put_cookbook(app: &axum::Router, name: &str, version: &str) {
         .oneshot(support::signed_request(
             "PUT",
             &format!("/organizations/acme/cookbooks/{name}/{version}"),
-            &serde_json::to_vec(&manifest).unwrap(),
+            &serde_json::to_vec(&manifest).expect("manifest serializes"),
             SignVersion::V1_3,
             "pivotal",
         ))
         .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::CREATED);
+        .expect("router accepts the signed request");
+    assert_eq!(
+        response.status(),
+        StatusCode::CREATED,
+        "cookbook {name} {version} should be created"
+    );
 }
 
 #[tokio::test]

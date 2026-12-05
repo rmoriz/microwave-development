@@ -9,7 +9,7 @@ use axum::http::{header, HeaderValue, Request, StatusCode};
 use axum::Router;
 use microwave_api::AppState;
 use microwave_crypto::hash_password;
-use microwave_store::{OAuthRepository, SqliteStore};
+use microwave_store::{Admin, Confidential, OAuthRepository, RefreshToken, SqliteStore};
 use serde_json::Value;
 use std::sync::Arc;
 use tower::ServiceExt;
@@ -24,9 +24,9 @@ struct Fixture {
     alice_id: String,
 }
 
-async fn fixture() -> Fixture {
-    let store = Arc::new(SqliteStore::open_in_memory().unwrap());
-    let hash = hash_password(PASSWORD).unwrap();
+fn fixture() -> Fixture {
+    let store = Arc::new(SqliteStore::open_in_memory().expect("the in-memory sqlite store opens"));
+    let hash = hash_password(PASSWORD).expect("the fixture password hashes");
     let admin = store
         .create_user(
             "admin",
@@ -34,9 +34,9 @@ async fn fixture() -> Fixture {
             &hash.hash_type,
             &hash.hash,
             &hash.salt,
-            true,
+            Admin::Yes,
         )
-        .unwrap();
+        .expect("the admin fixture user is created");
     let alice = store
         .create_user(
             "alice",
@@ -44,9 +44,9 @@ async fn fixture() -> Fixture {
             &hash.hash_type,
             &hash.hash,
             &hash.salt,
-            false,
+            Admin::No,
         )
-        .unwrap();
+        .expect("the alice fixture user is created");
 
     let mut config = microwave_config::Config::default();
     support::disable_keygen(&mut config);
@@ -60,7 +60,8 @@ async fn fixture() -> Fixture {
         ));
 
     Fixture {
-        state: AppState::from_sqlite(store, Arc::new(config), object_store).unwrap(),
+        state: AppState::from_sqlite(store, Arc::new(config), object_store)
+            .expect("the test state builds from the sqlite store"),
         admin_id: admin.id,
         alice_id: alice.id,
     }
@@ -87,7 +88,10 @@ async fn request(
         builder = builder.header(header::CONTENT_TYPE, content_type);
     }
     for (name, value) in headers {
-        builder = builder.header(*name, HeaderValue::from_str(value).unwrap());
+        builder = builder.header(
+            *name,
+            HeaderValue::from_str(value).expect("the test header value is valid"),
+        );
     }
     if write_headers(method) {
         builder = builder
@@ -95,9 +99,13 @@ async fn request(
             .header(header::ORIGIN, "http://0.0.0.0:8000");
     }
     app.clone()
-        .oneshot(builder.body(Body::from(body.to_string())).unwrap())
+        .oneshot(
+            builder
+                .body(Body::from(body.to_string()))
+                .expect("the request builder accepts the body"),
+        )
         .await
-        .unwrap()
+        .expect("the router handles the request")
 }
 
 /// Deliberately sends a foreign Origin to exercise the P0 CSRF guard.
@@ -115,25 +123,32 @@ async fn cross_origin_request(
         .header(header::HOST, "0.0.0.0:8000")
         .header(header::ORIGIN, "http://evil.example");
     for (name, value) in headers {
-        builder = builder.header(*name, HeaderValue::from_str(value).unwrap());
+        builder = builder.header(
+            *name,
+            HeaderValue::from_str(value).expect("the test header value is valid"),
+        );
     }
     app.clone()
-        .oneshot(builder.body(Body::from(body.to_string())).unwrap())
+        .oneshot(
+            builder
+                .body(Body::from(body.to_string()))
+                .expect("the request builder accepts the body"),
+        )
         .await
-        .unwrap()
+        .expect("the router handles the request")
 }
 
 async fn body_json(response: axum::response::Response) -> Value {
     let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
         .await
-        .unwrap();
+        .expect("the response body can be collected");
     serde_json::from_slice(&bytes).unwrap_or(Value::Null)
 }
 
 async fn body_text(response: axum::response::Response) -> String {
     let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
         .await
-        .unwrap();
+        .expect("the response body can be collected");
     String::from_utf8_lossy(&bytes).into_owned()
 }
 
@@ -143,10 +158,10 @@ fn cookie_from(response: &axum::response::Response) -> String {
         .get(header::SET_COOKIE)
         .expect("set-cookie")
         .to_str()
-        .unwrap()
+        .expect("the session cookie is valid ASCII")
         .split(';')
         .next()
-        .unwrap()
+        .expect("the cookie header carries a name/value pair")
         .to_string()
 }
 
@@ -156,7 +171,7 @@ fn location(response: &axum::response::Response) -> String {
         .get(header::LOCATION)
         .expect("location")
         .to_str()
-        .unwrap()
+        .expect("the redirect location is valid ASCII")
         .to_string()
 }
 
@@ -183,13 +198,18 @@ fn create_application(
     fixture
         .state
         .sqlite()
-        .create_oauth_application(name, &format!("https://{name}.example/cb"), scopes, true)
-        .unwrap()
+        .create_oauth_application(
+            name,
+            &format!("https://{name}.example/cb"),
+            scopes,
+            Confidential::Yes,
+        )
+        .expect("creating the fixture oauth application succeeds")
 }
 
 #[tokio::test]
 async fn patch_aliases_match_rails_and_doorkeeper() {
-    let fixture = fixture().await;
+    let fixture = fixture();
     let app = app(&fixture);
     let cookie = sign_in(&app, "alice", PASSWORD).await;
 
@@ -289,7 +309,7 @@ async fn patch_aliases_match_rails_and_doorkeeper() {
 
 #[tokio::test]
 async fn new_pages_are_available() {
-    let fixture = fixture().await;
+    let fixture = fixture();
     let app = app(&fixture);
 
     let response = request(
@@ -371,7 +391,7 @@ async fn new_pages_are_available() {
 
 #[tokio::test]
 async fn authorized_applications_lists_and_revokes_the_current_users_grants() {
-    let fixture = fixture().await;
+    let fixture = fixture();
     let app = app(&fixture);
     let cookie = sign_in(&app, "alice", PASSWORD).await;
 
@@ -380,67 +400,39 @@ async fn authorized_applications_lists_and_revokes_the_current_users_grants() {
     let alpha_token = fixture
         .state
         .sqlite()
-        .create_oauth_access_token(&fixture.alice_id, alpha.id, "read write", Some(3600), false)
+        .create_oauth_access_token(
+            &fixture.alice_id,
+            alpha.id,
+            "read write",
+            Some(3600),
+            RefreshToken::Omit,
+        )
         .unwrap();
     fixture
         .state
         .sqlite()
-        .create_oauth_access_token(&fixture.alice_id, beta.id, "read", Some(3600), false)
+        .create_oauth_access_token(
+            &fixture.alice_id,
+            beta.id,
+            "read",
+            Some(3600),
+            RefreshToken::Omit,
+        )
         .unwrap();
     // Another owner's token must never appear or be revoked.
     let admin_token = fixture
         .state
         .sqlite()
-        .create_oauth_access_token(&fixture.admin_id, alpha.id, "read", Some(3600), false)
+        .create_oauth_access_token(
+            &fixture.admin_id,
+            alpha.id,
+            "read",
+            Some(3600),
+            RefreshToken::Omit,
+        )
         .unwrap();
 
-    let response = request(
-        &app,
-        "GET",
-        "/id/oauth/authorized_applications",
-        "",
-        "",
-        &[
-            ("accept", JSON.to_string()),
-            (header::COOKIE.as_str(), cookie.clone()),
-        ],
-    )
-    .await;
-    assert_eq!(response.status(), StatusCode::OK);
-    let applications = body_json(response).await["applications"]
-        .as_array()
-        .unwrap()
-        .clone();
-    assert_eq!(applications.len(), 2, "{applications:?}");
-    let alpha_entry = applications
-        .iter()
-        .find(|entry| entry["name"] == "alpha")
-        .expect("alpha listed");
-    assert_eq!(alpha_entry["uid"], alpha.uid);
-    assert_eq!(alpha_entry["scopes"], "read write");
-    assert!(!alpha_entry["created_at"].as_str().unwrap().is_empty());
-    assert!(applications.iter().any(|entry| entry["name"] == "beta"));
-
-    let response = request(
-        &app,
-        "GET",
-        "/id/oauth/authorized_applications",
-        "",
-        "",
-        &[
-            ("accept", "text/html".to_string()),
-            (header::COOKIE.as_str(), cookie.clone()),
-        ],
-    )
-    .await;
-    assert_eq!(response.status(), StatusCode::OK);
-    let html = body_text(response).await;
-    assert!(html.contains("alpha"));
-    assert!(html.contains("beta"));
-    assert!(html.contains(&format!(
-        "action=\"/id/oauth/authorized_applications/{}\"",
-        alpha.id
-    )));
+    assert_application_listing(&app, &cookie, &alpha).await;
 
     // DELETE revokes one application's tokens for the current owner only.
     let response = request(
@@ -455,21 +447,28 @@ async fn authorized_applications_lists_and_revokes_the_current_users_grants() {
         ],
     )
     .await;
-    assert_eq!(response.status(), StatusCode::NO_CONTENT);
+    assert_eq!(
+        response.status(),
+        StatusCode::NO_CONTENT,
+        "revoking an authorized application must succeed"
+    );
     let revoked = fixture
         .state
         .sqlite()
         .find_oauth_access_token(&alpha_token.token)
         .unwrap()
         .unwrap();
-    assert!(revoked.revoked_at.is_some());
+    assert!(revoked.revoked_at.is_some(), "the owner's token is revoked");
     let untouched = fixture
         .state
         .sqlite()
         .find_oauth_access_token(&admin_token.token)
         .unwrap()
         .unwrap();
-    assert!(untouched.revoked_at.is_none());
+    assert!(
+        untouched.revoked_at.is_none(),
+        "another owner's token survives the revocation"
+    );
 
     let response = request(
         &app,
@@ -487,13 +486,104 @@ async fn authorized_applications_lists_and_revokes_the_current_users_grants() {
         .as_array()
         .unwrap()
         .clone();
-    assert_eq!(applications.len(), 1);
-    assert_eq!(applications[0]["name"], "beta");
+    assert_eq!(
+        applications.len(),
+        1,
+        "the revoked application is gone from the listing"
+    );
+    assert_eq!(
+        applications[0]["name"], "beta",
+        "the remaining application is beta"
+    );
+}
+
+/// The JSON and HTML authorized-application listings agree on the owner's
+/// grants.
+async fn assert_application_listing(
+    app: &Router,
+    cookie: &str,
+    alpha: &microwave_store::OAuthApplication,
+) {
+    let response = request(
+        app,
+        "GET",
+        "/id/oauth/authorized_applications",
+        "",
+        "",
+        &[
+            ("accept", JSON.to_string()),
+            (header::COOKIE.as_str(), cookie.to_string()),
+        ],
+    )
+    .await;
+    assert_eq!(
+        response.status(),
+        StatusCode::OK,
+        "listing the authorized applications must succeed"
+    );
+    let applications = body_json(response).await["applications"]
+        .as_array()
+        .expect("the listing carries an applications array")
+        .clone();
+    assert_eq!(
+        applications.len(),
+        2,
+        "both of alice's grants are listed, got {applications:?}"
+    );
+    let alpha_entry = applications
+        .iter()
+        .find(|entry| entry["name"] == "alpha")
+        .expect("alpha listed");
+    assert_eq!(
+        alpha_entry["uid"], alpha.uid,
+        "the listing carries the application uid"
+    );
+    assert_eq!(
+        alpha_entry["scopes"], "read write",
+        "the listing carries the granted scopes"
+    );
+    assert_ne!(
+        alpha_entry["created_at"].as_str().unwrap_or_default(),
+        "",
+        "the listing carries the grant creation time"
+    );
+    assert!(
+        applications.iter().any(|entry| entry["name"] == "beta"),
+        "beta is listed too"
+    );
+
+    let response = request(
+        app,
+        "GET",
+        "/id/oauth/authorized_applications",
+        "",
+        "",
+        &[
+            ("accept", "text/html".to_string()),
+            (header::COOKIE.as_str(), cookie.to_string()),
+        ],
+    )
+    .await;
+    assert_eq!(
+        response.status(),
+        StatusCode::OK,
+        "the HTML listing must succeed"
+    );
+    let html = body_text(response).await;
+    assert!(html.contains("alpha"), "the HTML listing names alpha");
+    assert!(html.contains("beta"), "the HTML listing names beta");
+    assert!(
+        html.contains(&format!(
+            "action=\"/id/oauth/authorized_applications/{}\"",
+            alpha.id
+        )),
+        "the HTML listing revokes by application id"
+    );
 }
 
 #[tokio::test]
 async fn token_info_returns_doorkeeper_fields_and_requires_a_bearer_token() {
-    let fixture = fixture().await;
+    let fixture = fixture();
     let app = app(&fixture);
     let application = create_application(&fixture, "token-info", "read");
     let token = fixture
@@ -504,12 +594,24 @@ async fn token_info_returns_doorkeeper_fields_and_requires_a_bearer_token() {
             application.id,
             "read write",
             Some(3600),
-            false,
+            RefreshToken::Omit,
         )
         .unwrap();
 
+    assert_token_info_document(&app, &fixture, &application, &token).await;
+    assert_token_info_rejects_non_bearer_credentials(&app).await;
+    assert_token_info_rejects_revoked_and_expired(&app, &fixture, &application, &token).await;
+}
+
+/// A live bearer token renders the Doorkeeper token-info document.
+async fn assert_token_info_document(
+    app: &Router,
+    fixture: &Fixture,
+    application: &microwave_store::OAuthApplication,
+    token: &microwave_store::OAuthAccessToken,
+) {
     let response = request(
-        &app,
+        app,
         "GET",
         "/id/oauth/token/info",
         "",
@@ -520,38 +622,64 @@ async fn token_info_returns_doorkeeper_fields_and_requires_a_bearer_token() {
         )],
     )
     .await;
-    assert_eq!(response.status(), StatusCode::OK);
     assert_eq!(
-        response.headers().get(header::CACHE_CONTROL).unwrap(),
-        "no-store"
+        response.status(),
+        StatusCode::OK,
+        "token info must answer 200 for a live token"
+    );
+    assert_eq!(
+        response
+            .headers()
+            .get(header::CACHE_CONTROL)
+            .expect("token info sets a cache policy"),
+        "no-store",
+        "token info must never be cached"
     );
     let info = body_json(response).await;
     assert_eq!(
         info["resource_owner_id"].as_str(),
-        Some(fixture.alice_id.as_str())
+        Some(fixture.alice_id.as_str()),
+        "token info names the resource owner"
     );
-    assert_eq!(info["scope"], "read write");
+    assert_eq!(info["scope"], "read write", "token info carries the scope");
     assert_eq!(
         info["application"]["uid"].as_str(),
-        Some(application.uid.as_str())
+        Some(application.uid.as_str()),
+        "token info names the application"
     );
-    assert!(info["created_at"].as_i64().unwrap() > 0);
-    let expires_in = info["expires_in"].as_i64().unwrap();
-    assert!(expires_in > 0 && expires_in <= 3600, "{expires_in}");
+    assert!(
+        info["created_at"].as_i64().unwrap_or_default() > 0,
+        "token info carries the creation time"
+    );
+    let expires_in = info["expires_in"].as_i64().unwrap_or_default();
+    assert!(
+        expires_in > 0 && expires_in <= 3600,
+        "token info reports the remaining lifetime, got {expires_in}"
+    );
+}
 
-    // No token, an invalid token, a session cookie, or a revoked token all 401.
+/// No token, an invalid token, or a browser session all answer 401.
+async fn assert_token_info_rejects_non_bearer_credentials(app: &Router) {
     for headers in [
         Vec::new(),
         vec![(header::AUTHORIZATION.as_str(), "Bearer nope".to_string())],
     ] {
-        let response = request(&app, "GET", "/id/oauth/token/info", "", "", &headers).await;
-        assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
-        assert_eq!(body_json(response).await["error"], "invalid_token");
+        let response = request(app, "GET", "/id/oauth/token/info", "", "", &headers).await;
+        assert_eq!(
+            response.status(),
+            StatusCode::UNAUTHORIZED,
+            "missing or invalid bearer credentials are rejected"
+        );
+        assert_eq!(
+            body_json(response).await["error"],
+            "invalid_token",
+            "the rejection names the invalid token"
+        );
     }
 
-    let cookie = sign_in(&app, "alice", PASSWORD).await;
+    let cookie = sign_in(app, "alice", PASSWORD).await;
     let response = request(
-        &app,
+        app,
         "GET",
         "/id/oauth/token/info",
         "",
@@ -564,14 +692,22 @@ async fn token_info_returns_doorkeeper_fields_and_requires_a_bearer_token() {
         StatusCode::UNAUTHORIZED,
         "token info must not fall back to a browser session"
     );
+}
 
+/// Revoked and expired tokens answer 401.
+async fn assert_token_info_rejects_revoked_and_expired(
+    app: &Router,
+    fixture: &Fixture,
+    application: &microwave_store::OAuthApplication,
+    token: &microwave_store::OAuthAccessToken,
+) {
     fixture
         .state
         .sqlite()
         .revoke_oauth_access_token(&token.token)
-        .unwrap();
+        .expect("revoking the fixture token succeeds");
     let response = request(
-        &app,
+        app,
         "GET",
         "/id/oauth/token/info",
         "",
@@ -582,15 +718,25 @@ async fn token_info_returns_doorkeeper_fields_and_requires_a_bearer_token() {
         )],
     )
     .await;
-    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        response.status(),
+        StatusCode::UNAUTHORIZED,
+        "a revoked token is rejected"
+    );
 
     let expired = fixture
         .state
         .sqlite()
-        .create_oauth_access_token(&fixture.alice_id, application.id, "read", Some(-1), false)
-        .unwrap();
+        .create_oauth_access_token(
+            &fixture.alice_id,
+            application.id,
+            "read",
+            Some(-1),
+            RefreshToken::Omit,
+        )
+        .expect("creating the expired fixture token succeeds");
     let response = request(
-        &app,
+        app,
         "GET",
         "/id/oauth/token/info",
         "",
@@ -601,12 +747,16 @@ async fn token_info_returns_doorkeeper_fields_and_requires_a_bearer_token() {
         )],
     )
     .await;
-    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        response.status(),
+        StatusCode::UNAUTHORIZED,
+        "an expired token is rejected"
+    );
 }
 
 #[tokio::test]
 async fn delete_session_alias_signs_out() {
-    let fixture = fixture().await;
+    let fixture = fixture();
     let app = app(&fixture);
     let cookie = sign_in(&app, "alice", PASSWORD).await;
 
@@ -650,7 +800,7 @@ async fn delete_session_alias_signs_out() {
 
 #[tokio::test]
 async fn csrf_guard_still_rejects_cross_origin_patch_and_delete_requests() {
-    let fixture = fixture().await;
+    let fixture = fixture();
     let app = app(&fixture);
     let cookie = sign_in(&app, "alice", PASSWORD).await;
 
@@ -696,7 +846,13 @@ async fn csrf_guard_still_rejects_cross_origin_patch_and_delete_requests() {
     let token = fixture
         .state
         .sqlite()
-        .create_oauth_access_token(&fixture.alice_id, application.id, "read", Some(3600), false)
+        .create_oauth_access_token(
+            &fixture.alice_id,
+            application.id,
+            "read",
+            Some(3600),
+            RefreshToken::Omit,
+        )
         .unwrap();
     let response = cross_origin_request(
         &app,
@@ -747,7 +903,7 @@ async fn csrf_guard_still_rejects_cross_origin_patch_and_delete_requests() {
 }
 
 /// The PostgreSQL backend must implement the same list/revoke semantics. The
-/// test skips unless MICROWAVE_TEST_POSTGRES_URL points at a disposable
+/// test skips unless `MICROWAVE_TEST_POSTGRES_URL` points at a disposable
 /// database.
 #[tokio::test]
 async fn postgres_authorized_application_queries_are_symmetric() {
@@ -767,11 +923,17 @@ async fn postgres_authorized_application_queries_are_symmetric() {
     let owner = format!("pg-owner-{}", uuid::Uuid::new_v4().simple());
     let name = format!("pg-oauth-{}", uuid::Uuid::new_v4().simple());
     let application = store
-        .create_oauth_application(&name, "https://pg.example/cb", "read", true)
+        .create_oauth_application(&name, "https://pg.example/cb", "read", Confidential::Yes)
         .await
         .expect("create application");
     let token = store
-        .create_oauth_access_token(&owner, application.id, "read write", Some(3600), false)
+        .create_oauth_access_token(
+            &owner,
+            application.id,
+            "read write",
+            Some(3600),
+            RefreshToken::Omit,
+        )
         .await
         .expect("create token");
     let grant = store
@@ -805,11 +967,14 @@ async fn postgres_authorized_application_queries_are_symmetric() {
         .unwrap()
         .revoked_at
         .is_some());
-    assert!(store
+    let remaining = store
         .list_oauth_access_tokens_for_owner(&owner)
         .await
-        .unwrap()
-        .is_empty());
+        .expect("list tokens");
+    assert!(
+        remaining.is_empty(),
+        "revoking must leave no listed token, got {remaining:?}"
+    );
 
     store
         .delete_oauth_application(application.id)

@@ -1,3 +1,9 @@
+//! RSA key handling plus request signing and verification.
+//!
+//! Version 1.0 and 1.1 signatures are raw PKCS#1 v1.5 blocks over SHA-1, the
+//! format the upstream Chef clients produce; version 1.3 uses `RSA-SHA256`
+//! through the `rsa` crate.
+
 use crate::auth::{canonical_request, content_hash, CanonicalRequest, SignVersion};
 use crate::error::CryptoError;
 use base64::engine::general_purpose::STANDARD;
@@ -17,14 +23,27 @@ use sha2::Sha256;
 /// Parsed Chef authentication headers.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AuthHeaders {
+    /// Protocol version the client signed with.
     pub version: SignVersion,
+    /// Chef user id the signature was made for.
     pub user_id: String,
+    /// `X-Ops-Timestamp` value as sent.
     pub timestamp: String,
+    /// `X-Ops-Content-Hash` value as sent.
     pub content_hash: String,
+    /// Raw signature bytes decoded from `X-Ops-Authorization-1..N`.
     pub signature: Vec<u8>,
 }
 
 /// Generate a 2048-bit RSA keypair as `(private_pem, public_pem)`.
+///
+/// The private half is PKCS#8 and the public half SPKI PEM, both with LF line
+/// endings, matching what the upstream server writes.
+///
+/// # Errors
+///
+/// Returns [`CryptoError::InvalidKey`] when key generation or PEM encoding
+/// fails.
 pub fn generate_rsa_keypair() -> Result<(String, String), CryptoError> {
     let mut rng = OsRng;
     let private_key = RsaPrivateKey::new(&mut rng, 2048)
@@ -45,6 +64,11 @@ pub fn generate_rsa_keypair() -> Result<(String, String), CryptoError> {
 /// The fingerprint is the lowercase SHA-1 digest of the PKCS#1 DER encoding of
 /// the public key, written as colon-separated hex octets. Chef uses this value
 /// as the default key name when a key is generated or imported without one.
+///
+/// # Errors
+///
+/// Returns [`CryptoError::InvalidKey`] when the PEM cannot be parsed or its
+/// PKCS#1 DER encoding fails.
 pub fn public_key_fingerprint(public_key_pem: &str) -> Result<String, CryptoError> {
     let public_key = parse_public_key_pem(public_key_pem)?;
     let der = public_key
@@ -59,6 +83,11 @@ pub fn public_key_fingerprint(public_key_pem: &str) -> Result<String, CryptoErro
 }
 
 /// Decode the `X-Ops-Authorization-1..N` header values into signature bytes.
+///
+/// # Errors
+///
+/// Returns [`CryptoError::InvalidBase64`] when the concatenated, trimmed values
+/// are not valid standard base64.
 pub fn decode_signature(lines: &[&str]) -> Result<Vec<u8>, CryptoError> {
     let joined = lines.iter().map(|line| line.trim()).collect::<String>();
     STANDARD
@@ -67,6 +96,12 @@ pub fn decode_signature(lines: &[&str]) -> Result<Vec<u8>, CryptoError> {
 }
 
 /// Sign a request with a PEM-encoded RSA private key.
+///
+/// # Errors
+///
+/// Returns [`CryptoError::InvalidKey`] when the private key cannot be parsed or
+/// is below the 2048-bit floor, and [`CryptoError::InvalidTimestamp`] when the
+/// request timestamp is malformed.
 pub fn sign_request(
     private_key_pem: &str,
     request: &CanonicalRequest<'_>,
@@ -92,6 +127,14 @@ pub fn sign_request(
 }
 
 /// Verify a request signature with a PEM-encoded RSA public key.
+///
+/// # Errors
+///
+/// Returns [`CryptoError::VerificationFailed`] when the version, user id, body
+/// hash or signature do not match, [`CryptoError::InvalidKey`] for an
+/// unparsable key, [`CryptoError::InvalidTimestamp`] for a malformed timestamp,
+/// and [`CryptoError::InvalidSignatureLength`] when the signature length is
+/// wrong for the key.
 pub fn verify_request(
     public_key_pem: &str,
     headers: &AuthHeaders,
@@ -123,6 +166,12 @@ pub fn verify_request(
 }
 
 /// Parse a PEM public key in PKCS#1, PKCS#8/SPKI, or private-key form.
+///
+/// # Errors
+///
+/// Returns [`CryptoError::InvalidKey`] when the PEM is not one of the supported
+/// types, cannot be decoded, or (for private input) falls below the 2048-bit
+/// floor.
 pub fn parse_public_key_pem(pem: &str) -> Result<RsaPublicKey, CryptoError> {
     let pem = pem.trim();
     if pem.contains("BEGIN RSA PUBLIC KEY") {
@@ -139,6 +188,12 @@ pub fn parse_public_key_pem(pem: &str) -> Result<RsaPublicKey, CryptoError> {
 }
 
 /// Parse a PEM private key in PKCS#1 or PKCS#8 form.
+///
+/// # Errors
+///
+/// Returns [`CryptoError::InvalidKey`] when the PEM header is not a supported
+/// private-key type, the body cannot be decoded, or the modulus is smaller than
+/// 2048 bits.
 pub fn parse_private_key_pem(pem: &str) -> Result<RsaPrivateKey, CryptoError> {
     let pem = pem.trim();
     let key = if pem.contains("BEGIN RSA PRIVATE KEY") {
@@ -161,6 +216,11 @@ pub fn parse_private_key_pem(pem: &str) -> Result<RsaPrivateKey, CryptoError> {
 }
 
 /// Derive the SPKI public PEM that matches a PKCS#1 or PKCS#8 private PEM.
+///
+/// # Errors
+///
+/// Returns [`CryptoError::InvalidKey`] when the private key cannot be parsed or
+/// the public half cannot be encoded as PEM.
 pub fn public_key_pem_from_private(private_pem: &str) -> Result<String, CryptoError> {
     parse_private_key_pem(private_pem)?
         .to_public_key()
@@ -179,7 +239,7 @@ fn raw_sign(private_key: &RsaPrivateKey, message: &[u8]) -> Result<Vec<u8>, Cryp
     let encoded = pkcs1_type1_pad(message, size)?;
     let message_integer = BigUint::from_bytes_be(&encoded);
     let signature_integer = message_integer.modpow(private_key.d(), private_key.n());
-    left_pad(signature_integer.to_bytes_be(), size)
+    left_pad(&signature_integer.to_bytes_be(), size)
 }
 
 fn raw_verify(
@@ -194,7 +254,7 @@ fn raw_verify(
 
     let signature_integer = BigUint::from_bytes_be(signature);
     let message_integer = signature_integer.modpow(public_key.e(), public_key.n());
-    let encoded = left_pad(message_integer.to_bytes_be(), size)?;
+    let encoded = left_pad(&message_integer.to_bytes_be(), size)?;
     let expected = pkcs1_type1_pad(message, size)?;
 
     if encoded == expected {
@@ -220,12 +280,12 @@ fn pkcs1_type1_pad(message: &[u8], modulus_size: usize) -> Result<Vec<u8>, Crypt
     Ok(encoded)
 }
 
-fn left_pad(bytes: Vec<u8>, size: usize) -> Result<Vec<u8>, CryptoError> {
+fn left_pad(bytes: &[u8], size: usize) -> Result<Vec<u8>, CryptoError> {
     if bytes.len() > size {
         return Err(CryptoError::InvalidSignatureLength(bytes.len()));
     }
     let mut padded = vec![0u8; size];
-    padded[size - bytes.len()..].copy_from_slice(&bytes);
+    padded[size - bytes.len()..].copy_from_slice(bytes);
     Ok(padded)
 }
 
@@ -233,6 +293,10 @@ fn left_pad(bytes: Vec<u8>, size: usize) -> Result<Vec<u8>, CryptoError> {
 ///
 /// Used by callers that import a public half directly; the private-key parsers
 /// already enforce the 2048-bit floor.
+///
+/// # Errors
+///
+/// Returns [`CryptoError::InvalidKey`] when the PEM cannot be parsed.
 pub fn public_key_bits(pem: &str) -> Result<usize, CryptoError> {
     Ok(parse_public_key_pem(pem)?.n().bits())
 }

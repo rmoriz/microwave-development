@@ -30,12 +30,13 @@ pub(crate) async fn resolve(
         .map(|org| (org.name, org.id))
         .collect();
     for (name, quotas) in &config.quotas.organizations {
-        match ids.get(name) {
-            Some(id) => policy.set_org(id, Some(quotas.clone())),
-            None => tracing::warn!(
+        if let Some(id) = ids.get(name) {
+            policy.set_org(id, Some(quotas.clone()));
+        } else {
+            tracing::warn!(
                 organization = %name,
                 "quotas.organizations names an unknown organization; its entry stays inactive"
-            ),
+            );
         }
     }
     Ok(policy)

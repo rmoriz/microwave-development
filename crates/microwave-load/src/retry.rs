@@ -59,7 +59,9 @@ impl std::fmt::Display for LimitOverloaded {
 /// A finished attempt: status and body, retried by [`execute`] or returned.
 #[derive(Debug)]
 pub struct Attempt {
+    /// The status the attempt produced.
     pub status: StatusCode,
+    /// The response body, intact for the solver/limit marker checks.
     pub body: Vec<u8>,
 }
 
@@ -69,6 +71,11 @@ pub fn should_retry(status: StatusCode) -> bool {
 }
 
 /// Delay before retry number `attempt` (zero based).
+///
+/// # Panics
+///
+/// Never in practice: the nominal delay is capped at `200 ms * 2^8`, whose
+/// nanoseconds fit a `u64`.
 pub fn backoff(attempt: u32) -> Duration {
     let nominal = BASE_DELAY.saturating_mul(1u32 << attempt.min(8));
     let nanos = nominal.as_nanos();
@@ -83,7 +90,9 @@ pub fn backoff(attempt: u32) -> Duration {
         .map(|elapsed| elapsed.subsec_nanos())
         .unwrap_or_default();
     let offset = u128::from(seed) % (spread * 2 + 1);
-    Duration::from_nanos((nanos - spread + offset) as u64)
+    let delay = u64::try_from(nanos - spread + offset)
+        .expect("the nominal delay is bounded by 200 ms * 2^8");
+    Duration::from_nanos(delay)
 }
 
 /// Whether a `503` body names the solver.
@@ -101,9 +110,15 @@ pub fn is_limit_overload(body: &[u8]) -> bool {
 /// Run `attempt` until it yields a final status, retrying the policy statuses
 /// and transport errors.
 ///
-/// Returns the last attempt together with the number of retries and solver
-/// overloads seen. A transport error that survives the whole budget is
-/// returned as an error that carries every counter.
+/// Returns the last attempt together with the number of retries, solver
+/// overloads and limit overloads seen. A transport error that survives the
+/// whole budget is returned as an error that carries every counter.
+///
+/// # Errors
+///
+/// The [`LoadError`] of the last attempt when every attempt of the budget was a
+/// transport error; it comes back as [`LoadError::Transport`] with the counters
+/// filled in.
 pub async fn execute<F, Fut>(
     mut attempt: F,
 ) -> Result<(Attempt, RetryCount, SolverOverloaded, LimitOverloaded), LoadError>
@@ -166,7 +181,8 @@ mod tests {
     #[test]
     fn backoff_doubles_within_twenty_percent() {
         for (attempt, nominal) in [200u64, 400, 800, 1_600, 3_200].into_iter().enumerate() {
-            let delay = backoff(attempt as u32).as_millis() as u64;
+            let attempt = u32::try_from(attempt).expect("five attempts");
+            let delay = u64::try_from(backoff(attempt).as_millis()).expect("a delay in ms");
             assert!(
                 (nominal * 4 / 5..=nominal * 6 / 5).contains(&delay),
                 "{delay}ms is not within ±20 % of {nominal}ms"

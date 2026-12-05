@@ -1,8 +1,12 @@
+//! Policies, revisions, policy groups and their associations, including
+//! validation and association ordering.
+
 mod support;
 
 use axum::http::StatusCode;
 use microwave_crypto::SignVersion;
 use microwave_store::ActorType;
+use microwave_store::Admin;
 use serde_json::{json, Value};
 use tower::ServiceExt;
 
@@ -38,7 +42,11 @@ async fn create_org(app: &axum::Router) {
         "pivotal",
     )
     .await;
-    assert_eq!(status, StatusCode::CREATED);
+    assert_eq!(
+        status,
+        StatusCode::CREATED,
+        "creating the acme fixture organization must succeed"
+    );
 }
 
 const REVISION: &[u8] = br#"{"name":"app","revision_id":"rev1","run_list":["recipe[app::default]"],"cookbook_locks":{"app":{"identifier":"abc123","version":"1.0.0"}}}"#;
@@ -48,219 +56,323 @@ async fn manages_policies_revisions_groups_and_associations() {
     let app = support::app(support::state_with_pivotal());
     create_org(&app).await;
 
-    let (status, body) = request(&app, "GET", "/organizations/acme/policies", b"", "pivotal").await;
-    assert_eq!(status, StatusCode::OK);
-    assert_eq!(body, serde_json::json!({}));
+    exercise_policy_revisions(&app).await;
+    exercise_policy_group_associations(&app).await;
+    dissociate_and_delete_policy_group(&app).await;
+    delete_policy_expects_it_gone(&app).await;
+}
+
+/// Lists, creates, re-creates and reads policy revisions, including the conflict
+/// on a duplicate revision id.
+async fn exercise_policy_revisions(app: &axum::Router) {
+    let (status, body) = request(app, "GET", "/organizations/acme/policies", b"", "pivotal").await;
+    assert_eq!(status, StatusCode::OK, "listing policies must succeed");
+    assert_eq!(
+        body,
+        json!({}),
+        "no policy exists before the first revision"
+    );
 
     let (status, body) = request(
-        &app,
+        app,
         "POST",
         "/organizations/acme/policies/app/revisions",
         REVISION,
         "pivotal",
     )
     .await;
-    assert_eq!(status, StatusCode::CREATED);
-    assert_eq!(body, serde_json::from_slice::<Value>(REVISION).unwrap());
+    assert_eq!(status, StatusCode::CREATED, "the first revision is created");
+    assert_eq!(
+        body,
+        serde_json::from_slice::<Value>(REVISION).expect("the fixture revision is valid JSON"),
+        "the created revision round-trips"
+    );
 
     let (status, _) = request(
-        &app,
+        app,
         "POST",
         "/organizations/acme/policies/app/revisions",
         REVISION,
         "pivotal",
     )
     .await;
-    assert_eq!(status, StatusCode::CONFLICT);
-
-    let (status, body) = request(&app, "GET", "/organizations/acme/policies", b"", "pivotal").await;
-    assert_eq!(status, StatusCode::OK);
     assert_eq!(
-        body["app"]["uri"],
-        "http://0.0.0.0:8000/organizations/acme/policies/app"
+        status,
+        StatusCode::CONFLICT,
+        "re-posting the same revision id is a conflict"
     );
-    assert_eq!(body["app"]["revisions"]["rev1"], serde_json::json!({}));
+
+    let (status, body) = request(app, "GET", "/organizations/acme/policies", b"", "pivotal").await;
+    assert_eq!(status, StatusCode::OK, "listing policies must succeed");
+    assert_eq!(
+        body["app"]["uri"], "http://0.0.0.0:8000/organizations/acme/policies/app",
+        "the policy is addressable by name"
+    );
+    assert_eq!(
+        body["app"]["revisions"]["rev1"],
+        json!({}),
+        "the revision is listed under the policy"
+    );
 
     let (status, body) = request(
-        &app,
+        app,
         "GET",
         "/organizations/acme/policies/app",
         b"",
         "pivotal",
     )
     .await;
-    assert_eq!(status, StatusCode::OK);
-    assert_eq!(body["revisions"]["rev1"], serde_json::json!({}));
+    assert_eq!(status, StatusCode::OK, "reading the policy must succeed");
+    assert_eq!(
+        body["revisions"]["rev1"],
+        json!({}),
+        "the policy document lists its revisions"
+    );
 
     let (status, body) = request(
-        &app,
+        app,
         "GET",
         "/organizations/acme/policies/app/revisions",
         b"",
         "pivotal",
     )
     .await;
-    assert_eq!(status, StatusCode::OK);
-    assert_eq!(body["revisions"]["rev1"], serde_json::json!({}));
+    assert_eq!(status, StatusCode::OK, "listing the revisions must succeed");
+    assert_eq!(
+        body["revisions"]["rev1"],
+        json!({}),
+        "the revision list names the revision"
+    );
 
     let (status, body) = request(
-        &app,
+        app,
         "GET",
         "/organizations/acme/policies/app/revisions/rev1",
         b"",
         "pivotal",
     )
     .await;
-    assert_eq!(status, StatusCode::OK);
-    assert_eq!(body["name"], "app");
-    assert_eq!(body["revision_id"], "rev1");
-    assert_eq!(body["policy_group_list"], serde_json::json!([]));
+    assert_eq!(status, StatusCode::OK, "reading the revision must succeed");
+    assert_eq!(body["name"], "app", "the revision carries the policy name");
+    assert_eq!(
+        body["revision_id"], "rev1",
+        "the revision carries its revision id"
+    );
+    assert_eq!(
+        body["policy_group_list"],
+        json!([]),
+        "a fresh revision belongs to no policy group"
+    );
+}
 
+/// Creates a policy group and associates the revision with it.
+async fn exercise_policy_group_associations(app: &axum::Router) {
     let (status, body) = request(
-        &app,
+        app,
         "POST",
         "/organizations/acme/policy_groups",
         br#"{"name":"prod"}"#,
         "pivotal",
     )
     .await;
-    assert_eq!(status, StatusCode::CREATED);
+    assert_eq!(status, StatusCode::CREATED, "the policy group is created");
     assert_eq!(
-        body["uri"],
-        "http://0.0.0.0:8000/organizations/acme/policy_groups/prod"
+        body["uri"], "http://0.0.0.0:8000/organizations/acme/policy_groups/prod",
+        "the policy group is addressable by name"
     );
 
     let (status, _) = request(
-        &app,
+        app,
         "PUT",
         "/organizations/acme/policy_groups/prod/policies/app",
         REVISION,
         "pivotal",
     )
     .await;
-    assert_eq!(status, StatusCode::CREATED);
+    assert_eq!(
+        status,
+        StatusCode::CREATED,
+        "associating the revision with the group succeeds"
+    );
 
     let (status, body) = request(
-        &app,
+        app,
         "GET",
         "/organizations/acme/policy_groups/prod/policies/app",
         b"",
         "pivotal",
     )
     .await;
-    assert_eq!(status, StatusCode::OK);
-    assert_eq!(body["revision_id"], "rev1");
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "reading the association must succeed"
+    );
+    assert_eq!(
+        body["revision_id"], "rev1",
+        "the association names the revision"
+    );
 
     let (status, body) = request(
-        &app,
+        app,
         "GET",
         "/organizations/acme/policies/app/revisions/rev1",
         b"",
         "pivotal",
     )
     .await;
-    assert_eq!(status, StatusCode::OK);
-    assert_eq!(body["policy_group_list"], serde_json::json!(["prod"]));
+    assert_eq!(status, StatusCode::OK, "reading the revision must succeed");
+    assert_eq!(
+        body["policy_group_list"],
+        json!(["prod"]),
+        "the revision now lists the associated policy group"
+    );
 
     let (status, body) = request(
-        &app,
+        app,
         "GET",
         "/organizations/acme/policy_groups",
         b"",
         "pivotal",
     )
     .await;
-    assert_eq!(status, StatusCode::OK);
     assert_eq!(
-        body["prod"]["uri"],
-        "http://0.0.0.0:8000/organizations/acme/policy_groups/prod"
+        status,
+        StatusCode::OK,
+        "listing the policy groups must succeed"
     );
-    assert_eq!(body["prod"]["policies"]["app"]["revision_id"], "rev1");
+    assert_eq!(
+        body["prod"]["uri"], "http://0.0.0.0:8000/organizations/acme/policy_groups/prod",
+        "the policy group is addressable by name"
+    );
+    assert_eq!(
+        body["prod"]["policies"]["app"]["revision_id"], "rev1",
+        "the group lists its associated revision"
+    );
+}
 
+/// Reads, dissociates and deletes the policy group created by
+/// [`exercise_policy_group_associations`].
+async fn dissociate_and_delete_policy_group(app: &axum::Router) {
     let (status, body) = request(
-        &app,
+        app,
         "GET",
         "/organizations/acme/policy_groups/prod",
         b"",
         "pivotal",
     )
     .await;
-    assert_eq!(status, StatusCode::OK);
     assert_eq!(
-        body["uri"],
-        "http://0.0.0.0:8000/organizations/acme/policy_groups/prod"
+        status,
+        StatusCode::OK,
+        "reading the policy group must succeed"
     );
-    assert_eq!(body["policies"]["app"]["revision_id"], "rev1");
+    assert_eq!(
+        body["uri"], "http://0.0.0.0:8000/organizations/acme/policy_groups/prod",
+        "the policy group is addressable by name"
+    );
+    assert_eq!(
+        body["policies"]["app"]["revision_id"], "rev1",
+        "the group lists its associated revision"
+    );
 
     let (status, body) = request(
-        &app,
+        app,
         "DELETE",
         "/organizations/acme/policy_groups/prod/policies/app",
         b"",
         "pivotal",
     )
     .await;
-    assert_eq!(status, StatusCode::OK);
-    assert_eq!(body, serde_json::from_slice::<Value>(REVISION).unwrap());
+    assert_eq!(status, StatusCode::OK, "dissociating the revision succeeds");
+    assert_eq!(
+        body,
+        serde_json::from_slice::<Value>(REVISION).expect("the fixture revision is valid JSON"),
+        "the removed association returns the revision document"
+    );
 
     let (status, body) = request(
-        &app,
+        app,
         "GET",
         "/organizations/acme/policy_groups/prod",
         b"",
         "pivotal",
     )
     .await;
-    assert_eq!(status, StatusCode::OK);
-    assert_eq!(body["policies"], serde_json::json!({}));
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "reading the policy group must succeed"
+    );
+    assert_eq!(
+        body["policies"],
+        json!({}),
+        "the group has no associated revision left"
+    );
 
     let (status, body) = request(
-        &app,
+        app,
         "DELETE",
         "/organizations/acme/policy_groups/prod",
         b"",
         "pivotal",
     )
     .await;
-    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "deleting the policy group must succeed"
+    );
     assert_eq!(
         body,
-        serde_json::json!({
+        json!({
             "uri": "http://0.0.0.0:8000/organizations/acme/policy_groups/prod",
             "policies": {}
-        })
+        }),
+        "the deleted group document names itself and its (empty) associations"
     );
 
     let (status, _) = request(
-        &app,
+        app,
         "GET",
         "/organizations/acme/policy_groups/prod",
         b"",
         "pivotal",
     )
     .await;
-    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(
+        status,
+        StatusCode::NOT_FOUND,
+        "the deleted policy group is gone"
+    );
+}
 
+/// Deletes the policy itself and checks that it no longer resolves.
+async fn delete_policy_expects_it_gone(app: &axum::Router) {
     let (status, body) = request(
-        &app,
+        app,
         "DELETE",
         "/organizations/acme/policies/app",
         b"",
         "pivotal",
     )
     .await;
-    assert_eq!(status, StatusCode::OK);
-    assert_eq!(body, serde_json::json!({ "revisions": { "rev1": {} } }));
+    assert_eq!(status, StatusCode::OK, "deleting the policy must succeed");
+    assert_eq!(
+        body,
+        json!({ "revisions": { "rev1": {} } }),
+        "the deleted policy document lists its revisions"
+    );
 
     let (status, _) = request(
-        &app,
+        app,
         "GET",
         "/organizations/acme/policies/app",
         b"",
         "pivotal",
     )
     .await;
-    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(status, StatusCode::NOT_FOUND, "the deleted policy is gone");
 }
 
 #[tokio::test]
@@ -390,7 +502,7 @@ async fn requires_permission_on_the_policy_container() {
             "bcrypt",
             "h",
             "s",
-            false,
+            Admin::No,
         )
         .unwrap();
     state
@@ -433,18 +545,20 @@ fn minimal_policy() -> Value {
     })
 }
 
-#[tokio::test]
-async fn rejects_invalid_policy_group_association_documents() {
-    let app = support::app(support::state_with_pivotal());
-    create_org(&app).await;
-
-    let url = "/organizations/acme/policy_groups/some_policy_group/policies/some_policy_name";
-
-    let cases: Vec<(Value, &str)> = vec![
+/// One table of invalid association documents, each with the error message the
+/// server must answer.
+#[expect(
+    clippy::too_many_lines,
+    reason = "one table of invalid association documents, kept as a single list so the cases can be compared at a glance"
+)]
+fn invalid_association_cases() -> Vec<(Value, &'static str)> {
+    vec![
         (
             {
                 let mut body = minimal_policy();
-                body.as_object_mut().unwrap().remove("revision_id");
+                body.as_object_mut()
+                    .expect("a policy fixture is a JSON object")
+                    .remove("revision_id");
                 body
             },
             "Field 'revision_id' missing",
@@ -476,7 +590,9 @@ async fn rejects_invalid_policy_group_association_documents() {
         (
             {
                 let mut body = minimal_policy();
-                body.as_object_mut().unwrap().remove("name");
+                body.as_object_mut()
+                    .expect("a policy fixture is a JSON object")
+                    .remove("name");
                 body
             },
             "Field 'name' missing",
@@ -508,7 +624,9 @@ async fn rejects_invalid_policy_group_association_documents() {
         (
             {
                 let mut body = minimal_policy();
-                body.as_object_mut().unwrap().remove("run_list");
+                body.as_object_mut()
+                    .expect("a policy fixture is a JSON object")
+                    .remove("run_list");
                 body
             },
             "Field 'run_list' missing",
@@ -556,7 +674,9 @@ async fn rejects_invalid_policy_group_association_documents() {
         (
             {
                 let mut body = minimal_policy();
-                body.as_object_mut().unwrap().remove("cookbook_locks");
+                body.as_object_mut()
+                    .expect("a policy fixture is a JSON object")
+                    .remove("cookbook_locks");
                 body
             },
             "Field 'cookbook_locks' missing",
@@ -607,9 +727,17 @@ async fn rejects_invalid_policy_group_association_documents() {
             },
             "Field 'dotted_decimal_identifier' is not a valid version",
         ),
-    ];
+    ]
+}
 
-    for (body, message) in cases {
+#[tokio::test]
+async fn rejects_invalid_policy_group_association_documents() {
+    let app = support::app(support::state_with_pivotal());
+    create_org(&app).await;
+
+    let url = "/organizations/acme/policy_groups/some_policy_group/policies/some_policy_name";
+
+    for (body, message) in invalid_association_cases() {
         let payload = serde_json::to_vec(&body).unwrap();
         let (status, error) = request(&app, "PUT", url, &payload, "pivotal").await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "body {body}");

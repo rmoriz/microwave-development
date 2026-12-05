@@ -12,13 +12,13 @@ use std::collections::HashMap;
 
 const PASSWORD_RESET_SUBJECT: &str = "Reset your Chef Infra Server password";
 
-pub async fn show(
+pub(crate) async fn show(
     State(state): State<OAuthState>,
     headers: HeaderMap,
     Query(query): Query<HashMap<String, String>>,
 ) -> Result<Response, OAuthError> {
     let token = query.get("token").filter(|value| !value.is_empty());
-    let ttl_seconds = state.config.auth.password_reset_ttl_seconds as i64;
+    let ttl_seconds = reset_ttl_seconds(&state);
     let valid = match token {
         Some(token) => state
             .store
@@ -61,7 +61,7 @@ pub async fn show(
     Ok(page("Reset Password", &body).into_response())
 }
 
-pub async fn create(
+pub(crate) async fn create(
     State(state): State<OAuthState>,
     headers: HeaderMap,
     request: Request,
@@ -166,7 +166,7 @@ pub async fn create(
     Ok(page("Reset Password", &body).into_response())
 }
 
-pub async fn update(
+pub(crate) async fn update(
     State(state): State<OAuthState>,
     headers: HeaderMap,
     request: Request,
@@ -202,7 +202,7 @@ async fn apply_update(
         ));
     }
 
-    let ttl_seconds = state.config.auth.password_reset_ttl_seconds as i64;
+    let ttl_seconds = reset_ttl_seconds(state);
     let Some(username) = state
         .store
         .consume_password_reset_token(&token, ttl_seconds)
@@ -233,6 +233,15 @@ async fn apply_update(
         return Ok(Json(json!({ "status": "ok" })).into_response());
     }
     Ok(redirect("/id/signin"))
+}
+
+/// The configured reset-token lifetime, converted to the `i64` seconds the
+/// store expects.
+///
+/// Config validation caps the value at seven days, so the saturating fallback
+/// only covers a config assembled without validation.
+fn reset_ttl_seconds(state: &OAuthState) -> i64 {
+    i64::try_from(state.config.auth.password_reset_ttl_seconds).unwrap_or(i64::MAX)
 }
 
 async fn find_user(

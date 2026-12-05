@@ -17,7 +17,9 @@ use serde::{Deserialize, Serialize};
 /// superuser.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct ImportTargetCounts {
+    /// Number of organization rows in the target.
     pub orgs: i64,
+    /// Number of user rows in the target; an empty target has at most one.
     pub users: i64,
 }
 
@@ -28,38 +30,72 @@ pub struct ImportTargetCounts {
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct StoreSnapshot {
+    /// Organization rows, ordered by id.
     pub orgs: Vec<OrgRow>,
+    /// User rows, including password hashes and salts.
     pub users: Vec<UserRow>,
+    /// User-to-organization memberships.
     pub org_user_associations: Vec<OrgUserAssociationRow>,
+    /// Pending organization invitations.
     pub org_user_invites: Vec<OrgUserInviteRow>,
+    /// Chef API client rows.
     pub clients: Vec<ClientRow>,
+    /// Public signing keys of users and clients.
     pub actor_keys: Vec<ActorKeyRow>,
+    /// Every authz entity: actors, groups, objects and containers.
     pub authz_entities: Vec<AuthzEntityRow>,
+    /// ACL entries that grant permissions directly to actors.
     pub authz_acl_actor: Vec<AuthzAclActorRow>,
+    /// ACL entries that grant permissions to groups.
     pub authz_acl_group: Vec<AuthzAclGroupRow>,
+    /// Actor memberships in groups.
     pub authz_group_actors: Vec<AuthzGroupActorRow>,
+    /// Parent/child relations between groups.
     pub authz_group_groups: Vec<AuthzGroupGroupRow>,
+    /// Per-organization containers.
     pub containers: Vec<ContainerRow>,
+    /// Per-organization groups.
     pub groups: Vec<GroupRow>,
+    /// Organization-independent groups such as `server-admins`.
     pub global_groups: Vec<GlobalGroupRow>,
+    /// Organization-independent containers.
     pub global_containers: Vec<GlobalContainerRow>,
+    /// Nodes with their environment and policy assignment.
     pub nodes: Vec<NodeRow>,
+    /// Role objects.
     pub roles: Vec<NamedObjectRow>,
+    /// Environment objects.
     pub environments: Vec<NamedObjectRow>,
+    /// Data bag objects.
     pub data_bags: Vec<NamedObjectRow>,
+    /// Items inside data bags.
     pub data_bag_items: Vec<DataBagItemRow>,
+    /// Checksums of files uploaded by organization members.
     pub checksums: Vec<ChecksumRow>,
+    /// Sandbox uploads that were committed together with their checksums.
     pub sandboxed_checksums: Vec<SandboxedChecksumRow>,
+    /// Cookbook names.
     pub cookbooks: Vec<CookbookRow>,
+    /// Cookbook versions.
     pub cookbook_versions: Vec<CookbookVersionRow>,
+    /// Checksums referenced by cookbook versions.
     pub cookbook_version_checksums: Vec<CookbookVersionChecksumRow>,
+    /// Cookbook artifact names.
     pub cookbook_artifacts: Vec<CookbookArtifactRow>,
+    /// Cookbook artifact versions.
     pub cookbook_artifact_versions: Vec<CookbookArtifactVersionRow>,
+    /// Checksums referenced by cookbook artifact versions.
     pub cookbook_artifact_version_checksums: Vec<CookbookArtifactVersionChecksumRow>,
+    /// Policy names.
     pub policies: Vec<PolicyRow>,
+    /// Policy groups.
     pub policy_groups: Vec<PolicyGroupRow>,
+    /// Policy revisions.
     pub policy_revisions: Vec<PolicyRevisionRow>,
+    /// Revision-to-policy-group associations.
     pub policy_group_revision_associations: Vec<PolicyGroupRevisionAssociationRow>,
+    /// Registered OAuth applications. Their secrets are redacted like the
+    /// other secret-bearing collections.
     pub oauth_applications: Vec<OAuthApplicationRow>,
     /// Latest OAuth access grants. Secret material; omitted from safe exports.
     pub oauth_access_grants: Vec<OAuthAccessGrantRow>,
@@ -100,398 +136,667 @@ impl StoreSnapshot {
     }
 }
 
+/// One row of the `orgs` table.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct OrgRow {
+    /// Organization id.
     pub id: String,
+    /// Authz entity that owns the organization.
     pub authz_id: String,
+    /// Organization name used by the Chef API and in ACL paths.
     pub name: String,
+    /// Human-readable organization name.
     pub full_name: String,
+    /// RFC 3339 time the organization was assigned to the server.
     pub assigned_at: String,
+    /// Actor id that wrote the row last.
     pub last_updated_by: String,
+    /// RFC 3339 creation timestamp.
     pub created_at: String,
+    /// RFC 3339 time of the last write.
     pub updated_at: String,
 }
 
+/// One row of the `users` table, including the password material.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct UserRow {
+    /// User id.
     pub id: String,
+    /// Authz entity for the user's actor.
     pub authz_id: String,
+    /// Login name, unique across the server.
     pub username: String,
+    /// Optional email address, unique case-insensitively when set.
     pub email: Option<String>,
+    /// Stored password hash; never a plaintext password.
     pub password_hash: String,
+    /// Salt that belongs to `password_hash`.
     pub password_salt: String,
+    /// Hash algorithm of `password_hash`, for example `bcrypt`.
     pub hash_type: String,
+    /// Whether the user is a server administrator.
     pub admin: bool,
+    /// Whether recovery authentication is allowed for the user.
     pub recovery_authentication_enabled: bool,
+    /// Optional UID from an external identity provider.
     pub external_authentication_uid: Option<String>,
+    /// Optional display name.
     pub display_name: Option<String>,
+    /// Optional given name.
     pub first_name: Option<String>,
+    /// Optional middle name.
     pub middle_name: Option<String>,
+    /// Optional family name.
     pub last_name: Option<String>,
+    /// Actor id that wrote the row last.
     pub last_updated_by: String,
+    /// RFC 3339 creation timestamp.
     pub created_at: String,
+    /// RFC 3339 time of the last write.
     pub updated_at: String,
 }
 
+/// One membership of a user in an organization.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct OrgUserAssociationRow {
+    /// Organization id.
     pub org_id: String,
+    /// User id.
     pub user_id: String,
+    /// Actor id that wrote the row last.
     pub last_updated_by: String,
+    /// RFC 3339 time the user joined the organization.
     pub created_at: String,
+    /// RFC 3339 time of the last write.
     pub updated_at: String,
 }
 
+/// One pending invitation of a user into an organization.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct OrgUserInviteRow {
+    /// Invitation id.
     pub id: String,
+    /// Organization the invitation is for.
     pub org_id: String,
+    /// User the invitation is for.
     pub user_id: String,
+    /// Actor id that wrote the row last.
     pub last_updated_by: String,
+    /// RFC 3339 time the invitation was created.
     pub created_at: String,
+    /// RFC 3339 time of the last write.
     pub updated_at: String,
 }
 
+/// One row of the `clients` table (a Chef API client).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ClientRow {
+    /// Client id.
     pub id: String,
+    /// Organization the client belongs to.
     pub org_id: String,
+    /// Authz entity for the client's actor.
     pub authz_id: String,
+    /// Client name, unique per organization.
     pub name: String,
+    /// Whether the client may act as a Chef validator.
     pub validator: bool,
+    /// Whether the client is an organization administrator.
     pub admin: bool,
+    /// RFC 3339 creation timestamp.
     pub created_at: String,
+    /// RFC 3339 time of the last write.
     pub updated_at: String,
 }
 
+/// One public signing key of a user or client.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ActorKeyRow {
+    /// User or client id that owns the key.
     pub actor_id: String,
+    /// Either `user` or `client`.
     pub actor_type: String,
+    /// Key label, unique per actor.
     pub key_name: String,
+    /// PEM-encoded public key.
     pub public_key: String,
+    /// Monotonic key version.
     pub key_version: i64,
+    /// RFC 3339 expiry, or the literal `infinity`.
     pub expires_at: String,
+    /// Actor id that wrote the row last.
     pub last_updated_by: String,
+    /// RFC 3339 creation timestamp.
     pub created_at: String,
+    /// RFC 3339 time of the last write.
     pub updated_at: String,
 }
 
+/// One row of the `authz_entities` table.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AuthzEntityRow {
+    /// Authz id, unique across the server.
     pub authz_id: String,
+    /// One of `actor`, `group`, `object` or `container`.
     pub entity_type: String,
+    /// Owning organization, absent for global entities.
     pub org_id: Option<String>,
+    /// RFC 3339 creation timestamp.
     pub created_at: String,
 }
 
+/// One ACL entry that grants a permission directly to an actor.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AuthzAclActorRow {
+    /// Authz entity the permission is granted on.
     pub target_authz_id: String,
+    /// One of `create`, `read`, `update`, `delete` or `grant`.
     pub permission: String,
+    /// Actor that receives the permission.
     pub actor_authz_id: String,
 }
 
+/// One ACL entry that grants a permission to a group.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AuthzAclGroupRow {
+    /// Authz entity the permission is granted on.
     pub target_authz_id: String,
+    /// One of `create`, `read`, `update`, `delete` or `grant`.
     pub permission: String,
+    /// Group that receives the permission.
     pub group_authz_id: String,
 }
 
+/// One actor membership in a group.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AuthzGroupActorRow {
+    /// Group the actor belongs to.
     pub group_authz_id: String,
+    /// Actor in the group.
     pub actor_authz_id: String,
 }
 
+/// One parent/child relation between two groups.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AuthzGroupGroupRow {
+    /// Parent group.
     pub parent_group_authz_id: String,
+    /// Child group; it inherits the parent group's ACLs.
     pub child_group_authz_id: String,
 }
 
+/// One per-organization container row.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ContainerRow {
+    /// Container id.
     pub id: String,
+    /// Organization the container belongs to.
     pub org_id: String,
+    /// Authz entity of the container.
     pub authz_id: String,
+    /// Container name, unique per organization.
     pub name: String,
+    /// RFC 3339 creation timestamp.
     pub created_at: String,
+    /// RFC 3339 time of the last write.
     pub updated_at: String,
 }
 
+/// One per-organization group row.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct GroupRow {
+    /// Group id.
     pub id: String,
+    /// Organization the group belongs to.
     pub org_id: String,
+    /// Authz entity of the group.
     pub authz_id: String,
+    /// Group name, unique per organization.
     pub name: String,
+    /// RFC 3339 creation timestamp.
     pub created_at: String,
+    /// RFC 3339 time of the last write.
     pub updated_at: String,
 }
 
+/// One group outside any organization, such as `server-admins`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct GlobalGroupRow {
+    /// Group id.
     pub id: String,
+    /// Authz entity of the group.
     pub authz_id: String,
+    /// Group name, unique across the server; ACLs render it as `::name`.
     pub name: String,
+    /// RFC 3339 creation timestamp.
     pub created_at: String,
+    /// RFC 3339 time of the last write.
     pub updated_at: String,
 }
 
+/// One container outside any organization, such as the global `users` container.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct GlobalContainerRow {
+    /// Container id.
     pub id: String,
+    /// Authz entity of the container.
     pub authz_id: String,
+    /// Container name, unique across the server.
     pub name: String,
+    /// RFC 3339 creation timestamp.
     pub created_at: String,
+    /// RFC 3339 time of the last write.
     pub updated_at: String,
 }
 
+/// One node row.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct NodeRow {
+    /// Node id.
     pub id: String,
+    /// Authz entity of the node.
     pub authz_id: String,
+    /// Organization the node belongs to.
     pub org_id: String,
+    /// Node name, unique per organization.
     pub name: String,
+    /// Environment the node converges against; `_default` when unset.
     pub environment: String,
+    /// Optional policy name the node is pinned to.
     pub policy_name: Option<String>,
+    /// Optional policy group the node is pinned to.
     pub policy_group: Option<String>,
+    /// Decoded JSON node body, absent when the row has no body.
     pub serialized_object: Option<String>,
+    /// Actor id that wrote the row last.
     pub last_updated_by: String,
+    /// RFC 3339 creation timestamp.
     pub created_at: String,
+    /// RFC 3339 time of the last write.
     pub updated_at: String,
 }
 
+/// A role, environment or data bag row; the three tables share one shape.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct NamedObjectRow {
+    /// Object id.
     pub id: String,
+    /// Authz entity of the object.
     pub authz_id: String,
+    /// Organization the object belongs to.
     pub org_id: String,
+    /// Object name, unique per table and organization.
     pub name: String,
+    /// Decoded JSON object body, absent when the row has no body.
     pub serialized_object: Option<String>,
+    /// Actor id that wrote the row last.
     pub last_updated_by: String,
+    /// RFC 3339 creation timestamp.
     pub created_at: String,
+    /// RFC 3339 time of the last write.
     pub updated_at: String,
 }
 
+/// One item inside a data bag.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct DataBagItemRow {
+    /// Item id.
     pub id: String,
+    /// Organization the data bag belongs to.
     pub org_id: String,
+    /// Data bag the item belongs to.
     pub data_bag_name: String,
+    /// Item name, unique per data bag.
     pub item_name: String,
+    /// Decoded JSON item body, absent when the row has no body.
     pub serialized_object: Option<String>,
+    /// Actor id that wrote the row last.
     pub last_updated_by: String,
+    /// RFC 3339 creation timestamp.
     pub created_at: String,
+    /// RFC 3339 time of the last write.
     pub updated_at: String,
 }
 
+/// One object-storage checksum recorded for an organization.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct ChecksumRow {
+    /// Organization the checksum belongs to.
     pub org_id: String,
+    /// Content checksum of an uploaded file.
     pub checksum: String,
+    /// RFC 3339 time the checksum was first recorded.
     pub created_at: String,
 }
 
+/// One checksum committed through a sandbox upload.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SandboxedChecksumRow {
+    /// Organization the sandbox belongs to.
     pub org_id: String,
+    /// Sandbox the checksum was uploaded into.
     pub sandbox_id: String,
+    /// Content checksum of the uploaded file.
     pub checksum: String,
+    /// RFC 3339 time the upload was committed.
     pub created_at: String,
 }
 
+/// One cookbook name.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct CookbookRow {
+    /// Auto-increment cookbook id.
     pub id: i64,
+    /// Organization the cookbook belongs to.
     pub org_id: String,
+    /// Cookbook name, unique per organization.
     pub name: String,
+    /// Authz entity of the cookbook.
     pub authz_id: String,
 }
 
+/// One cookbook version.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct CookbookVersionRow {
+    /// Cookbook version id, a 32-character hex string rather than an integer.
     pub id: String,
+    /// Parent cookbook's auto-increment id.
     pub cookbook_id: i64,
+    /// Organization the version belongs to.
     pub org_id: String,
+    /// Cookbook name, duplicated so a version can be listed without a join.
     pub name: String,
+    /// Major part of the semantic version.
     pub major: i64,
+    /// Minor part of the semantic version.
     pub minor: i64,
+    /// Patch part of the semantic version.
     pub patch: i64,
+    /// Whether the version is frozen against further uploads.
     pub frozen: bool,
+    /// Decoded JSON `attributes` metadata.
     pub meta_attributes: Option<String>,
+    /// Cookbook dependencies as a JSON object; derived from the manifest when
+    /// the stored value is absent, empty or the old `{}` placeholder.
     pub meta_deps: Option<String>,
+    /// Decoded JSON long-description metadata.
     pub meta_long_desc: Option<String>,
+    /// Decoded JSON metadata.
     pub metadata: Option<String>,
+    /// Decoded JSON version body.
     pub serialized_object: Option<String>,
+    /// Actor id that wrote the row last.
     pub last_updated_by: String,
+    /// RFC 3339 creation timestamp.
     pub created_at: String,
+    /// RFC 3339 time of the last write.
     pub updated_at: String,
 }
 
+/// One checksum referenced by a cookbook version.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct CookbookVersionChecksumRow {
+    /// Cookbook version that references the checksum.
     pub cookbook_version_id: String,
+    /// Organization the version belongs to.
     pub org_id: String,
+    /// Referenced checksum.
     pub checksum: String,
 }
 
+/// One cookbook artifact name.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct CookbookArtifactRow {
+    /// Auto-increment artifact id.
     pub id: i64,
+    /// Organization the artifact belongs to.
     pub org_id: String,
+    /// Artifact name, unique per organization.
     pub name: String,
+    /// Authz entity of the artifact.
     pub authz_id: String,
 }
 
+/// One cookbook artifact version.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct CookbookArtifactVersionRow {
+    /// Auto-increment version id.
     pub id: i64,
+    /// Parent artifact's auto-increment id.
     pub cookbook_artifact_id: i64,
+    /// Organization the version belongs to.
     pub org_id: String,
+    /// Version identifier, unique per artifact.
     pub identifier: String,
+    /// Decoded JSON metadata.
     pub metadata: Option<String>,
+    /// Decoded JSON manifest.
     pub serialized_object: Option<String>,
+    /// RFC 3339 creation timestamp.
     pub created_at: String,
+    /// Actor id that created the version.
     pub created_by: String,
 }
 
+/// One checksum referenced by a cookbook artifact version.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct CookbookArtifactVersionChecksumRow {
+    /// Artifact version that references the checksum.
     pub cookbook_artifact_version_id: i64,
+    /// Organization the version belongs to.
     pub org_id: String,
+    /// Referenced checksum.
     pub checksum: String,
 }
 
+/// One policy name.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct PolicyRow {
+    /// Policy id.
     pub id: String,
+    /// Organization the policy belongs to.
     pub org_id: String,
+    /// Policy name, unique per organization.
     pub name: String,
+    /// Authz entity of the policy.
     pub authz_id: String,
+    /// Actor id that wrote the row last.
     pub last_updated_by: String,
+    /// RFC 3339 creation timestamp.
     pub created_at: String,
+    /// RFC 3339 time of the last write.
     pub updated_at: String,
 }
 
+/// One policy group.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct PolicyGroupRow {
+    /// Policy group id.
     pub id: String,
+    /// Organization the policy group belongs to.
     pub org_id: String,
+    /// Policy group name, unique per organization.
     pub name: String,
+    /// Authz entity of the policy group.
     pub authz_id: String,
+    /// Decoded JSON policy group body.
     pub serialized_object: Option<String>,
+    /// Actor id that wrote the row last.
     pub last_updated_by: String,
+    /// RFC 3339 creation timestamp.
     pub created_at: String,
+    /// RFC 3339 time of the last write.
     pub updated_at: String,
 }
 
+/// One revision of a policy.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct PolicyRevisionRow {
+    /// Policy revision id.
     pub id: String,
+    /// Organization the revision belongs to.
     pub org_id: String,
+    /// Parent policy id.
     pub policy_id: String,
+    /// Revision identifier, unique per policy.
     pub revision_id: String,
+    /// Policy name the revision belongs to.
     pub name: String,
+    /// Decoded JSON revision body.
     pub serialized_object: Option<String>,
+    /// Actor id that wrote the row last.
     pub last_updated_by: String,
+    /// RFC 3339 creation timestamp.
     pub created_at: String,
+    /// RFC 3339 time of the last write.
     pub updated_at: String,
 }
 
+/// One association between a policy revision and a policy group.
+///
+/// The row duplicates the names of both ends because upstream addresses the
+/// association by name, not by row id.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct PolicyGroupRevisionAssociationRow {
+    /// Association id.
     pub id: String,
+    /// Organization both ends belong to.
     pub org_id: String,
+    /// Policy revision row id.
     pub policy_revision_id: String,
+    /// Authz entity of the policy group.
     pub policy_group_authz_id: String,
+    /// Policy name the association points at.
     pub policy_revision_name: String,
+    /// Revision identifier the association points at.
     pub policy_revision_revision_id: String,
+    /// Policy group name the association points at.
     pub policy_group_name: String,
+    /// Actor id that wrote the row last.
     pub last_updated_by: String,
+    /// RFC 3339 creation timestamp.
     pub created_at: String,
+    /// RFC 3339 time of the last write.
     pub updated_at: String,
 }
 
+/// One registered OAuth application.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct OAuthApplicationRow {
+    /// Auto-increment application id.
     pub id: i64,
+    /// Application name.
     pub name: String,
+    /// Public client id, unique across the server.
     pub uid: String,
+    /// Client secret; [`StoreSnapshot::redact_secrets`] replaces it with an
+    /// empty string.
     pub secret: String,
+    /// Registered redirect URI.
     pub redirect_uri: String,
+    /// Space-separated scopes.
     pub scopes: String,
+    /// Whether the application authenticates with its secret.
     pub confidential: bool,
+    /// RFC 3339 creation timestamp.
     pub created_at: String,
+    /// RFC 3339 time of the last write.
     pub updated_at: String,
 }
 
+/// One OAuth access grant. Carries secret material.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct OAuthAccessGrantRow {
+    /// Auto-increment grant id.
     pub id: i64,
+    /// User id that granted access.
     pub resource_owner_id: String,
+    /// OAuth application id.
     pub application_id: i64,
+    /// Grant token; secret material.
     pub token: String,
+    /// Lifetime in seconds.
     pub expires_in: i64,
+    /// Redirect URI the grant was issued for.
     pub redirect_uri: String,
+    /// Space-separated scopes.
     pub scopes: String,
+    /// RFC 3339 creation timestamp.
     pub created_at: String,
+    /// RFC 3339 time of revocation, absent while the grant is valid.
     pub revoked_at: Option<String>,
 }
 
+/// One OAuth access token. Carries secret material.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct OAuthAccessTokenRow {
+    /// Auto-increment token id.
     pub id: i64,
+    /// User id the token acts for, absent for a client-only token.
     pub resource_owner_id: Option<String>,
+    /// OAuth application id, absent for a first-party token.
     pub application_id: Option<i64>,
+    /// Access token; secret material.
     pub token: String,
+    /// Refresh token; secret material.
     pub refresh_token: Option<String>,
+    /// Lifetime in seconds, absent for a non-expiring token.
     pub expires_in: Option<i64>,
+    /// Space-separated scopes.
     pub scopes: String,
+    /// RFC 3339 creation timestamp.
     pub created_at: String,
+    /// RFC 3339 time of revocation, absent while the token is valid.
     pub revoked_at: Option<String>,
 }
 
+/// One raw `kvpair` row.
+///
+/// The `Debug` implementation redacts session, password-reset and `secret:`
+/// values so a logged snapshot cannot leak them.
 #[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct KvPairRow {
+    /// Raw key, including its namespace prefix such as `secret:` or
+    /// `maintenance:`.
     pub key: String,
+    /// Raw value; secret material for `secret:` keys, sessions and
+    /// password-reset tokens.
     pub value: Option<String>,
+    /// RFC 3339 time of the last write.
     pub updated_at: String,
 }
 
@@ -525,33 +830,49 @@ impl std::fmt::Debug for KvPairRow {
     }
 }
 
+/// One explicit sandbox row.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SandboxRow {
+    /// Organization the sandbox belongs to.
     pub org_id: String,
+    /// Sandbox id assigned by the uploader.
     pub sandbox_id: String,
+    /// RFC 3339 time the sandbox was created.
     pub created_at: String,
 }
 
+/// One pending sandbox upload with its checksum.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SandboxChecksumRow {
+    /// Organization the sandbox belongs to.
     pub org_id: String,
+    /// Sandbox the checksum was uploaded into.
     pub sandbox_id: String,
+    /// Content checksum of the uploaded file.
     pub checksum: String,
+    /// RFC 3339 time the upload was recorded.
     pub created_at: String,
 }
 
+/// One telemetry event.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct TelemetryRow {
+    /// Telemetry property name.
     pub property: String,
+    /// RFC 3339 time the event was recorded.
     pub event_timestamp: String,
 }
 
 impl SqliteStore {
     /// Count the org and user rows that decide whether an import target is
     /// still empty.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Sqlite`] when the count query fails.
     pub fn import_target_counts(&self) -> Result<ImportTargetCounts, StoreError> {
         let connection = self.connection();
         Ok(connection.query_row(
@@ -572,11 +893,38 @@ impl SqliteStore {
     /// and token rows, and OAuth application secrets. The `microwave-migrate`
     /// command applies [`StoreSnapshot::redact_secrets`] unless the operator
     /// passes `--include-secrets`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Sqlite`] when a table cannot be read and
+    /// [`StoreError::Compression`] when a stored object cannot be decoded.
     pub fn export_snapshot(&self) -> Result<StoreSnapshot, StoreError> {
         self.export_snapshot_with_options(true)
     }
 
     /// Read every migration-relevant table, optionally excluding secrets.
+    ///
+    /// `include_secrets == false` is equivalent to calling
+    /// [`StoreSnapshot::redact_secrets`] on the result: OAuth grants and tokens
+    /// are dropped, application secrets are blanked, and every `kvpair` row
+    /// except the maintenance flag is removed. Password-reset rows are never
+    /// exported, whatever the flag says.
+    ///
+    /// Object bodies are decoded to plain JSON before they are returned;
+    /// snapshots never carry the storage-level compressed form.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Sqlite`] when a table cannot be read and
+    /// [`StoreError::Compression`] when a stored object cannot be decoded.
+    #[expect(
+        clippy::fn_params_excessive_bools,
+        reason = "public store API and its PostgreSQL counterpart share this flag signature; the mode picks one of two export variants"
+    )]
+    #[expect(
+        clippy::too_many_lines,
+        reason = "one read per exported table, kept in schema order so the snapshot layout stays visible in one place"
+    )]
     pub fn export_snapshot_with_options(
         &self,
         include_secrets: bool,
@@ -1207,6 +1555,16 @@ impl SqliteStore {
     ///
     /// Rows are upserted by primary key, so importing the same snapshot twice
     /// is safe and preserves the source rows' ids, authz ids and timestamps.
+    /// Check-constraint tables without a primary key (cookbook checksums,
+    /// telemetry) are replaced or merged per parent row instead of appended.
+    /// A failure mid-import rolls the whole transaction back, leaving the
+    /// target unchanged.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Compression`] when a serialized body cannot be
+    /// encoded, and [`StoreError::Sqlite`] when a statement fails, including a
+    /// foreign-key or uniqueness violation in the snapshot.
     pub fn import_snapshot(&self, snapshot: &StoreSnapshot) -> Result<(), StoreError> {
         let mut connection = self.connection();
         let transaction = connection.transaction()?;
@@ -1301,6 +1659,16 @@ fn named_object_from_row(row: &Row<'_>) -> rusqlite::Result<NamedObjectRow> {
     })
 }
 
+/// Upsert every collection of `snapshot` in dependency order.
+///
+/// The caller owns the transaction, so a failure here leaves nothing behind.
+/// Rows are merged by primary key, exactly like a repeated import of the same
+/// snapshot; tables without a primary key are replaced or merged per parent row
+/// instead of being appended again.
+#[expect(
+    clippy::too_many_lines,
+    reason = "one upsert per imported table, kept in foreign-key order so the import sequence stays visible in one place"
+)]
 fn import_all(
     transaction: &Transaction<'_>,
     snapshot: &StoreSnapshot,
@@ -1365,8 +1733,8 @@ fn import_all(
                 row.password_hash,
                 row.password_salt,
                 row.hash_type,
-                row.admin as i64,
-                row.recovery_authentication_enabled as i64,
+                i64::from(row.admin),
+                i64::from(row.recovery_authentication_enabled),
                 row.external_authentication_uid,
                 row.display_name,
                 row.first_name,
@@ -1438,8 +1806,8 @@ fn import_all(
                 row.org_id,
                 row.authz_id,
                 row.name,
-                row.validator as i64,
-                row.admin as i64,
+                i64::from(row.validator),
+                i64::from(row.admin),
                 row.created_at,
                 row.updated_at
             ],
@@ -1772,7 +2140,7 @@ fn import_all(
                 row.major,
                 row.minor,
                 row.patch,
-                row.frozen as i64,
+                i64::from(row.frozen),
                 row.meta_attributes,
                 meta_deps,
                 row.meta_long_desc,
@@ -1987,7 +2355,7 @@ fn import_all(
                 row.secret,
                 row.redirect_uri,
                 row.scopes,
-                row.confidential as i64,
+                i64::from(row.confidential),
                 row.created_at,
                 row.updated_at
             ],

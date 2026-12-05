@@ -129,25 +129,22 @@ impl ArtifactRepository for PostgresStore {
         .await
         .map_err(db)?;
 
-        let (artifact_id, authz_id) = match existing {
-            Some((id, authz_id)) => (id, authz_id),
-            None => {
-                let authz_id =
-                    create_artifact_authz(&mut transaction, org_id, creator_authz_id).await?;
-                let artifact_id: i64 = sqlx::query_scalar(
-                    "INSERT INTO cookbook_artifacts (org_id, name, authz_id)
-                     VALUES ($1, $2, $3) RETURNING id",
-                )
-                .bind(org_id)
-                .bind(name)
-                .bind(&authz_id)
-                .fetch_one(&mut *transaction)
-                .await
-                .map_err(|error| {
-                    unique(error, format!("cookbook artifact {name} already exists"))
-                })?;
-                (artifact_id, authz_id)
-            }
+        let (artifact_id, authz_id) = if let Some((id, authz_id)) = existing {
+            (id, authz_id)
+        } else {
+            let authz_id =
+                create_artifact_authz(&mut transaction, org_id, creator_authz_id).await?;
+            let artifact_id: i64 = sqlx::query_scalar(
+                "INSERT INTO cookbook_artifacts (org_id, name, authz_id)
+                 VALUES ($1, $2, $3) RETURNING id",
+            )
+            .bind(org_id)
+            .bind(name)
+            .bind(&authz_id)
+            .fetch_one(&mut *transaction)
+            .await
+            .map_err(|error| unique(error, format!("cookbook artifact {name} already exists")))?;
+            (artifact_id, authz_id)
         };
 
         let version_id: i64 = sqlx::query_scalar(

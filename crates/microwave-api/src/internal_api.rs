@@ -19,6 +19,7 @@ use axum::{Extension, Json, Router};
 use microwave_store::ActorType;
 use serde_json::{json, Value};
 
+/// Build the router for the internal and compatibility endpoints.
 pub fn routes() -> Router<AppState> {
     Router::new()
         .route(

@@ -1,3 +1,6 @@
+//! Malformed bodies and non-JSON content types answer with the Chef error
+//! envelope instead of a bare client error.
+
 mod support;
 
 use axum::http::{header, HeaderValue, StatusCode};

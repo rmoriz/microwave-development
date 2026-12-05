@@ -6,51 +6,108 @@ use crate::quotas::QuotaTarget;
 use crate::sqlite::{in_placeholders, SqliteStore, StoreError};
 use rusqlite::{params, params_from_iter, OptionalExtension, Transaction};
 
+/// One Chef node as stored, with its document already decompressed.
+///
+/// The node document is the JSON the client uploaded; `environment`,
+/// `policy_name` and `policy_group` are duplicated out of it as columns so they
+/// can be filtered and indexed without decoding the document.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StoredNode {
+    /// Node row identifier.
     pub id: String,
+    /// Authorization entity that carries the node's ACL.
     pub authz_id: String,
+    /// Node name within the organization, unique per organization.
     pub name: String,
+    /// Environment the node converges under, `_default` when unset.
     pub environment: String,
+    /// Policy name when the node is in policy mode.
     pub policy_name: Option<String>,
+    /// Policy group the node converges, when it is in policy mode.
     pub policy_group: Option<String>,
+    /// The node document as plain JSON text; compressed in the database.
     pub serialized_object: String,
+    /// RFC 3339 creation timestamp.
     pub created_at: String,
+    /// RFC 3339 timestamp of the last update.
     pub updated_at: String,
 }
 
+/// A named object shared by environments, roles and data bags.
+///
+/// All three live in tables with the same shape, so one set of helpers serves
+/// them; only environments use the derived constraint map.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StoredObject {
+    /// Row identifier.
     pub id: String,
+    /// Authorization entity that carries the object's ACL.
     pub authz_id: String,
+    /// Object name within the organization.
     pub name: String,
+    /// The object document as plain JSON text; compressed in the database.
     pub serialized_object: String,
+    /// For environments, the `cookbook_versions` constraint map derived from the
+    /// document, as serialized JSON. `None` for roles, data bags and for
+    /// environment rows written before the column was populated.
     pub cookbook_constraints: Option<String>,
+    /// RFC 3339 creation timestamp.
     pub created_at: String,
+    /// RFC 3339 timestamp of the last update.
     pub updated_at: String,
 }
 
+/// One item of a data bag, with its document already decompressed.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StoredDataBagItem {
+    /// Item row identifier.
     pub id: String,
+    /// Name of the containing data bag.
     pub data_bag_name: String,
+    /// Item name within the data bag.
     pub item_name: String,
+    /// The item document as plain JSON text; compressed in the database.
     pub serialized_object: String,
+    /// RFC 3339 creation timestamp.
     pub created_at: String,
+    /// RFC 3339 timestamp of the last update.
     pub updated_at: String,
 }
 
+/// The values needed to create one node.
+///
+/// Borrowed from the request so creating a node costs no per-field copies
+/// before the transaction starts.
 #[derive(Debug, Clone, Copy)]
 pub struct NewNode<'a> {
+    /// Node name within the organization.
     pub name: &'a str,
+    /// The node document as plain JSON text.
     pub body: &'a str,
+    /// Environment to converge, `_default` when the document names none.
     pub environment: &'a str,
+    /// Policy name when the node is in policy mode.
     pub policy_name: Option<&'a str>,
+    /// Policy group when the node is in policy mode.
     pub policy_group: Option<&'a str>,
+    /// Authorization entity of the creating actor, which gets full rights on the
+    /// new node.
     pub creator_authz_id: &'a str,
 }
 
 impl SqliteStore {
+    /// Create a node and its ACL entry in one transaction.
+    ///
+    /// The creator gets full rights on the new node; the rest of the ACL is
+    /// inherited from the organization's `nodes` container.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Quota`] when the organization's node ceiling is
+    /// reached, [`StoreError::Conflict`] when a node with that name already
+    /// exists, [`StoreError::NotFound`] when the organization has no `nodes`
+    /// container, [`StoreError::Compression`] when the document cannot be
+    /// compressed, and [`StoreError::Sqlite`] when the transaction fails.
     pub fn create_node(&self, org_id: &str, node: NewNode<'_>) -> Result<StoredNode, StoreError> {
         let timer = self.timer("create_node");
         let result = (|| {
@@ -104,6 +161,13 @@ impl SqliteStore {
         timer.finish(result)
     }
 
+    /// Load one node with its document decoded, or `None` when it does not
+    /// exist.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Compression`] when the stored document cannot be
+    /// decoded, and [`StoreError::Sqlite`] when the query fails.
     pub fn find_node(&self, org_id: &str, name: &str) -> Result<Option<StoredNode>, StoreError> {
         let timer = self.timer("find_node");
         let result = (|| {
@@ -122,6 +186,12 @@ impl SqliteStore {
         timer.finish(result)
     }
 
+    /// Every node of an organization with documents decoded, ordered by name.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Compression`] when a stored document cannot be
+    /// decoded, and [`StoreError::Sqlite`] when the query fails.
     pub fn list_nodes(&self, org_id: &str) -> Result<Vec<StoredNode>, StoreError> {
         let timer = self.timer("list_nodes");
         let result = (|| {
@@ -142,6 +212,14 @@ impl SqliteStore {
     }
 
     /// Loads only the nodes whose ids are in `ids`.
+    ///
+    /// Results are ordered by node name, and an empty `ids` returns an empty
+    /// list without querying.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Compression`] when a stored document cannot be
+    /// decoded, and [`StoreError::Sqlite`] when the query fails.
     pub fn find_nodes_by_ids(
         &self,
         org_id: &str,
@@ -170,6 +248,10 @@ impl SqliteStore {
     }
 
     /// Lists node names without loading or decoding the node documents.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Sqlite`] when the query fails.
     pub fn list_node_names(&self, org_id: &str) -> Result<Vec<String>, StoreError> {
         let connection = self.connection();
         let mut statement =
@@ -184,17 +266,29 @@ impl SqliteStore {
 
     /// Number of nodes across every organization, matching upstream
     /// `chef_db:count_nodes/1` used by the license endpoint.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Sqlite`] when the count query fails.
     pub fn count_nodes(&self) -> Result<u64, StoreError> {
         let timer = self.timer("count_nodes");
         let result = (|| {
             let connection = self.connection();
             let count: i64 =
                 connection.query_row("SELECT COUNT(*) FROM nodes", [], |row| row.get(0))?;
-            Ok(count as u64)
+            // `COUNT(*)` is never negative, and `cast_unsigned` keeps the value
+            // identical without an unchecked `as`.
+            Ok(count.max(0).cast_unsigned())
         })();
         timer.finish(result)
     }
 
+    /// Every node that converges the given environment, ordered by name.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Compression`] when a stored document cannot be
+    /// decoded, and [`StoreError::Sqlite`] when the query fails.
     pub fn list_nodes_in_environment(
         &self,
         org_id: &str,
@@ -214,6 +308,15 @@ impl SqliteStore {
         Ok(nodes)
     }
 
+    /// Replace a node's document, environment and policy attributes.
+    ///
+    /// The row keeps its `id` and `authz_id`, so the ACL survives the update.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::NotFound`] when the node does not exist,
+    /// [`StoreError::Compression`] when the document cannot be compressed, and
+    /// [`StoreError::Sqlite`] when the update or the read-back fails.
     pub fn update_node(
         &self,
         org_id: &str,
@@ -249,6 +352,12 @@ impl SqliteStore {
             .ok_or_else(|| StoreError::NotFound(format!("node {name}")))
     }
 
+    /// Delete a node and its ACL entry.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::NotFound`] when the node does not exist, and
+    /// [`StoreError::Sqlite`] when the transaction fails.
     pub fn delete_node(&self, org_id: &str, name: &str) -> Result<(), StoreError> {
         let timer = self.timer("delete_node");
         let result = (|| {
@@ -269,6 +378,16 @@ impl SqliteStore {
         timer.finish(result)
     }
 
+    /// Create an environment, deriving and storing its
+    /// `cookbook_versions` constraint map in the same call.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Conflict`] when the environment already exists,
+    /// [`StoreError::Quota`] when the organization's environment ceiling is
+    /// reached, [`StoreError::NotFound`] when the organization has no
+    /// `environments` container, [`StoreError::Compression`] when the document
+    /// cannot be compressed, and [`StoreError::Sqlite`] when a statement fails.
     pub fn create_environment(
         &self,
         org_id: &str,
@@ -290,6 +409,13 @@ impl SqliteStore {
         Ok(environment)
     }
 
+    /// Load one environment with its document decoded, or `None` when it does
+    /// not exist.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Compression`] when the stored document cannot be
+    /// decoded, and [`StoreError::Sqlite`] when the query fails.
     pub fn find_environment(
         &self,
         org_id: &str,
@@ -298,11 +424,24 @@ impl SqliteStore {
         self.find_named_object("environments", org_id, name)
     }
 
+    /// Every environment of an organization, ordered by name.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Compression`] when a stored document cannot be
+    /// decoded, and [`StoreError::Sqlite`] when the query fails.
     pub fn list_environments(&self, org_id: &str) -> Result<Vec<StoredObject>, StoreError> {
         self.list_named_objects("environments", org_id)
     }
 
     /// Loads only the environments whose ids are in `ids`.
+    ///
+    /// An empty `ids` returns an empty list without querying.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Compression`] when a stored document cannot be
+    /// decoded, and [`StoreError::Sqlite`] when the query fails.
     pub fn find_environments_by_ids(
         &self,
         org_id: &str,
@@ -311,10 +450,23 @@ impl SqliteStore {
         self.find_named_objects_by_ids("environments", org_id, ids)
     }
 
+    /// Environment names only, ordered by name, without decoding documents.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Sqlite`] when the query fails.
     pub fn list_environment_names(&self, org_id: &str) -> Result<Vec<String>, StoreError> {
         self.list_named_object_names("environments", org_id)
     }
 
+    /// Update an environment and refresh its derived constraint map.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::NotFound`] when the environment does not exist,
+    /// [`StoreError::Conflict`] when the body renames it onto an existing name,
+    /// [`StoreError::Compression`] when the document cannot be compressed, and
+    /// [`StoreError::Sqlite`] when a statement fails.
     pub fn update_environment(
         &self,
         org_id: &str,
@@ -328,6 +480,13 @@ impl SqliteStore {
         Ok(environment)
     }
 
+    /// Delete an environment and its ACL entry. `_default` is a normal row here
+    /// and can be deleted like any other.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::NotFound`] when the environment does not exist, and
+    /// [`StoreError::Sqlite`] when the transaction fails.
     pub fn delete_environment(&self, org_id: &str, name: &str) -> Result<(), StoreError> {
         self.delete_named_object("environments", org_id, name)
     }
@@ -338,6 +497,15 @@ impl SqliteStore {
     /// between leaves the column `NULL`. The solver reader then parses
     /// `serialized_object`, which makes that a cost problem, not a correctness
     /// one.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Sqlite`] when the update fails. A missing id is not
+    /// an error: the statement simply changes no rows.
+    #[expect(
+        clippy::needless_pass_by_value,
+        reason = "public signature is fixed for this phase; callers already own the derived map and rusqlite only borrows it"
+    )]
     pub fn set_environment_constraints(
         &self,
         id: &str,
@@ -351,6 +519,15 @@ impl SqliteStore {
         Ok(())
     }
 
+    /// Create a role with an ACL entry inherited from the `roles` container.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Quota`] when the organization's role ceiling is
+    /// reached, [`StoreError::Conflict`] when the role already exists,
+    /// [`StoreError::NotFound`] when the organization has no `roles` container,
+    /// [`StoreError::Compression`] when the document cannot be compressed, and
+    /// [`StoreError::Sqlite`] when the transaction fails.
     pub fn create_role(
         &self,
         org_id: &str,
@@ -361,15 +538,35 @@ impl SqliteStore {
         self.create_named_object(org_id, "roles", "roles", name, body, creator_authz_id)
     }
 
+    /// Load one role with its document decoded, or `None` when it does not
+    /// exist.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Compression`] when the stored document cannot be
+    /// decoded, and [`StoreError::Sqlite`] when the query fails.
     pub fn find_role(&self, org_id: &str, name: &str) -> Result<Option<StoredObject>, StoreError> {
         self.find_named_object("roles", org_id, name)
     }
 
+    /// Every role of an organization, ordered by name.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Compression`] when a stored document cannot be
+    /// decoded, and [`StoreError::Sqlite`] when the query fails.
     pub fn list_roles(&self, org_id: &str) -> Result<Vec<StoredObject>, StoreError> {
         self.list_named_objects("roles", org_id)
     }
 
     /// Loads only the roles whose ids are in `ids`.
+    ///
+    /// An empty `ids` returns an empty list without querying.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Compression`] when a stored document cannot be
+    /// decoded, and [`StoreError::Sqlite`] when the query fails.
     pub fn find_roles_by_ids(
         &self,
         org_id: &str,
@@ -378,10 +575,23 @@ impl SqliteStore {
         self.find_named_objects_by_ids("roles", org_id, ids)
     }
 
+    /// Role names only, ordered by name, without decoding documents.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Sqlite`] when the query fails.
     pub fn list_role_names(&self, org_id: &str) -> Result<Vec<String>, StoreError> {
         self.list_named_object_names("roles", org_id)
     }
 
+    /// Update a role's document, honouring a rename requested by the body.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::NotFound`] when the role does not exist,
+    /// [`StoreError::Conflict`] when the body renames it onto an existing name,
+    /// [`StoreError::Compression`] when the document cannot be compressed, and
+    /// [`StoreError::Sqlite`] when a statement fails.
     pub fn update_role(
         &self,
         org_id: &str,
@@ -391,10 +601,24 @@ impl SqliteStore {
         self.update_named_object("roles", org_id, name, body)
     }
 
+    /// Delete a role and its ACL entry.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::NotFound`] when the role does not exist, and
+    /// [`StoreError::Sqlite`] when the transaction fails.
     pub fn delete_role(&self, org_id: &str, name: &str) -> Result<(), StoreError> {
         self.delete_named_object("roles", org_id, name)
     }
 
+    /// Create an empty data bag (`{}` document) with an ACL entry inherited
+    /// from the `data` container.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Conflict`] when the data bag already exists,
+    /// [`StoreError::NotFound`] when the organization has no `data` container,
+    /// and [`StoreError::Sqlite`] when the transaction fails.
     pub fn create_data_bag(
         &self,
         org_id: &str,
@@ -404,6 +628,12 @@ impl SqliteStore {
         self.create_named_object(org_id, "data", "data_bags", name, "{}", creator_authz_id)
     }
 
+    /// Load one data bag, or `None` when it does not exist.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Compression`] when the stored document cannot be
+    /// decoded, and [`StoreError::Sqlite`] when the query fails.
     pub fn find_data_bag(
         &self,
         org_id: &str,
@@ -412,14 +642,34 @@ impl SqliteStore {
         self.find_named_object("data_bags", org_id, name)
     }
 
+    /// Every data bag of an organization, ordered by name.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Compression`] when a stored document cannot be
+    /// decoded, and [`StoreError::Sqlite`] when the query fails.
     pub fn list_data_bags(&self, org_id: &str) -> Result<Vec<StoredObject>, StoreError> {
         self.list_named_objects("data_bags", org_id)
     }
 
+    /// Data bag names only, ordered by name, without decoding documents.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Sqlite`] when the query fails.
     pub fn list_data_bag_names(&self, org_id: &str) -> Result<Vec<String>, StoreError> {
         self.list_named_object_names("data_bags", org_id)
     }
 
+    /// Delete a data bag and, by cascade, all of its items.
+    ///
+    /// Returns the deleted item ids so the caller can drop whatever it cached
+    /// for them.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::NotFound`] when the data bag does not exist, and
+    /// [`StoreError::Sqlite`] when the transaction fails.
     pub fn delete_data_bag(&self, org_id: &str, name: &str) -> Result<Vec<String>, StoreError> {
         let mut connection = self.connection();
         let transaction = connection.transaction()?;
@@ -444,6 +694,16 @@ impl SqliteStore {
         Ok(item_ids)
     }
 
+    /// Create an item in an existing data bag.
+    ///
+    /// Nothing is derived and no ACL entry is created: items inherit the data
+    /// bag's ACL.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Conflict`] when the item already exists,
+    /// [`StoreError::Compression`] when the document cannot be compressed, and
+    /// [`StoreError::Sqlite`] when the insert fails.
     pub fn create_data_bag_item(
         &self,
         org_id: &str,
@@ -479,6 +739,13 @@ impl SqliteStore {
         })
     }
 
+    /// Load one data bag item with its document decoded, or `None` when it does
+    /// not exist.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Compression`] when the stored document cannot be
+    /// decoded, and [`StoreError::Sqlite`] when the query fails.
     pub fn find_data_bag_item(
         &self,
         org_id: &str,
@@ -498,6 +765,12 @@ impl SqliteStore {
         decode_data_bag_item_option(item)
     }
 
+    /// Every item of a data bag, ordered by item name.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Compression`] when a stored document cannot be
+    /// decoded, and [`StoreError::Sqlite`] when the query fails.
     pub fn list_data_bag_items(
         &self,
         org_id: &str,
@@ -518,6 +791,13 @@ impl SqliteStore {
     }
 
     /// Loads only the data bag items whose ids are in `ids`.
+    ///
+    /// An empty `ids` returns an empty list without querying.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Compression`] when a stored document cannot be
+    /// decoded, and [`StoreError::Sqlite`] when the query fails.
     pub fn find_data_bag_items_by_ids(
         &self,
         org_id: &str,
@@ -548,6 +828,13 @@ impl SqliteStore {
         Ok(items)
     }
 
+    /// Replace an item's document.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::NotFound`] when the item does not exist,
+    /// [`StoreError::Compression`] when the document cannot be compressed, and
+    /// [`StoreError::Sqlite`] when the update or the read-back fails.
     pub fn update_data_bag_item(
         &self,
         org_id: &str,
@@ -576,6 +863,12 @@ impl SqliteStore {
             })
     }
 
+    /// Delete one data bag item.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::NotFound`] when the item does not exist, and
+    /// [`StoreError::Sqlite`] when the delete fails.
     pub fn delete_data_bag_item(
         &self,
         org_id: &str,

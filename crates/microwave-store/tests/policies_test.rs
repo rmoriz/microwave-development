@@ -1,15 +1,28 @@
-use microwave_store::{SqliteStore, StoreError};
+//! Policy revisions and policy-group associations.
+
+use microwave_store::{Admin, SqliteStore, StoreError};
 
 fn setup() -> (SqliteStore, String, String) {
-    let store = SqliteStore::open_in_memory().unwrap();
+    let store = SqliteStore::open_in_memory().expect("open in-memory store");
     let creator = store
-        .create_user("pivotal", "pivotal@example.com", "bcrypt", "h", "s", true)
-        .unwrap();
-    let org = store.create_org("acme", "Acme Corp").unwrap();
-    store.create_container_for_org(&org.id, "policies").unwrap();
+        .create_user(
+            "pivotal",
+            "pivotal@example.com",
+            "bcrypt",
+            "h",
+            "s",
+            Admin::Yes,
+        )
+        .expect("create the pivotal user");
+    let org = store
+        .create_org("acme", "Acme Corp")
+        .expect("create acme org");
+    store
+        .create_container_for_org(&org.id, "policies")
+        .expect("create policies container");
     store
         .create_container_for_org(&org.id, "policy_groups")
-        .unwrap();
+        .expect("create policy_groups container");
     (store, org.id, creator.authz_id)
 }
 

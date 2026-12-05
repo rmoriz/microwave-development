@@ -1,3 +1,4 @@
+//! Bearer-token authentication for the MCP endpoint.
 use crate::mcp::context::McpContext;
 use crate::{ApiError, AppState};
 use axum::http::{header, HeaderMap, HeaderValue};
@@ -9,15 +10,26 @@ use subtle::ConstantTimeEq;
 ///
 /// Failures are returned as a ready-to-send response so the caller never has to
 /// merge partially authenticated state.
-// Returns the response directly, matching the handler's error path; boxing it
-// would force every caller to unwrap one more layer.
-#[allow(clippy::result_large_err)]
+///
+/// # Errors
+///
+/// Returns the `404`, `401` or `500` response for an unknown organization, a
+/// missing or wrong bearer token, or a store failure.
+#[expect(
+    clippy::result_large_err,
+    reason = "the error is the ready-made response the handler returns, so boxing it would only add a layer"
+)]
 pub async fn authenticate(
     state: &AppState,
     organization: &str,
     headers: &HeaderMap,
 ) -> Result<McpContext, Response> {
-    let Some(org) = state.store.find_org(organization).await.map_err(internal)? else {
+    let Some(org) = state
+        .store
+        .find_org(organization)
+        .await
+        .map_err(|error| internal(&error))?
+    else {
         return Err(ApiError::not_found("not found").into_response());
     };
 
@@ -31,7 +43,7 @@ pub async fn authenticate(
             .store
             .get_secret("mcp", &org.name)
             .await
-            .map_err(internal)?
+            .map_err(|error| internal(&error))?
             .as_deref()
             .and_then(non_empty)
             .map(ToString::to_string),
@@ -60,7 +72,7 @@ pub async fn authenticate(
         .store
         .find_principals(Some(&org.id), name)
         .await
-        .map_err(internal)?
+        .map_err(|error| internal(&error))?
         .into_iter()
         .find(|principal| principal.actor_type == ActorType::User)
     else {
@@ -135,7 +147,7 @@ fn unauthorized() -> Response {
     response
 }
 
-fn internal(error: microwave_store::StoreError) -> Response {
+fn internal(error: &microwave_store::StoreError) -> Response {
     tracing::error!(%error, "mcp authentication store error");
     ApiError::internal().into_response()
 }

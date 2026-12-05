@@ -13,8 +13,14 @@ use std::time::Instant;
 
 /// The database system a store timer labels its samples with.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "the database systems are a closed set; each has exactly one metric label"
+)]
 pub enum DbSystem {
+    /// The embedded `SQLite` store.
     Sqlite,
+    /// The external `PostgreSQL` store.
     Postgres,
 }
 
@@ -33,6 +39,7 @@ impl DbSystem {
 /// The guard holds no lock and only an `Arc`, so it stays `Send` across the
 /// `.await` points of the instrumented methods. Without a metrics handle the
 /// drop is a single `Option` check.
+#[derive(Debug)]
 pub struct StoreTimer {
     metrics: Option<Arc<Metrics>>,
     system: DbSystem,
@@ -67,6 +74,11 @@ impl StoreTimer {
     ///
     /// This is the one-line form of the `match` every instrumented method used
     /// to spell out, so an error arm cannot forget [`Self::failed`].
+    ///
+    /// # Errors
+    ///
+    /// Never creates an error: the `Err` variant it was given is returned
+    /// unchanged, after the drop recorded it as `error`.
     pub fn finish<T>(mut self, result: Result<T, StoreError>) -> Result<T, StoreError> {
         self.finished = true;
         if result.is_err() {
@@ -106,7 +118,8 @@ mod tests {
     fn a_finished_timer_records_the_operation() {
         let metrics = Arc::new(Metrics::new());
         {
-            let timer = StoreTimer::start(Some(metrics.clone()), DbSystem::Sqlite, "create_node");
+            let timer =
+                StoreTimer::start(Some(Arc::clone(&metrics)), DbSystem::Sqlite, "create_node");
             timer.finish(Ok(())).unwrap();
         }
         let entry = &metrics.store_series()[0];
@@ -119,7 +132,8 @@ mod tests {
         let metrics = Arc::new(Metrics::new());
         {
             // No `finish`: the caller dropped the future mid-flight.
-            let _timer = StoreTimer::start(Some(metrics.clone()), DbSystem::Postgres, "find_node");
+            let _timer =
+                StoreTimer::start(Some(Arc::clone(&metrics)), DbSystem::Postgres, "find_node");
         }
         assert_eq!(metrics.store_series()[0].outcome, "cancelled");
     }
@@ -129,7 +143,7 @@ mod tests {
         let metrics = Arc::new(Metrics::new());
         {
             let mut timer =
-                StoreTimer::start(Some(metrics.clone()), DbSystem::Postgres, "find_node");
+                StoreTimer::start(Some(Arc::clone(&metrics)), DbSystem::Postgres, "find_node");
             timer.failed();
         }
         let entry = &metrics.store_series()[0];
@@ -179,7 +193,7 @@ mod tests {
     fn an_attached_store_times_the_operation() {
         let metrics = Arc::new(Metrics::new());
         let (store, org_id, actor) = fixture();
-        store.set_metrics(metrics.clone());
+        store.set_metrics(Arc::clone(&metrics));
         store.create_node(&org_id, node(&actor)).unwrap();
         let entry = &metrics.store_series()[0];
         assert_eq!(entry.db_system, "sqlite");
@@ -191,7 +205,7 @@ mod tests {
     fn a_missing_node_is_a_successful_find() {
         let metrics = Arc::new(Metrics::new());
         let (store, org_id, _actor) = fixture();
-        store.set_metrics(metrics.clone());
+        store.set_metrics(Arc::clone(&metrics));
         assert_eq!(store.find_node(&org_id, "absent").unwrap(), None);
         let entry = &metrics.store_series()[0];
         assert_eq!(entry.operation, "find_node");
@@ -202,7 +216,7 @@ mod tests {
     fn deleting_a_missing_node_is_an_error() {
         let metrics = Arc::new(Metrics::new());
         let (store, org_id, _actor) = fixture();
-        store.set_metrics(metrics.clone());
+        store.set_metrics(Arc::clone(&metrics));
         assert!(store.delete_node(&org_id, "absent").is_err());
         let entry = &metrics.store_series()[0];
         assert_eq!(entry.operation, "delete_node");
@@ -224,7 +238,7 @@ mod tests {
     fn an_attached_store_times_a_failing_operation() {
         let metrics = Arc::new(Metrics::new());
         let (store, org_id, actor) = fixture();
-        store.set_metrics(metrics.clone());
+        store.set_metrics(Arc::clone(&metrics));
         store.create_node(&org_id, node(&actor)).unwrap();
         store.create_node(&org_id, node(&actor)).unwrap_err();
         let series = metrics.store_series();

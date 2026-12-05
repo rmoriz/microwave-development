@@ -1,3 +1,5 @@
+//! End-to-end goiardi import into a fresh, one-organization target.
+
 mod common;
 
 use common::{full_goiardi_routes, options, start_server};
@@ -47,7 +49,7 @@ fn import_roundtrip_keeps_keys_acls_and_blobs_and_refuses_a_second_import() {
     let error = import(data.path(), &snapshot).unwrap_err();
     assert!(matches!(error, MigrateError::TargetNotEmpty { .. }));
     let records = records.lock().unwrap();
-    assert!(!records.is_empty());
+    assert_ne!(records.len(), 0);
     assert!(records.iter().all(|record| record.method == "GET"));
     assert!(records.iter().all(|record| record.verified));
 }

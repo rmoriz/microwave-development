@@ -1,25 +1,34 @@
+//! Operational endpoints: maintenance mode, `/status`, and `/_stats` in both
+//! JSON and Prometheus text formats.
+
 mod support;
 
 use axum::body::Body;
 use axum::http::{header, Request, StatusCode};
 use microwave_crypto::SignVersion;
+use microwave_store::MaintenanceMode;
 use tower::ServiceExt;
 
 async fn get(app: &axum::Router, path: &str) -> axum::response::Response {
     app.clone()
-        .oneshot(Request::builder().uri(path).body(Body::empty()).unwrap())
+        .oneshot(
+            Request::builder()
+                .uri(path)
+                .body(Body::empty())
+                .expect("the request builder accepts the URI"),
+        )
         .await
-        .unwrap()
+        .expect("the router handles the request")
 }
 
 async fn body_text(response: axum::response::Response) -> String {
     String::from_utf8(
         axum::body::to_bytes(response.into_body(), usize::MAX)
             .await
-            .unwrap()
+            .expect("the response body can be collected")
             .to_vec(),
     )
-    .unwrap()
+    .expect("the response body is valid UTF-8")
 }
 
 /// A Chef client marker, so the landing page does not answer instead of the API.
@@ -30,16 +39,19 @@ async fn get_as_client(app: &axum::Router, path: &str) -> axum::response::Respon
                 .uri(path)
                 .header("x-chef-version", "15.0.0")
                 .body(Body::empty())
-                .unwrap(),
+                .expect("the request builder accepts the URI"),
         )
         .await
-        .unwrap()
+        .expect("the router handles the request")
 }
 
 #[tokio::test]
 async fn maintenance_mode_returns_503_without_authentication() {
     let state = support::state_with_pivotal();
-    state.sqlite().set_maintenance_enabled(true).unwrap();
+    state
+        .sqlite()
+        .set_maintenance_enabled(MaintenanceMode::Enabled)
+        .unwrap();
     let app = support::app(state);
 
     let response = get(&app, "/server_api_version").await;
@@ -76,7 +88,10 @@ async fn maintenance_mode_returns_503_without_authentication() {
 #[tokio::test]
 async fn maintenance_mode_keeps_status_and_stats_reachable() {
     let state = support::state_with_pivotal();
-    state.sqlite().set_maintenance_enabled(true).unwrap();
+    state
+        .sqlite()
+        .set_maintenance_enabled(MaintenanceMode::Enabled)
+        .unwrap();
     let app = support::app(state);
 
     let response = get(&app, "/_status").await;
@@ -249,7 +264,9 @@ fn bucket_value(body: &str, labels: &str, le: &str) -> u64 {
         .lines()
         .find(|line| line.starts_with(&prefix))
         .unwrap_or_else(|| panic!("bucket {le}"));
-    line[prefix.len()..].parse().unwrap()
+    line[prefix.len()..]
+        .parse()
+        .expect("the bucket sample is an integer")
 }
 
 fn count_value(body: &str, labels: &str) -> u64 {
@@ -258,7 +275,9 @@ fn count_value(body: &str, labels: &str) -> u64 {
         .lines()
         .find(|line| line.starts_with(&prefix))
         .expect("a count sample");
-    line[prefix.len()..].parse().unwrap()
+    line[prefix.len()..]
+        .parse()
+        .expect("the count sample is an integer")
 }
 
 #[tokio::test]

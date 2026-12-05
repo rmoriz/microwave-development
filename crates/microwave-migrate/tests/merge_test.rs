@@ -1,3 +1,5 @@
+//! Merge semantics when `import` meets a populated target.
+
 use microwave_migrate::{
     import, merge_snapshot_into, write_snapshot, Snapshot, SnapshotSource, SnapshotSourceKind,
     SNAPSHOT_FORMAT, SNAPSHOT_VERSION,
@@ -310,7 +312,7 @@ fn write_snapshot_file(path: &Path, data: StoreSnapshot) {
         secrets_included: false,
         data,
     };
-    write_snapshot(&snapshot, path).unwrap();
+    write_snapshot(&snapshot, path).expect("write_snapshot failed");
 }
 
 #[test]

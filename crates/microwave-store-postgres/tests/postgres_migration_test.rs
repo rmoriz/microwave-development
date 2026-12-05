@@ -5,10 +5,11 @@
 //! message. A configured database that cannot be reached is a hard failure.
 
 use microwave_store::{
-    ActorType, ArtifactRepository, AuthzRepository, Compression, CookbookRepository,
-    IdentityRepository, ImportTargetCounts, KvRepository, MembershipRepository, NewNode,
-    OAuthRepository, ObjectRepository, PolicyRepository, SandboxRepository, SecretsRepository,
-    COMPRESSED_PREFIX,
+    ActorType, Admin, ArtifactRepository, AuthzRepository, Compression, Confidential,
+    CookbookRepository, Frozen, IdentityRepository, ImportTargetCounts, KvRepository,
+    MaintenanceMode, MembershipRepository, NewNode, OAuthAccessGrant, OAuthAccessToken,
+    OAuthApplication, OAuthRepository, ObjectRepository, Org, PolicyRepository, RefreshToken,
+    SandboxRepository, SecretsRepository, StoreSnapshot, User, Validator, COMPRESSED_PREFIX,
 };
 use microwave_store_postgres::PostgresStore;
 
@@ -21,28 +22,58 @@ fn test_url() -> Option<String> {
 fn suffix() -> String {
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
+        .expect("system clock is after the Unix epoch")
         .as_nanos();
     format!("{}-{nanos}", std::process::id())
 }
 
-#[tokio::test]
-async fn snapshot_round_trips_every_seeded_collection() {
-    let Some(url) = test_url() else {
-        eprintln!(
-            "SKIP: MICROWAVE_TEST_POSTGRES_URL is not set; start a disposable \
-             PostgreSQL with scripts/run-postgres-tests.sh"
-        );
-        return;
-    };
-    let store = PostgresStore::connect(&url)
-        .await
-        .expect("connect to configured PostgreSQL");
-    let suffix = suffix();
-    let org_name = format!("snapshot-org-{suffix}");
+/// Rows seeded by [`seed_every_collection`] that the assertions refer to.
+struct Seeded {
+    org: Org,
+    org_name: String,
+    user: User,
+    application: OAuthApplication,
+    grant: OAuthAccessGrant,
+    access_token: OAuthAccessToken,
+    empty_sandbox: String,
+    node_name: String,
+    policy_name: String,
+}
 
-    let org = store.create_org(&org_name, "Snapshot Org").await.unwrap();
-    let creator = store.create_actor().await.unwrap();
+/// Populate every collection the snapshot format covers.
+async fn seed_every_collection(store: &PostgresStore, suffix: &str) -> Seeded {
+    let base = seed_org_and_principals(store, suffix).await;
+    let node_name = seed_objects(store, &base, suffix).await;
+    let state = seed_policies_oauth_and_state(store, &base, suffix).await;
+    Seeded {
+        org: base.org,
+        org_name: base.org_name,
+        user: base.user,
+        application: state.application,
+        grant: state.grant,
+        access_token: state.access_token,
+        empty_sandbox: state.empty_sandbox,
+        node_name,
+        policy_name: state.policy_name,
+    }
+}
+
+/// Seeded org plus the principals that own everything else.
+struct SeedBase {
+    org: Org,
+    org_name: String,
+    creator: String,
+    user: User,
+}
+
+/// Create the org, its containers and groups, and the user and client rows.
+async fn seed_org_and_principals(store: &PostgresStore, suffix: &str) -> SeedBase {
+    let org_name = format!("snapshot-org-{suffix}");
+    let org = store
+        .create_org(&org_name, "Snapshot Org")
+        .await
+        .expect("create the snapshot org");
+    let creator = store.create_actor().await.expect("create the acl actor");
     for container in [
         "clients",
         "containers",
@@ -60,12 +91,12 @@ async fn snapshot_round_trips_every_seeded_collection() {
         store
             .create_container_for_org(&org.id, container)
             .await
-            .unwrap();
+            .expect("create an org container");
     }
     store
         .create_group_for_org_with_acl(&org.id, "admins", &creator)
         .await
-        .unwrap();
+        .expect("create the admins group");
     store
         .ensure_global_container("users")
         .await
@@ -77,19 +108,27 @@ async fn snapshot_round_trips_every_seeded_collection() {
             "bcrypt",
             "snapshot-hash",
             "snapshot-salt",
-            true,
+            Admin::Yes,
         )
         .await
-        .unwrap();
-    store.associate_user_org(&org.id, &user.id).await.unwrap();
+        .expect("create the snapshot user");
+    store
+        .associate_user_org(&org.id, &user.id)
+        .await
+        .expect("associate the user with the org");
     store
         .create_invitation(&org.id, &user.id, &creator)
         .await
-        .unwrap();
+        .expect("create the invitation");
     let client = store
-        .create_client(&org.id, &format!("client-{suffix}"), false, false)
+        .create_client(
+            &org.id,
+            &format!("client-{suffix}"),
+            Validator::No,
+            Admin::No,
+        )
         .await
-        .unwrap();
+        .expect("create the client");
     store
         .create_actor_key(
             &client.id,
@@ -99,102 +138,140 @@ async fn snapshot_round_trips_every_seeded_collection() {
             "infinity",
         )
         .await
-        .unwrap();
+        .expect("create the client actor key");
+    SeedBase {
+        org,
+        org_name,
+        creator,
+        user,
+    }
+}
 
+/// Create the node, environment, role, data bag, sandbox and cookbook rows.
+async fn seed_objects(store: &PostgresStore, base: &SeedBase, suffix: &str) -> String {
+    let org_id = &base.org.id;
     let node_name = format!("node-{suffix}");
     store
         .create_node(
-            &org.id,
+            org_id,
             NewNode {
                 name: &node_name,
                 body: r#"{"name":"node","chef_environment":"_default"}"#,
                 environment: "_default",
                 policy_name: None,
                 policy_group: None,
-                creator_authz_id: &creator,
+                creator_authz_id: &base.creator,
             },
         )
         .await
-        .unwrap();
+        .expect("create the node");
     store
-        .create_environment(&org.id, "staging", r#"{"name":"staging"}"#, &creator)
+        .create_environment(org_id, "staging", r#"{"name":"staging"}"#, &base.creator)
         .await
-        .unwrap();
+        .expect("create the environment");
     store
-        .create_role(&org.id, "web", r#"{"name":"web"}"#, &creator)
+        .create_role(org_id, "web", r#"{"name":"web"}"#, &base.creator)
         .await
-        .unwrap();
+        .expect("create the role");
     store
-        .create_data_bag(&org.id, "secrets", &creator)
+        .create_data_bag(org_id, "secrets", &base.creator)
         .await
-        .unwrap();
+        .expect("create the data bag");
     store
         .create_data_bag_item(
-            &org.id,
+            org_id,
             "secrets",
             "api",
             r#"{"id":"api","token":"snapshot"}"#,
         )
         .await
-        .unwrap();
+        .expect("create the data bag item");
 
     let checksum = format!("{:032x}", suffix.len());
     let (sandbox_id, _) = store
-        .create_sandbox(&org.id, std::slice::from_ref(&checksum))
+        .create_sandbox(org_id, std::slice::from_ref(&checksum))
         .await
-        .unwrap();
-    store.commit_sandbox(&org.id, &sandbox_id).await.unwrap();
+        .expect("create the sandbox");
+    store
+        .commit_sandbox(org_id, &sandbox_id)
+        .await
+        .expect("commit the sandbox");
     store
         .create_cookbook_version(
-            &org.id,
+            org_id,
             &format!("cookbook-{suffix}"),
             "1.0.0",
             r#"{"name":"cookbook"}"#,
             std::slice::from_ref(&checksum),
-            false,
-            &creator,
+            Frozen::No,
+            &base.creator,
         )
         .await
-        .unwrap();
+        .expect("create the cookbook version");
     store
         .create_cookbook_artifact_version(
-            &org.id,
+            org_id,
             &format!("artifact-{suffix}"),
             "identifier-1",
             r#"{"name":"artifact"}"#,
             std::slice::from_ref(&checksum),
-            &creator,
+            &base.creator,
         )
         .await
-        .unwrap();
+        .expect("create the cookbook artifact version");
+    node_name
+}
+
+/// Policy, OAuth and singleton state seeded last.
+struct SeedState {
+    policy_name: String,
+    application: OAuthApplication,
+    grant: OAuthAccessGrant,
+    access_token: OAuthAccessToken,
+    empty_sandbox: String,
+}
+
+/// Create the policy, OAuth, kv, secret, maintenance and telemetry rows.
+async fn seed_policies_oauth_and_state(
+    store: &PostgresStore,
+    base: &SeedBase,
+    suffix: &str,
+) -> SeedState {
+    let org_id = &base.org.id;
     let policy_name = format!("policy-{suffix}");
     let policy_body =
         format!(r#"{{"name":"{policy_name}","revision_id":"revision-1","run_list":[]}}"#);
     store
-        .create_policy_revision(&org.id, &policy_name, "revision-1", &policy_body, &creator)
+        .create_policy_revision(
+            org_id,
+            &policy_name,
+            "revision-1",
+            &policy_body,
+            &base.creator,
+        )
         .await
-        .unwrap();
+        .expect("create the policy revision");
     store
         .associate_policy_revision(
-            &org.id,
+            org_id,
             &format!("group-{suffix}"),
             &policy_name,
             "revision-1",
             &policy_body,
             &format!(r#"{{"name":"group-{suffix}"}}"#),
-            &creator,
+            &base.creator,
         )
         .await
-        .unwrap();
+        .expect("associate the policy revision");
     let application = store
         .create_oauth_application(
             &format!("app-{suffix}"),
             "https://example.com/callback",
             "",
-            true,
+            Confidential::Yes,
         )
         .await
-        .unwrap();
+        .expect("create the OAuth application");
     let grant = store
         .create_oauth_access_grant(
             &format!("owner-{suffix}"),
@@ -204,133 +281,82 @@ async fn snapshot_round_trips_every_seeded_collection() {
             300,
         )
         .await
-        .unwrap();
+        .expect("create the OAuth access grant");
     let access_token = store
         .create_oauth_access_token(
             &format!("owner-{suffix}"),
             application.id,
             "openid",
             Some(3600),
-            true,
+            RefreshToken::Include,
         )
         .await
-        .unwrap();
+        .expect("create the OAuth access token");
     store
         .set_kv(&format!("snapshot:flag-{suffix}"), "snapshot-value")
         .await
-        .unwrap();
+        .expect("set the snapshot kv pair");
     store
         .set_secret("bookshelf", "secret_access_key", "snapshot-secret")
         .await
-        .unwrap();
-    store.set_maintenance_enabled(true).await.unwrap();
-    let (empty_sandbox, _) = store.create_sandbox(&org.id, &[]).await.unwrap();
+        .expect("set the bookshelf secret");
+    store
+        .set_maintenance_enabled(MaintenanceMode::Enabled)
+        .await
+        .expect("enable maintenance mode");
+    let (empty_sandbox, _) = store
+        .create_sandbox(org_id, &[])
+        .await
+        .expect("create the empty sandbox");
     sqlx::query("INSERT INTO telemetry (property, event_timestamp) VALUES ($1, $2)")
         .bind(format!("snapshot-{suffix}"))
         .bind("2026-10-25T00:00:00Z")
         .execute(store.pool())
         .await
-        .unwrap();
+        .expect("insert the telemetry row");
+    SeedState {
+        policy_name,
+        application,
+        grant,
+        access_token,
+        empty_sandbox,
+    }
+}
+
+#[tokio::test]
+async fn snapshot_round_trips_every_seeded_collection() {
+    let Some(url) = test_url() else {
+        eprintln!(
+            "SKIP: MICROWAVE_TEST_POSTGRES_URL is not set; start a disposable \
+             PostgreSQL with scripts/run-postgres-tests.sh"
+        );
+        return;
+    };
+    let store = PostgresStore::connect(&url)
+        .await
+        .expect("connect to configured PostgreSQL");
+    let suffix = suffix();
+    let seeded = seed_every_collection(&store, &suffix).await;
 
     let before = store.export_snapshot().await.unwrap();
-    assert!(before
-        .kvpair
-        .iter()
-        .any(|row| row.key == format!("snapshot:flag-{suffix}")
-            && row.value.as_deref() == Some("snapshot-value")));
-    assert!(before
-        .oauth_access_grants
-        .iter()
-        .any(|row| row.token == grant.token));
-    assert!(before
-        .oauth_access_tokens
-        .iter()
-        .any(|row| row.token == access_token.token));
-    assert!(before
-        .sandboxes
-        .iter()
-        .any(|row| row.sandbox_id == empty_sandbox));
-    assert!(before
-        .telemetry
-        .iter()
-        .any(|row| row.property == format!("snapshot-{suffix}")));
+    assert_full_export(&before, &seeded, &suffix);
 
     // A safe export is a separate view: it must not disturb the store and it
     // must omit every secret-bearing row/value.
     let safe = store.export_snapshot_with_options(false).await.unwrap();
-    // Only functional state survives a safe export; the seeded maintenance
-    // flag stays, every secret, session and arbitrary row is dropped.
-    assert_eq!(safe.kvpair.len(), 1);
-    assert_eq!(safe.kvpair[0].key, "maintenance:enabled");
-    assert!(safe.oauth_access_grants.is_empty());
-    assert!(safe.oauth_access_tokens.is_empty());
-    assert!(safe
-        .oauth_applications
-        .iter()
-        .filter(|row| row.id == application.id)
-        .all(|row| row.secret.is_empty()));
-    assert!(safe
-        .sandboxes
-        .iter()
-        .any(|row| row.sandbox_id == empty_sandbox));
-    assert!(safe
-        .telemetry
-        .iter()
-        .any(|row| row.property == format!("snapshot-{suffix}")));
-    assert!(before.orgs.iter().any(|row| row.name == org_name));
-    assert!(
-        before
-            .global_containers
-            .iter()
-            .any(|row| row.name == "users"),
-        "the snapshot must carry the global containers"
-    );
-    let exported_node = before
-        .nodes
-        .iter()
-        .find(|row| row.name == node_name)
-        .expect("node is in the snapshot");
-    assert_eq!(
-        exported_node.serialized_object.as_deref(),
-        Some(r#"{"name":"node","chef_environment":"_default"}"#)
-    );
-    assert!(before
-        .cookbook_artifact_versions
-        .iter()
-        .find(|row| row.identifier == "identifier-1")
-        .unwrap()
-        .serialized_object
-        .as_deref()
-        .is_some_and(|value| !value.starts_with(COMPRESSED_PREFIX)));
+    assert_safe_export(&safe, &seeded, &suffix);
+
     let raw_node: String =
         sqlx::query_scalar("SELECT serialized_object FROM nodes WHERE org_id = $1 AND name = $2")
-            .bind(&org.id)
-            .bind(&node_name)
+            .bind(&seeded.org.id)
+            .bind(&seeded.node_name)
             .fetch_one(store.pool())
             .await
             .unwrap();
-    assert!(raw_node.starts_with(COMPRESSED_PREFIX));
-    assert!(before.users.iter().any(|row| row.id == user.id));
-    assert!(before
-        .cookbook_versions
-        .iter()
-        .any(|row| row.name.starts_with("cookbook-")));
-    assert!(before
-        .cookbook_artifact_versions
-        .iter()
-        .any(|row| row.identifier == "identifier-1"));
-    assert!(before
-        .org_user_invites
-        .iter()
-        .any(|row| row.user_id == user.id));
-    assert!(before
-        .policy_group_revision_associations
-        .iter()
-        .any(|row| row.policy_revision_name == policy_name));
-    assert!(before
-        .oauth_applications
-        .iter()
-        .any(|row| row.id == application.id));
+    assert!(
+        raw_node.starts_with(COMPRESSED_PREFIX),
+        "the stored node body must stay compressed, got {raw_node}"
+    );
 
     // Importing the same snapshot twice must be idempotent and preserve every
     // source id, timestamp, hash, and key.
@@ -342,52 +368,110 @@ async fn snapshot_round_trips_every_seeded_collection() {
     // Import into a *fresh* database. A missing sequence reset would still pass
     // the same-database test above because the original inserts already
     // advanced the sequence, so this is the probative check.
-    let (scratch_name, scratch_url) = create_scratch_database(&url, &suffix).await;
+    import_into_fresh_database(&url, &suffix, &before, &seeded).await;
+
+    // Maintenance mode is global to the shared test database; restore it so
+    // later HTTP runtime/CLI suites do not see 503 responses.
+    store
+        .set_maintenance_enabled(MaintenanceMode::Disabled)
+        .await
+        .unwrap();
+}
+
+/// Import the snapshot into a fresh database and check that ids, secrets and
+/// sequences survive.
+async fn import_into_fresh_database(
+    base_url: &str,
+    suffix: &str,
+    before: &StoreSnapshot,
+    seeded: &Seeded,
+) {
+    let (scratch_name, scratch_url) = create_scratch_database(base_url, suffix).await;
     let target = PostgresStore::connect(&scratch_url)
         .await
         .expect("connect to fresh snapshot target");
-    target.import_snapshot(&before).await.unwrap();
-    let target_snapshot = target.export_snapshot().await.unwrap();
-    assert_eq!(before, target_snapshot);
+    target
+        .import_snapshot(before)
+        .await
+        .expect("import the snapshot into the fresh target");
+    let target_snapshot = target
+        .export_snapshot()
+        .await
+        .expect("export the fresh target");
+    assert_eq!(before, &target_snapshot, "fresh import must round-trip");
     assert_eq!(
         target
             .get_secret("bookshelf", "secret_access_key")
             .await
-            .unwrap()
+            .expect("read the imported bookshelf secret")
             .as_deref(),
-        Some("snapshot-secret")
+        Some("snapshot-secret"),
+        "the imported bookshelf secret must survive"
     );
-    assert!(target.maintenance_enabled().await.unwrap());
+    assert!(
+        target
+            .maintenance_enabled()
+            .await
+            .expect("read the imported maintenance flag"),
+        "maintenance mode must survive the import"
+    );
     assert_eq!(
         target
-            .find_oauth_access_grant(&grant.token)
+            .find_oauth_access_grant(&seeded.grant.token)
             .await
-            .unwrap()
-            .unwrap()
+            .expect("look up the imported access grant")
+            .expect("the imported access grant exists")
             .id,
-        grant.id
+        seeded.grant.id,
+        "the imported access grant must match"
     );
     assert_eq!(
         target
-            .find_oauth_access_token(&access_token.token)
+            .find_oauth_access_token(&seeded.access_token.token)
             .await
-            .unwrap()
-            .unwrap()
+            .expect("look up the imported access token")
+            .expect("the imported access token exists")
             .id,
-        access_token.id
+        seeded.access_token.id,
+        "the imported access token must match"
     );
-    assert!(target
-        .sandbox_exists(&org.id, &empty_sandbox)
-        .await
-        .unwrap());
+    assert!(
+        target
+            .sandbox_exists(&seeded.org.id, &seeded.empty_sandbox)
+            .await
+            .expect("check the imported sandbox"),
+        "the imported sandbox must exist"
+    );
     let telemetry_count: i64 =
         sqlx::query_scalar("SELECT COUNT(*) FROM telemetry WHERE property = $1")
             .bind(format!("snapshot-{suffix}"))
             .fetch_one(target.pool())
             .await
-            .unwrap();
-    assert_eq!(telemetry_count, 1);
+            .expect("count the imported telemetry row");
+    assert_eq!(telemetry_count, 1, "the imported telemetry row must exist");
 
+    assert_sequences_advanced(&target).await;
+
+    // A normal insert after import must not collide with an imported id.
+    let next = target
+        .create_oauth_application(
+            &format!("app-next-{suffix}"),
+            "https://example.com/next",
+            "",
+            Confidential::Yes,
+        )
+        .await
+        .expect("insert an application after the import");
+    assert!(
+        next.id > seeded.application.id,
+        "a post-import application id must not collide with an imported id"
+    );
+    drop(target);
+    drop_scratch_database(base_url, &scratch_name).await;
+}
+
+/// Assert that every sequence-backed table points past its imported max id.
+async fn assert_sequences_advanced(target: &PostgresStore) {
     for table in [
         "cookbooks",
         "cookbook_artifacts",
@@ -417,23 +501,165 @@ async fn snapshot_round_trips_every_seeded_collection() {
             "{table} sequence must advance beyond imported max id {max}, got {next}"
         );
     }
+}
 
-    // A normal insert after import must not collide with an imported id.
-    let next = target
-        .create_oauth_application(
-            &format!("app-next-{suffix}"),
-            "https://example.com/next",
-            "",
-            true,
-        )
-        .await
-        .unwrap();
-    assert!(next.id > application.id);
-    drop(target);
-    drop_scratch_database(&url, &scratch_name).await;
-    // Maintenance mode is global to the shared test database; restore it so
-    // later HTTP runtime/CLI suites do not see 503 responses.
-    store.set_maintenance_enabled(false).await.unwrap();
+/// Assert that a full export carries every seeded row.
+fn assert_full_export(before: &StoreSnapshot, seeded: &Seeded, suffix: &str) {
+    assert_exported_sessions(before, seeded, suffix);
+    assert_exported_metadata(before, seeded);
+}
+
+/// Assert that session-bearing rows survive a full export.
+fn assert_exported_sessions(before: &StoreSnapshot, seeded: &Seeded, suffix: &str) {
+    assert!(
+        before
+            .kvpair
+            .iter()
+            .any(|row| row.key == format!("snapshot:flag-{suffix}")
+                && row.value.as_deref() == Some("snapshot-value")),
+        "the seeded kv pair is missing from the snapshot"
+    );
+    assert!(
+        before
+            .oauth_access_grants
+            .iter()
+            .any(|row| row.token == seeded.grant.token),
+        "the seeded access grant is missing from the snapshot"
+    );
+    assert!(
+        before
+            .oauth_access_tokens
+            .iter()
+            .any(|row| row.token == seeded.access_token.token),
+        "the seeded access token is missing from the snapshot"
+    );
+    assert!(
+        before
+            .sandboxes
+            .iter()
+            .any(|row| row.sandbox_id == seeded.empty_sandbox),
+        "the empty sandbox is missing from the snapshot"
+    );
+    assert!(
+        before
+            .telemetry
+            .iter()
+            .any(|row| row.property == format!("snapshot-{suffix}")),
+        "the seeded telemetry row is missing from the snapshot"
+    );
+}
+
+/// Assert that the plain metadata rows survive a full export.
+fn assert_exported_metadata(before: &StoreSnapshot, seeded: &Seeded) {
+    assert!(
+        before.orgs.iter().any(|row| row.name == seeded.org_name),
+        "the seeded org is missing from the snapshot"
+    );
+    assert!(
+        before
+            .global_containers
+            .iter()
+            .any(|row| row.name == "users"),
+        "the snapshot must carry the global containers"
+    );
+    let exported_node = before
+        .nodes
+        .iter()
+        .find(|row| row.name == seeded.node_name)
+        .expect("node is in the snapshot");
+    assert_eq!(
+        exported_node.serialized_object.as_deref(),
+        Some(r#"{"name":"node","chef_environment":"_default"}"#),
+        "the exported node body must be decompressed"
+    );
+    assert!(
+        before
+            .cookbook_artifact_versions
+            .iter()
+            .find(|row| row.identifier == "identifier-1")
+            .expect("artifact version is in the snapshot")
+            .serialized_object
+            .as_deref()
+            .is_some_and(|value| !value.starts_with(COMPRESSED_PREFIX)),
+        "the exported artifact body must be decompressed"
+    );
+    assert!(
+        before.users.iter().any(|row| row.id == seeded.user.id),
+        "the seeded user is missing from the snapshot"
+    );
+    assert!(
+        before
+            .cookbook_versions
+            .iter()
+            .any(|row| row.name.starts_with("cookbook-")),
+        "the seeded cookbook version is missing from the snapshot"
+    );
+    assert!(
+        before
+            .cookbook_artifact_versions
+            .iter()
+            .any(|row| row.identifier == "identifier-1"),
+        "the seeded artifact version is missing from the snapshot"
+    );
+    assert!(
+        before
+            .org_user_invites
+            .iter()
+            .any(|row| row.user_id == seeded.user.id),
+        "the seeded invitation is missing from the snapshot"
+    );
+    assert!(
+        before
+            .policy_group_revision_associations
+            .iter()
+            .any(|row| row.policy_revision_name == seeded.policy_name),
+        "the seeded policy group association is missing from the snapshot"
+    );
+    assert!(
+        before
+            .oauth_applications
+            .iter()
+            .any(|row| row.id == seeded.application.id),
+        "the seeded OAuth application is missing from the snapshot"
+    );
+}
+
+/// Assert that a safe export drops secrets and session state.
+fn assert_safe_export(safe: &StoreSnapshot, seeded: &Seeded, suffix: &str) {
+    // Only functional state survives a safe export; the seeded maintenance
+    // flag stays, every secret, session and arbitrary row is dropped.
+    assert_eq!(safe.kvpair.len(), 1, "a safe export keeps one kv pair");
+    assert_eq!(
+        safe.kvpair[0].key, "maintenance:enabled",
+        "a safe export keeps the maintenance flag"
+    );
+    assert!(
+        safe.oauth_access_grants.is_empty(),
+        "a safe export drops access grants"
+    );
+    assert!(
+        safe.oauth_access_tokens.is_empty(),
+        "a safe export drops access tokens"
+    );
+    assert!(
+        safe.oauth_applications
+            .iter()
+            .filter(|row| row.id == seeded.application.id)
+            .all(|row| row.secret.is_empty()),
+        "a safe export clears the application secret"
+    );
+    assert!(
+        safe.sandboxes
+            .iter()
+            .any(|row| row.sandbox_id == seeded.empty_sandbox),
+        "a safe export keeps sandboxes"
+    );
+    assert!(
+        safe.telemetry
+            .iter()
+            .any(|row| row.property == format!("snapshot-{suffix}")),
+        "a safe export keeps telemetry"
+    );
 }
 
 #[tokio::test]
@@ -458,7 +684,7 @@ async fn safe_snapshot_import_restores_metadata_without_secrets() {
             &format!("safe-app-{suffix}"),
             "https://example.com/safe",
             "",
-            true,
+            Confidential::Yes,
         )
         .await
         .unwrap();
@@ -478,7 +704,7 @@ async fn safe_snapshot_import_restores_metadata_without_secrets() {
             application.id,
             "",
             Some(300),
-            false,
+            RefreshToken::Omit,
         )
         .await
         .unwrap();
@@ -507,36 +733,79 @@ async fn safe_snapshot_import_restores_metadata_without_secrets() {
             .fetch_one(target.pool())
             .await
             .unwrap();
-    assert_eq!(local_telemetry_count, 1);
-
-    assert!(target
-        .get_secret("bookshelf", "secret_access_key")
-        .await
-        .unwrap()
-        .is_none());
-    assert!(target
-        .find_oauth_access_grant(&grant.token)
-        .await
-        .unwrap()
-        .is_none());
-    assert!(target
-        .find_oauth_access_token(&access_token.token)
-        .await
-        .unwrap()
-        .is_none());
     assert_eq!(
-        target
-            .find_oauth_application(application.id)
-            .await
-            .unwrap()
-            .unwrap()
-            .secret,
-        ""
+        local_telemetry_count, 1,
+        "the pre-import telemetry row survives"
     );
-    assert!(target.sandbox_exists(&org.id, &sandbox).await.unwrap());
+
+    assert_safe_import_target(
+        &target,
+        &SafeRecords {
+            org_id: &org.id,
+            application: &application,
+            grant: &grant,
+            access_token: &access_token,
+            sandbox: &sandbox,
+        },
+    )
+    .await;
 
     drop(target);
     drop_scratch_database(&url, &scratch_name).await;
+}
+
+/// Rows that must still be present, or specifically absent, after a safe import.
+struct SafeRecords<'a> {
+    org_id: &'a str,
+    application: &'a OAuthApplication,
+    grant: &'a OAuthAccessGrant,
+    access_token: &'a OAuthAccessToken,
+    sandbox: &'a str,
+}
+
+/// Assert that a safe import restores metadata but no secret or session row.
+async fn assert_safe_import_target(target: &PostgresStore, records: &SafeRecords<'_>) {
+    assert!(
+        target
+            .get_secret("bookshelf", "secret_access_key")
+            .await
+            .expect("read the imported bookshelf secret")
+            .is_none(),
+        "a safe import must not restore the bookshelf secret"
+    );
+    assert!(
+        target
+            .find_oauth_access_grant(&records.grant.token)
+            .await
+            .expect("look up the imported access grant")
+            .is_none(),
+        "a safe import must not restore the access grant"
+    );
+    assert!(
+        target
+            .find_oauth_access_token(&records.access_token.token)
+            .await
+            .expect("look up the imported access token")
+            .is_none(),
+        "a safe import must not restore the access token"
+    );
+    assert_eq!(
+        target
+            .find_oauth_application(records.application.id)
+            .await
+            .expect("look up the imported OAuth application")
+            .expect("a safe import restores the OAuth application")
+            .secret,
+        "",
+        "a safe import must clear the application secret"
+    );
+    assert!(
+        target
+            .sandbox_exists(records.org_id, records.sandbox)
+            .await
+            .expect("check the imported sandbox"),
+        "a safe import must restore the sandbox"
+    );
 }
 
 #[tokio::test]
@@ -640,7 +909,7 @@ async fn import_derives_missing_meta_deps_and_environment_constraints() {
             "1.0.0",
             r#"{"name":"derived","metadata":{"dependencies":{"nginx":">= 0.0.0"}}}"#,
             &[],
-            false,
+            Frozen::No,
             &creator,
         )
         .await

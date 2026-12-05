@@ -1,3 +1,10 @@
+//! Implementations of the operator commands dispatched from the crate root.
+#![expect(
+    clippy::print_stdout,
+    clippy::print_stderr,
+    reason = "this module is the CLI's output layer: stdout carries command results and stderr carries operator warnings"
+)]
+
 use crate::{
     context::{Context, StoreHandle},
     secrets::{dynamic_credential_names, KNOWN_CREDENTIALS},
@@ -6,13 +13,15 @@ use crate::{
 use microwave_authz::create_organization;
 use microwave_config::{tenant_issues, TenantIssue};
 use microwave_crypto::{generate_rsa_keypair, hash_password, parse_public_key_pem};
-use microwave_store::{ActorType, Org, StoreError, User, UserProfile, OBJECT_STORE_SECRET_GROUP};
+use microwave_store::{
+    ActorType, Admin, Org, StoreError, User, UserProfile, Validator, OBJECT_STORE_SECRET_GROUP,
+};
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use uuid::Uuid;
 
-pub fn status(context: &Context) -> Result<(), CtlError> {
+pub(crate) fn status(context: &Context) -> Result<(), CtlError> {
     context.prepare_data_dir()?;
 
     println!("data_dir: {}", context.data_dir.display());
@@ -62,8 +71,11 @@ fn driver_name(config: &microwave_config::Config) -> &'static str {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-pub fn user_create(
+#[expect(
+    clippy::fn_params_excessive_bools,
+    reason = "`admin` is the `--admin` flag, which `lib.rs` passes straight from the clap definition; an enum here would change the command signature"
+)]
+pub(crate) fn user_create(
     context: &Context,
     positional: &[String],
     email_flag: Option<&str>,
@@ -125,7 +137,7 @@ pub fn user_create(
         &hash.hash_type,
         &hash.hash,
         &hash.salt,
-        admin,
+        Admin::from(admin),
         &profile,
     ))?;
 
@@ -212,27 +224,24 @@ fn parse_user_create_positional(positional: &[String]) -> Result<UserCreatePosit
 fn prepare_default_key(
     public_key_path: Option<&Path>,
 ) -> Result<(Option<String>, String), CtlError> {
-    match public_key_path {
-        Some(path) => {
-            let public_key = std::fs::read_to_string(path).map_err(|error| {
-                CtlError::message(format!(
-                    "failed to read public key {}: {error}",
-                    path.display()
-                ))
-            })?;
-            let public_key = public_key.trim().to_string();
-            parse_public_key_pem(&public_key).map_err(|_| {
-                CtlError::message(format!(
-                    "public key at {} is not a valid PEM public key",
-                    path.display()
-                ))
-            })?;
-            Ok((None, public_key))
-        }
-        None => {
-            let (private_key, public_key) = generate_rsa_keypair()?;
-            Ok((Some(private_key), public_key))
-        }
+    if let Some(path) = public_key_path {
+        let public_key = std::fs::read_to_string(path).map_err(|error| {
+            CtlError::message(format!(
+                "failed to read public key {}: {error}",
+                path.display()
+            ))
+        })?;
+        let public_key = public_key.trim().to_string();
+        parse_public_key_pem(&public_key).map_err(|_| {
+            CtlError::message(format!(
+                "public key at {} is not a valid PEM public key",
+                path.display()
+            ))
+        })?;
+        Ok((None, public_key))
+    } else {
+        let (private_key, public_key) = generate_rsa_keypair()?;
+        Ok((Some(private_key), public_key))
     }
 }
 
@@ -242,17 +251,12 @@ fn print_or_write_private_key(
     private_key: &str,
     filename: Option<&Path>,
 ) -> Result<(), CtlError> {
-    match filename {
-        Some(path) => {
-            write_private_key(path, private_key)?;
-            println!("Wrote private key for {label} to {}", path.display());
-        }
-        None => {
-            println!(
-                "New private key for {label} (please store, it is not saved in the database):"
-            );
-            println!("{}", private_key.trim());
-        }
+    if let Some(path) = filename {
+        write_private_key(path, private_key)?;
+        println!("Wrote private key for {label} to {}", path.display());
+    } else {
+        println!("New private key for {label} (please store, it is not saved in the database):");
+        println!("{}", private_key.trim());
     }
     Ok(())
 }
@@ -278,7 +282,7 @@ fn write_private_key(path: &Path, private_key: &str) -> Result<(), CtlError> {
     Ok(())
 }
 
-pub fn user_list(context: &Context) -> Result<(), CtlError> {
+pub(crate) fn user_list(context: &Context) -> Result<(), CtlError> {
     let store = context.open_metadata_store()?;
     for user in store.run(store.store().list_users())? {
         println!("{}", user.username);
@@ -286,7 +290,7 @@ pub fn user_list(context: &Context) -> Result<(), CtlError> {
     Ok(())
 }
 
-pub fn user_show(context: &Context, name: &str) -> Result<(), CtlError> {
+pub(crate) fn user_show(context: &Context, name: &str) -> Result<(), CtlError> {
     let store = context.open_metadata_store()?;
     let user = find_user(&store, name)?;
     println!("username: {}", user.username);
@@ -299,14 +303,14 @@ pub fn user_show(context: &Context, name: &str) -> Result<(), CtlError> {
     Ok(())
 }
 
-pub fn user_delete(context: &Context, name: &str) -> Result<(), CtlError> {
+pub(crate) fn user_delete(context: &Context, name: &str) -> Result<(), CtlError> {
     let store = context.open_metadata_store()?;
     store.run(store.store().delete_user(name))?;
     println!("Deleted user {name}");
     Ok(())
 }
 
-pub fn org_create(
+pub(crate) fn org_create(
     context: &Context,
     name: &str,
     full_name: Option<&str>,
@@ -457,8 +461,8 @@ fn provision_validator(
     let client = store.run(store.store().create_client_with_acl(
         &org.id,
         &name,
-        true,
-        false,
+        Validator::Yes,
+        Admin::No,
         Some(creator_authz_id),
     ))?;
     store.run(
@@ -476,7 +480,7 @@ fn provision_validator(
     Ok(client)
 }
 
-pub fn org_list(context: &Context) -> Result<(), CtlError> {
+pub(crate) fn org_list(context: &Context) -> Result<(), CtlError> {
     let store = context.open_metadata_store()?;
     for org in store.run(store.store().list_orgs())? {
         println!("{}", org.name);
@@ -484,7 +488,7 @@ pub fn org_list(context: &Context) -> Result<(), CtlError> {
     Ok(())
 }
 
-pub fn org_show(context: &Context, name: &str) -> Result<(), CtlError> {
+pub(crate) fn org_show(context: &Context, name: &str) -> Result<(), CtlError> {
     let store = context.open_metadata_store()?;
     let org = find_org(&store, name)?;
     println!("name: {}", org.name);
@@ -499,10 +503,10 @@ pub fn org_show(context: &Context, name: &str) -> Result<(), CtlError> {
     Ok(())
 }
 
-pub fn org_delete(context: &Context, name: &str) -> Result<(), CtlError> {
+pub(crate) fn org_delete(context: &Context, name: &str) -> Result<(), CtlError> {
     let store = context.open_metadata_store()?;
     let org = find_org(&store, name)?;
-    let org_id = org.id.clone();
+    let org_id = org.id;
 
     // Build the search backend before deleting the row so a remote backend can
     // still use the handle. Embedded search has no separate documents.
@@ -558,7 +562,11 @@ fn remove_local_bookshelf_org(context: &Context, org_id: &str) {
     }
 }
 
-pub fn org_user_add(context: &Context, org_name: &str, username: &str) -> Result<(), CtlError> {
+pub(crate) fn org_user_add(
+    context: &Context,
+    org_name: &str,
+    username: &str,
+) -> Result<(), CtlError> {
     let store = context.open_metadata_store()?;
     let org = find_org(&store, org_name)?;
     let user = find_user(&store, username)?;
@@ -576,7 +584,11 @@ pub fn org_user_add(context: &Context, org_name: &str, username: &str) -> Result
     Ok(())
 }
 
-pub fn org_user_remove(context: &Context, org_name: &str, username: &str) -> Result<(), CtlError> {
+pub(crate) fn org_user_remove(
+    context: &Context,
+    org_name: &str,
+    username: &str,
+) -> Result<(), CtlError> {
     let store = context.open_metadata_store()?;
     let org = find_org(&store, org_name)?;
     let user = find_user(&store, username)?;
@@ -590,7 +602,7 @@ pub fn org_user_remove(context: &Context, org_name: &str, username: &str) -> Res
     Ok(())
 }
 
-pub fn password(context: &Context, username: &str) -> Result<(), CtlError> {
+pub(crate) fn password(context: &Context, username: &str) -> Result<(), CtlError> {
     let store = context.open_metadata_store()?;
     find_user(&store, username)?;
 
@@ -607,7 +619,11 @@ pub fn password(context: &Context, username: &str) -> Result<(), CtlError> {
     Ok(())
 }
 
-pub fn reindex(context: &Context, org: Option<&str>, purge: bool) -> Result<(), CtlError> {
+pub(crate) fn reindex(
+    context: &Context,
+    org: Option<&str>,
+    purge: microwave_api::search::Purge,
+) -> Result<(), CtlError> {
     let store = context.open_metadata_store()?;
     let backend =
         microwave_api::search::build_search_backend(&context.config.search, store.store_arc())
@@ -641,7 +657,7 @@ pub fn reindex(context: &Context, org: Option<&str>, purge: bool) -> Result<(), 
     println!("data_bags: {}", report.data_bags);
     println!("data_bag_items: {}", report.data_bag_items);
     if !embedded {
-        if purge {
+        if purge == microwave_api::search::Purge::Requested {
             println!("purged_organizations: {}", report.purged_organizations);
             println!(
                 "note: --purge completed without reported delete failures and the rebuilt index was refreshed; verify search results before resuming traffic"
@@ -661,7 +677,7 @@ pub fn reindex(context: &Context, org: Option<&str>, purge: bool) -> Result<(), 
 /// This never restarts a server and never deletes metadata. Opening the store
 /// applies the idempotent schema, so a fresh deployment is ready and an
 /// existing deployment is migrated forward.
-pub fn reconfigure(context: &Context) -> Result<(), CtlError> {
+pub(crate) fn reconfigure(context: &Context) -> Result<(), CtlError> {
     crate::diagnostics::check_config(context)?;
 
     let store = context.open_metadata_store()?;
@@ -693,7 +709,15 @@ pub fn reconfigure(context: &Context) -> Result<(), CtlError> {
     Ok(())
 }
 
-pub fn migrate_from_legacy(context: &Context, input: &Path, yes: bool) -> Result<(), CtlError> {
+#[expect(
+    clippy::fn_params_excessive_bools,
+    reason = "`yes` is the `--yes` confirmation flag, which `lib.rs` passes straight from the clap definition; an enum here would change the command signature"
+)]
+pub(crate) fn migrate_from_legacy(
+    context: &Context,
+    input: &Path,
+    yes: bool,
+) -> Result<(), CtlError> {
     match context.config.database.driver {
         microwave_config::DatabaseDriver::Sqlite => {
             let database_path = context.sqlite_path()?;
@@ -736,7 +760,10 @@ pub fn migrate_from_legacy(context: &Context, input: &Path, yes: bool) -> Result
 /// The unified schema does not have a global `server-admins` group: the CLI
 /// and HTTP surfaces already treat `users.admin` as the server-admin flag, so
 /// these commands change that column rather than maintaining a parallel group.
-pub fn grant_server_admin_permissions(context: &Context, username: &str) -> Result<(), CtlError> {
+pub(crate) fn grant_server_admin_permissions(
+    context: &Context,
+    username: &str,
+) -> Result<(), CtlError> {
     let store = context.open_metadata_store()?;
     let user = find_user(&store, username)?;
     if user.admin {
@@ -755,7 +782,10 @@ pub fn grant_server_admin_permissions(context: &Context, username: &str) -> Resu
 ///
 /// The configured superuser cannot be demoted; doing so would leave the
 /// deployment without an operator that can manage other administrators.
-pub fn remove_server_admin_permissions(context: &Context, username: &str) -> Result<(), CtlError> {
+pub(crate) fn remove_server_admin_permissions(
+    context: &Context,
+    username: &str,
+) -> Result<(), CtlError> {
     if username.eq_ignore_ascii_case(context.superuser_name()) {
         return Err(CtlError::message(format!(
             "You cannot remove the base superuser {} from server-admins.",
@@ -778,7 +808,7 @@ pub fn remove_server_admin_permissions(context: &Context, username: &str) -> Res
     Ok(())
 }
 
-pub fn list_server_admins(context: &Context) -> Result<(), CtlError> {
+pub(crate) fn list_server_admins(context: &Context) -> Result<(), CtlError> {
     let store = context.open_metadata_store()?;
     for user in store.run(store.store().list_users())? {
         if user.admin {
@@ -805,7 +835,7 @@ pub(crate) fn find_org(store: &StoreHandle, name: &str) -> Result<Org, CtlError>
 /// This command intentionally reveals secret values, matching upstream's
 /// `show-service-credentials` runbook behavior. Only credentials that have been
 /// set are printed.
-pub fn show_service_credentials(context: &Context) -> Result<(), CtlError> {
+pub(crate) fn show_service_credentials(context: &Context) -> Result<(), CtlError> {
     let store = context.open_metadata_store()?;
     let organizations: Vec<String> = store
         .run(store.store().list_orgs())?
@@ -817,7 +847,7 @@ pub fn show_service_credentials(context: &Context) -> Result<(), CtlError> {
         let mut values = Vec::new();
         for name in names
             .iter()
-            .map(|name| name.to_string())
+            .map(ToString::to_string)
             .chain(dynamic_credential_names(group, &organizations))
         {
             if let Some(value) = store.run(store.store().get_secret(group, &name))? {
@@ -848,7 +878,11 @@ pub(crate) fn credential_rotation_marker(context: &Context) -> PathBuf {
 }
 
 /// Write the credential-rotation sentinel without stopping systemd.
-pub fn require_credential_rotation(context: &Context, yes: bool) -> Result<(), CtlError> {
+#[expect(
+    clippy::fn_params_excessive_bools,
+    reason = "`yes` is the `--yes` confirmation flag, which `lib.rs` passes straight from the clap definition; an enum here would change the command signature"
+)]
+pub(crate) fn require_credential_rotation(context: &Context, yes: bool) -> Result<(), CtlError> {
     crate::backup::confirm_destructive("require-credential-rotation", yes)?;
     context.prepare_data_dir()?;
     let marker = credential_rotation_marker(context);
@@ -868,7 +902,7 @@ pub fn require_credential_rotation(context: &Context, yes: bool) -> Result<(), C
 
 /// Remove the rotation sentinel. Called after a complete shared-secret
 /// rotation.
-pub fn clear_credential_rotation_marker(context: &Context) -> Result<(), CtlError> {
+pub(crate) fn clear_credential_rotation_marker(context: &Context) -> Result<(), CtlError> {
     let marker = credential_rotation_marker(context);
     match std::fs::remove_file(&marker) {
         Ok(()) => {
@@ -884,7 +918,11 @@ pub fn clear_credential_rotation_marker(context: &Context) -> Result<(), CtlErro
 ///
 /// Microwave has a single systemd unit. Keeping this command honest is more
 /// useful than emulating runit's multi-service output.
-pub fn service_list(unit: Option<&str>) -> Result<(), CtlError> {
+#[expect(
+    clippy::unnecessary_wraps,
+    reason = "every command returns `Result` so the dispatch in `lib.rs` can `return` it directly; this one reports its unit on stdout and cannot fail"
+)]
+pub(crate) fn service_list(unit: Option<&str>) -> Result<(), CtlError> {
     let unit = unit
         .map(str::to_string)
         .or_else(|| std::env::var("MW_SERVICE_UNIT").ok())
@@ -905,7 +943,11 @@ pub fn service_list(unit: Option<&str>) -> Result<(), CtlError> {
 /// cookbook-artifact checksums, so each on-disk file can be checked directly
 /// through the backend-neutral repository. `--estimate-only` reports the same
 /// set without deleting anything.
-pub fn cleanup_orphan_blobs(context: &Context, estimate_only: bool) -> Result<(), CtlError> {
+#[expect(
+    clippy::fn_params_excessive_bools,
+    reason = "`estimate_only` is the `--estimate-only` flag, which `lib.rs` passes straight from the clap definition; an enum here would change the command signature"
+)]
+pub(crate) fn cleanup_orphan_blobs(context: &Context, estimate_only: bool) -> Result<(), CtlError> {
     let root = context.data_dir.join("bookshelf");
     if !root.is_dir() {
         println!("No local bookshelf directory exists; nothing to clean.");
@@ -919,7 +961,7 @@ pub fn cleanup_orphan_blobs(context: &Context, estimate_only: bool) -> Result<()
     let mut orphaned_bytes = 0u64;
 
     let mut org_entries = std::fs::read_dir(&root)?.collect::<Result<Vec<_>, _>>()?;
-    org_entries.sort_by_key(|entry| entry.file_name());
+    org_entries.sort_by_key(std::fs::DirEntry::file_name);
     for org_entry in org_entries {
         let file_type = org_entry.file_type()?;
         if !file_type.is_dir() {
@@ -933,7 +975,7 @@ pub fn cleanup_orphan_blobs(context: &Context, estimate_only: bool) -> Result<()
 
         let mut blob_entries =
             std::fs::read_dir(org_entry.path())?.collect::<Result<Vec<_>, _>>()?;
-        blob_entries.sort_by_key(|entry| entry.file_name());
+        blob_entries.sort_by_key(std::fs::DirEntry::file_name);
         for blob_entry in blob_entries {
             let file_type = blob_entry.file_type()?;
             // Skip symlinks and directories; only regular blob files were
@@ -951,10 +993,7 @@ pub fn cleanup_orphan_blobs(context: &Context, estimate_only: bool) -> Result<()
             if store.run(store.store().checksum_exists(org_id, checksum))? {
                 referenced += 1;
             } else {
-                let len = blob_entry
-                    .metadata()
-                    .map(|metadata| metadata.len())
-                    .unwrap_or(0);
+                let len = blob_entry.metadata().map_or(0, |metadata| metadata.len());
                 orphaned_bytes += len;
                 orphaned.push(blob_entry.path());
             }
@@ -973,9 +1012,7 @@ pub fn cleanup_orphan_blobs(context: &Context, estimate_only: bool) -> Result<()
     let mut removed = 0usize;
     let mut removed_bytes = 0u64;
     for path in &orphaned {
-        let len = std::fs::symlink_metadata(path)
-            .map(|metadata| metadata.len())
-            .unwrap_or(0);
+        let len = std::fs::symlink_metadata(path).map_or(0, |metadata| metadata.len());
         match std::fs::remove_file(path) {
             Ok(()) => {
                 removed += 1;
@@ -994,13 +1031,9 @@ pub fn cleanup_orphan_blobs(context: &Context, estimate_only: bool) -> Result<()
     // Best-effort removal of empty per-organization directories. The bookshelf
     // root itself is kept.
     let mut org_entries = std::fs::read_dir(&root)?.collect::<Result<Vec<_>, _>>()?;
-    org_entries.sort_by_key(|entry| entry.file_name());
+    org_entries.sort_by_key(std::fs::DirEntry::file_name);
     for org_entry in org_entries {
-        if org_entry
-            .file_type()
-            .map(|kind| kind.is_dir())
-            .unwrap_or(false)
-        {
+        if org_entry.file_type().is_ok_and(|kind| kind.is_dir()) {
             let _ = std::fs::remove_dir(org_entry.path());
         }
     }

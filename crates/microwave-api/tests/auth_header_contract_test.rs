@@ -1,3 +1,6 @@
+//! Signing-header contract: malformed, stale, and unsigned requests answer
+//! `400`/`401` before any handler runs.
+
 mod support;
 
 use axum::body::Body;
@@ -17,7 +20,7 @@ fn signed_at(timestamp: &str) -> Request<Body> {
         api_version: Some("2"),
         version: SignVersion::V1_3,
     };
-    let signed = sign_request(support::PRIVATE_KEY, &request).unwrap();
+    let signed = sign_request(support::PRIVATE_KEY, &request).expect("request is signed");
     let encoded = STANDARD.encode(signed.signature);
     let mut builder = Request::builder()
         .method("GET")
@@ -30,10 +33,10 @@ fn signed_at(timestamp: &str) -> Request<Body> {
     for (index, chunk) in encoded.as_bytes().chunks(60).enumerate() {
         builder = builder.header(
             format!("x-ops-authorization-{}", index + 1),
-            String::from_utf8(chunk.to_vec()).unwrap(),
+            String::from_utf8(chunk.to_vec()).expect("base64 output is ASCII"),
         );
     }
-    builder.body(Body::empty()).unwrap()
+    builder.body(Body::empty()).expect("request body is valid")
 }
 
 async fn status(request: Request<Body>) -> StatusCode {

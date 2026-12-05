@@ -118,6 +118,11 @@ impl Index {
             );
         }
 
+        index.index_child_rows(existing);
+        index
+    }
+    /// Index the rows whose natural key needs a parent's name.
+    fn index_child_rows(&mut self, existing: &StoreSnapshot) {
         let cookbook_names: HashMap<i64, String> = existing
             .cookbooks
             .iter()
@@ -125,7 +130,7 @@ impl Index {
             .collect();
         for row in &existing.cookbook_versions {
             if let Some(name) = cookbook_names.get(&row.cookbook_id) {
-                index.cookbook_versions.insert(
+                self.cookbook_versions.insert(
                     (
                         row.org_id.clone(),
                         name.clone(),
@@ -144,7 +149,7 @@ impl Index {
             .collect();
         for row in &existing.cookbook_artifact_versions {
             if let Some(name) = artifact_names.get(&row.cookbook_artifact_id) {
-                index.artifact_versions.insert(
+                self.artifact_versions.insert(
                     (row.org_id.clone(), name.clone(), row.identifier.clone()),
                     row.id,
                 );
@@ -157,14 +162,14 @@ impl Index {
             .collect();
         for row in &existing.policy_revisions {
             if let Some(name) = policy_names.get(&row.policy_id) {
-                index.policy_revisions.insert(
+                self.policy_revisions.insert(
                     (row.org_id.clone(), name.clone(), row.revision_id.clone()),
                     row.id.clone(),
                 );
             }
         }
         for row in &existing.data_bag_items {
-            index.data_bag_items.insert(
+            self.data_bag_items.insert(
                 (
                     row.org_id.clone(),
                     row.data_bag_name.clone(),
@@ -174,7 +179,7 @@ impl Index {
             );
         }
         for row in &existing.policy_group_revision_associations {
-            index.policy_associations.insert(
+            self.policy_associations.insert(
                 (
                     row.org_id.clone(),
                     row.policy_group_name.clone(),
@@ -184,11 +189,9 @@ impl Index {
             );
         }
         for row in &existing.org_user_invites {
-            index
-                .invites
+            self.invites
                 .insert((row.org_id.clone(), row.user_id.clone()), row.id.clone());
         }
-        index
     }
 }
 
@@ -251,8 +254,8 @@ pub fn merge_snapshot_into(existing: &StoreSnapshot, incoming: &mut StoreSnapsho
         }
         replacements.remember_id(&row.id, id);
         replacements.remember_authz(&row.authz_id, authz_id);
-        row.id = id.clone();
-        row.authz_id = authz_id.clone();
+        row.id.clone_from(id);
+        row.authz_id.clone_from(authz_id);
         summary.reused_rows += 1;
     }
     rewrite_org_ids(incoming, &org_ids);
@@ -264,106 +267,7 @@ pub fn merge_snapshot_into(existing: &StoreSnapshot, incoming: &mut StoreSnapsho
         }
     }
 
-    for row in &mut incoming.clients {
-        if let Some((id, authz_id)) = index.clients.get(&(row.org_id.clone(), row.name.clone())) {
-            replacements.remember_id(&row.id, id);
-            replacements.remember_authz(&row.authz_id, authz_id);
-            row.id = id.clone();
-            row.authz_id = authz_id.clone();
-            summary.reused_rows += 1;
-        }
-    }
-    for row in &mut incoming.containers {
-        if let Some((id, authz_id)) = index
-            .containers
-            .get(&(row.org_id.clone(), row.name.clone()))
-        {
-            replacements.remember_id(&row.id, id);
-            replacements.remember_authz(&row.authz_id, authz_id);
-            row.id = id.clone();
-            row.authz_id = authz_id.clone();
-            summary.reused_rows += 1;
-        }
-    }
-    for row in &mut incoming.groups {
-        if let Some((id, authz_id)) = index.groups.get(&(row.org_id.clone(), row.name.clone())) {
-            replacements.remember_id(&row.id, id);
-            replacements.remember_authz(&row.authz_id, authz_id);
-            row.id = id.clone();
-            row.authz_id = authz_id.clone();
-            summary.reused_rows += 1;
-        }
-    }
-    for row in &mut incoming.nodes {
-        if let Some((id, authz_id)) = index.nodes.get(&(row.org_id.clone(), row.name.clone())) {
-            replacements.remember_id(&row.id, id);
-            replacements.remember_authz(&row.authz_id, authz_id);
-            row.id = id.clone();
-            row.authz_id = authz_id.clone();
-            summary.reused_rows += 1;
-        }
-    }
-    rewrite_named(
-        &mut incoming.roles,
-        &index.roles,
-        &mut replacements,
-        &mut summary,
-    );
-    rewrite_named(
-        &mut incoming.environments,
-        &index.environments,
-        &mut replacements,
-        &mut summary,
-    );
-    rewrite_named(
-        &mut incoming.data_bags,
-        &index.data_bags,
-        &mut replacements,
-        &mut summary,
-    );
-    for row in &mut incoming.cookbooks {
-        if let Some((id, authz_id)) = index.cookbooks.get(&(row.org_id.clone(), row.name.clone())) {
-            replacements.remember_id(&row.id.to_string(), &id.to_string());
-            replacements.remember_authz(&row.authz_id, authz_id);
-            row.id = *id;
-            row.authz_id = authz_id.clone();
-            summary.reused_rows += 1;
-        }
-    }
-    for row in &mut incoming.policies {
-        if let Some((id, authz_id)) = index.policies.get(&(row.org_id.clone(), row.name.clone())) {
-            replacements.remember_id(&row.id, id);
-            replacements.remember_authz(&row.authz_id, authz_id);
-            row.id = id.clone();
-            row.authz_id = authz_id.clone();
-            summary.reused_rows += 1;
-        }
-    }
-    for row in &mut incoming.policy_groups {
-        if let Some((id, authz_id)) = index
-            .policy_groups
-            .get(&(row.org_id.clone(), row.name.clone()))
-        {
-            replacements.remember_id(&row.id, id);
-            replacements.remember_authz(&row.authz_id, authz_id);
-            row.id = id.clone();
-            row.authz_id = authz_id.clone();
-            summary.reused_rows += 1;
-        }
-    }
-    for row in &mut incoming.cookbook_artifacts {
-        if let Some((id, authz_id)) = index
-            .cookbook_artifacts
-            .get(&(row.org_id.clone(), row.name.clone()))
-        {
-            replacements.remember_id(&row.id.to_string(), &id.to_string());
-            replacements.remember_authz(&row.authz_id, authz_id);
-            row.id = *id;
-            row.authz_id = authz_id.clone();
-            summary.reused_rows += 1;
-        }
-    }
-
+    reuse_named_rows(&index, incoming, &mut replacements, &mut summary);
     for key in &mut incoming.actor_keys {
         if key.actor_type == "client" {
             replacements.map_id(&mut key.actor_id);
@@ -376,6 +280,123 @@ pub fn merge_snapshot_into(existing: &StoreSnapshot, incoming: &mut StoreSnapsho
         replacements.map_id(&mut invite.user_id);
     }
 
+    reuse_children_rows(&index, incoming, &mut replacements, &mut summary);
+
+    summary.org_ids = org_ids;
+    summary.authz_ids = replacements.authz.clone();
+    summary
+}
+
+/// Reuse the natural-key ids of every organization-scoped named row.
+fn reuse_named_rows(
+    index: &Index,
+    incoming: &mut StoreSnapshot,
+    replacements: &mut Replacements,
+    summary: &mut MergeSummary,
+) {
+    for row in &mut incoming.clients {
+        if let Some((id, authz_id)) = index.clients.get(&(row.org_id.clone(), row.name.clone())) {
+            replacements.remember_id(&row.id, id);
+            replacements.remember_authz(&row.authz_id, authz_id);
+            row.id.clone_from(id);
+            row.authz_id.clone_from(authz_id);
+            summary.reused_rows += 1;
+        }
+    }
+    for row in &mut incoming.containers {
+        if let Some((id, authz_id)) = index
+            .containers
+            .get(&(row.org_id.clone(), row.name.clone()))
+        {
+            replacements.remember_id(&row.id, id);
+            replacements.remember_authz(&row.authz_id, authz_id);
+            row.id.clone_from(id);
+            row.authz_id.clone_from(authz_id);
+            summary.reused_rows += 1;
+        }
+    }
+    for row in &mut incoming.groups {
+        if let Some((id, authz_id)) = index.groups.get(&(row.org_id.clone(), row.name.clone())) {
+            replacements.remember_id(&row.id, id);
+            replacements.remember_authz(&row.authz_id, authz_id);
+            row.id.clone_from(id);
+            row.authz_id.clone_from(authz_id);
+            summary.reused_rows += 1;
+        }
+    }
+    for row in &mut incoming.nodes {
+        if let Some((id, authz_id)) = index.nodes.get(&(row.org_id.clone(), row.name.clone())) {
+            replacements.remember_id(&row.id, id);
+            replacements.remember_authz(&row.authz_id, authz_id);
+            row.id.clone_from(id);
+            row.authz_id.clone_from(authz_id);
+            summary.reused_rows += 1;
+        }
+    }
+    rewrite_named(&mut incoming.roles, &index.roles, replacements, summary);
+    rewrite_named(
+        &mut incoming.environments,
+        &index.environments,
+        replacements,
+        summary,
+    );
+    rewrite_named(
+        &mut incoming.data_bags,
+        &index.data_bags,
+        replacements,
+        summary,
+    );
+    for row in &mut incoming.cookbooks {
+        if let Some((id, authz_id)) = index.cookbooks.get(&(row.org_id.clone(), row.name.clone())) {
+            replacements.remember_id(&row.id.to_string(), &id.to_string());
+            replacements.remember_authz(&row.authz_id, authz_id);
+            row.id = *id;
+            row.authz_id.clone_from(authz_id);
+            summary.reused_rows += 1;
+        }
+    }
+    for row in &mut incoming.policies {
+        if let Some((id, authz_id)) = index.policies.get(&(row.org_id.clone(), row.name.clone())) {
+            replacements.remember_id(&row.id, id);
+            replacements.remember_authz(&row.authz_id, authz_id);
+            row.id.clone_from(id);
+            row.authz_id.clone_from(authz_id);
+            summary.reused_rows += 1;
+        }
+    }
+    for row in &mut incoming.policy_groups {
+        if let Some((id, authz_id)) = index
+            .policy_groups
+            .get(&(row.org_id.clone(), row.name.clone()))
+        {
+            replacements.remember_id(&row.id, id);
+            replacements.remember_authz(&row.authz_id, authz_id);
+            row.id.clone_from(id);
+            row.authz_id.clone_from(authz_id);
+            summary.reused_rows += 1;
+        }
+    }
+    for row in &mut incoming.cookbook_artifacts {
+        if let Some((id, authz_id)) = index
+            .cookbook_artifacts
+            .get(&(row.org_id.clone(), row.name.clone()))
+        {
+            replacements.remember_id(&row.id.to_string(), &id.to_string());
+            replacements.remember_authz(&row.authz_id, authz_id);
+            row.id = *id;
+            row.authz_id.clone_from(authz_id);
+            summary.reused_rows += 1;
+        }
+    }
+}
+
+/// Reuse the natural-key ids of every row that hangs off a named parent.
+fn reuse_children_rows(
+    index: &Index,
+    incoming: &mut StoreSnapshot,
+    replacements: &mut Replacements,
+    summary: &mut MergeSummary,
+) {
     let incoming_artifact_names: HashMap<i64, String> = incoming
         .cookbook_artifacts
         .iter()
@@ -391,7 +412,7 @@ pub fn merge_snapshot_into(existing: &StoreSnapshot, incoming: &mut StoreSnapsho
             row.patch,
         )) {
             replacements.remember_id(&row.id, id);
-            row.id = id.clone();
+            row.id.clone_from(id);
             summary.reused_children += 1;
         }
     }
@@ -410,7 +431,7 @@ pub fn merge_snapshot_into(existing: &StoreSnapshot, incoming: &mut StoreSnapsho
             row.revision_id.clone(),
         )) {
             replacements.remember_id(&row.id, id);
-            row.id = id.clone();
+            row.id.clone_from(id);
             summary.reused_children += 1;
         }
     }
@@ -423,7 +444,7 @@ pub fn merge_snapshot_into(existing: &StoreSnapshot, incoming: &mut StoreSnapsho
             row.policy_revision_name.clone(),
         )) {
             replacements.remember_id(&row.id, id);
-            row.id = id.clone();
+            row.id.clone_from(id);
             summary.reused_children += 1;
         }
     }
@@ -458,7 +479,7 @@ pub fn merge_snapshot_into(existing: &StoreSnapshot, incoming: &mut StoreSnapsho
             row.item_name.clone(),
         )) {
             replacements.remember_id(&row.id, id);
-            row.id = id.clone();
+            row.id.clone_from(id);
             summary.reused_children += 1;
         }
     }
@@ -468,11 +489,17 @@ pub fn merge_snapshot_into(existing: &StoreSnapshot, incoming: &mut StoreSnapsho
             .get(&(invite.org_id.clone(), invite.user_id.clone()))
         {
             replacements.remember_id(&invite.id, id);
-            invite.id = id.clone();
+            invite.id.clone_from(id);
             summary.reused_children += 1;
         }
     }
 
+    rewrite_authz_links(incoming, replacements);
+}
+
+/// Point every authz reference in `incoming` at the reusing target's ids and
+/// drop the incoming entities the target already holds.
+fn rewrite_authz_links(incoming: &mut StoreSnapshot, replacements: &Replacements) {
     incoming
         .authz_entities
         .retain(|entity| !replacements.authz.contains_key(&entity.authz_id));
@@ -492,10 +519,6 @@ pub fn merge_snapshot_into(existing: &StoreSnapshot, incoming: &mut StoreSnapsho
         replacements.map_authz(&mut row.parent_group_authz_id);
         replacements.map_authz(&mut row.child_group_authz_id);
     }
-
-    summary.org_ids = org_ids;
-    summary.authz_ids = replacements.authz.clone();
-    summary
 }
 
 fn rewrite_named(
@@ -508,8 +531,8 @@ fn rewrite_named(
         if let Some((id, authz_id)) = index.get(&(row.org_id.clone(), row.name.clone())) {
             replacements.remember_id(&row.id, id);
             replacements.remember_authz(&row.authz_id, authz_id);
-            row.id = id.clone();
-            row.authz_id = authz_id.clone();
+            row.id.clone_from(id);
+            row.authz_id.clone_from(authz_id);
             summary.reused_rows += 1;
         }
     }

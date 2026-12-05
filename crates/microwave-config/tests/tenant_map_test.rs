@@ -1,3 +1,5 @@
+//! Integration tests for the object-store tenant map cross-checks.
+
 use microwave_config::{
     tenant_issues, ObjectStoreConfig, ObjectStoreOrgConfig, OrgCredentials, TenantIssue,
 };
@@ -22,7 +24,16 @@ fn credentials(pairs: &[(&str, &str, &str)]) -> BTreeMap<String, OrgCredentials>
         .collect()
 }
 
-fn config(entries: &[&str], require_org_bucket: bool) -> ObjectStoreConfig {
+/// Whether the tenant map demands an explicit bucket for every organisation.
+#[derive(Clone, Copy)]
+enum OrgBucket {
+    /// An organisation without its own bucket is an error.
+    Required,
+    /// Falling back to the shared bucket is allowed.
+    Optional,
+}
+
+fn config(entries: &[&str], org_bucket: OrgBucket) -> ObjectStoreConfig {
     ObjectStoreConfig {
         organizations: entries
             .iter()
@@ -36,7 +47,7 @@ fn config(entries: &[&str], require_org_bucket: bool) -> ObjectStoreConfig {
                 )
             })
             .collect(),
-        require_org_bucket,
+        require_org_bucket: matches!(org_bucket, OrgBucket::Required),
         ..Default::default()
     }
 }
@@ -46,10 +57,10 @@ fn a_complete_map_reports_nothing() {
     let organizations = orgs(&["acme", "beta"]);
     let credentials = credentials(&[("acme", "a", "s"), ("beta", "b", "t")]);
 
-    for require_org_bucket in [false, true] {
+    for org_bucket in [OrgBucket::Optional, OrgBucket::Required] {
         assert_eq!(
             tenant_issues(
-                &config(&["acme", "beta"], require_org_bucket),
+                &config(&["acme", "beta"], org_bucket),
                 &organizations,
                 &credentials
             ),
@@ -64,11 +75,19 @@ fn a_missing_entry_is_only_reported_in_strict_mode() {
     let credentials = credentials(&[("acme", "a", "s")]);
 
     assert_eq!(
-        tenant_issues(&config(&[], false), &organizations, &credentials),
+        tenant_issues(
+            &config(&[], OrgBucket::Optional),
+            &organizations,
+            &credentials
+        ),
         Vec::new()
     );
     assert_eq!(
-        tenant_issues(&config(&[], true), &organizations, &credentials),
+        tenant_issues(
+            &config(&[], OrgBucket::Required),
+            &organizations,
+            &credentials
+        ),
         vec![TenantIssue::MissingEntry("acme".into())]
     );
 }
@@ -80,7 +99,7 @@ fn missing_credentials_are_only_reported_in_strict_mode() {
 
     assert_eq!(
         tenant_issues(
-            &config(&["acme", "beta"], false),
+            &config(&["acme", "beta"], OrgBucket::Optional),
             &organizations,
             &credentials
         ),
@@ -88,7 +107,7 @@ fn missing_credentials_are_only_reported_in_strict_mode() {
     );
     assert_eq!(
         tenant_issues(
-            &config(&["acme", "beta"], true),
+            &config(&["acme", "beta"], OrgBucket::Required),
             &organizations,
             &credentials
         ),
@@ -104,7 +123,11 @@ fn an_organization_without_credentials_reports_both_fields() {
     let organizations = orgs(&["acme"]);
 
     assert_eq!(
-        tenant_issues(&config(&["acme"], true), &organizations, &BTreeMap::new()),
+        tenant_issues(
+            &config(&["acme"], OrgBucket::Required),
+            &organizations,
+            &BTreeMap::new()
+        ),
         vec![
             TenantIssue::MissingCredential("acme".into(), "access_key"),
             TenantIssue::MissingCredential("acme".into(), "secret_key"),
@@ -116,11 +139,11 @@ fn an_organization_without_credentials_reports_both_fields() {
 fn an_entry_without_an_organization_is_reported_in_both_modes() {
     let organizations = orgs(&["acme"]);
     let credentials = credentials(&[("acme", "a", "s")]);
-    let config = config(&["acme", "ghost"], false);
+    let config = config(&["acme", "ghost"], OrgBucket::Optional);
 
-    for require_org_bucket in [false, true] {
+    for org_bucket in [OrgBucket::Optional, OrgBucket::Required] {
         let config = ObjectStoreConfig {
-            require_org_bucket,
+            require_org_bucket: matches!(org_bucket, OrgBucket::Required),
             ..config.clone()
         };
         assert_eq!(
@@ -137,7 +160,7 @@ fn an_unknown_organization_is_not_a_missing_entry() {
 
     assert_eq!(
         tenant_issues(
-            &config(&["acme", "ghost"], true),
+            &config(&["acme", "ghost"], OrgBucket::Required),
             &organizations,
             &credentials
         ),
@@ -159,7 +182,7 @@ fn the_issue_list_is_sorted() {
 
     assert_eq!(
         tenant_issues(
-            &config(&["acme", "beta", "ghost", "gamma"], true),
+            &config(&["acme", "beta", "ghost", "gamma"], OrgBucket::Required),
             &organizations,
             &credentials
         ),

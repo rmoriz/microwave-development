@@ -1,3 +1,5 @@
+//! Password hashing and verification for the formats the API accepts.
+
 use crate::error::CryptoError;
 use sha1::{Digest, Sha1};
 use subtle::ConstantTimeEq;
@@ -7,8 +9,12 @@ const BCRYPT_COST: u32 = 12;
 /// Password hash data in the form stored by the upstream server.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PasswordHash {
+    /// The digest, in the stored encoding for `hash_type`.
     pub hash: String,
+    /// The salt (or the salt pair for `sha1+bcrypt`) used to produce `hash`.
     pub salt: String,
+    /// Upstream algorithm name; decides how [`verify_password`] interprets the
+    /// other fields.
     pub hash_type: String,
 }
 
@@ -16,6 +22,12 @@ pub struct PasswordHash {
 pub const MIN_PASSWORD_LENGTH: usize = 6;
 
 /// Hash a password with bcrypt at the default cost.
+///
+/// # Errors
+///
+/// Returns [`CryptoError::InvalidPassword`] when the password is shorter than
+/// [`MIN_PASSWORD_LENGTH`], and [`CryptoError::PasswordHash`] when the bcrypt
+/// backend fails.
 pub fn hash_password(password: &str) -> Result<PasswordHash, CryptoError> {
     if password.chars().count() < MIN_PASSWORD_LENGTH {
         return Err(CryptoError::InvalidPassword);
@@ -44,7 +56,7 @@ pub fn verify_password(password: &str, stored: &PasswordHash) -> bool {
             let Some((_bcrypt_salt, original_salt)) = stored.salt.split_once('\t') else {
                 return false;
             };
-            let interim = sha1_hex(&format!("--{}--{}--", original_salt, password));
+            let interim = sha1_hex(&format!("--{original_salt}--{password}--"));
             bcrypt::verify(&interim, &stored.hash).unwrap_or(false)
         }
         "ec" | "sha1" | "plain" => constant_time_eq(

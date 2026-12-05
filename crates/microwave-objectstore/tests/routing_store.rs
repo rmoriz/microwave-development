@@ -36,11 +36,17 @@ impl Double {
     }
 
     fn calls(&self) -> Vec<String> {
-        self.calls.lock().unwrap().clone()
+        self.calls
+            .lock()
+            .expect("test double mutex poisoned")
+            .clone()
     }
 
     fn record(&self, operation: &str) {
-        self.calls.lock().unwrap().push(operation.to_string());
+        self.calls
+            .lock()
+            .expect("test double mutex poisoned")
+            .push(operation.to_string());
     }
 }
 
@@ -112,6 +118,11 @@ impl ObjectStore for Double {
     }
 }
 
+/// Erase a recording double to the store handle a snapshot holds.
+fn handle(double: Arc<Double>) -> Arc<dyn ObjectStore + Send + Sync> {
+    double
+}
+
 fn snapshot(
     default: Option<Arc<dyn ObjectStore + Send + Sync>>,
     health: Option<Arc<dyn ObjectStore + Send + Sync>>,
@@ -133,9 +144,12 @@ fn mapped_organization_uses_its_own_store() {
     let other = Double::new("other-bucket");
     let default = Double::new("default-bucket");
     let router = RoutingObjectStore::new(snapshot(
-        Some(default.clone()),
+        Some(handle(Arc::clone(&default))),
         None,
-        vec![("acme", mapped.clone()), ("other", other.clone())],
+        vec![
+            ("acme", handle(Arc::clone(&mapped))),
+            ("other", handle(Arc::clone(&other))),
+        ],
     ));
 
     router.put("acme", CHEF_BLOB, b"hello").unwrap();
@@ -156,8 +170,8 @@ fn mapped_organization_uses_its_own_store() {
             "presigned_url"
         ]
     );
-    assert!(other.calls().is_empty());
-    assert!(default.calls().is_empty());
+    assert_eq!(other.calls(), Vec::<String>::new());
+    assert_eq!(default.calls(), Vec::<String>::new());
 }
 
 #[test]
@@ -165,9 +179,9 @@ fn unmapped_organization_uses_the_default_store() {
     let mapped = Double::new("acme-bucket");
     let default = Double::new("default-bucket");
     let router = RoutingObjectStore::new(snapshot(
-        Some(default.clone()),
+        Some(handle(Arc::clone(&default))),
         None,
-        vec![("acme", mapped.clone())],
+        vec![("acme", handle(Arc::clone(&mapped)))],
     ));
 
     router.put("unknown", CHEF_BLOB, b"hello").unwrap();
@@ -188,7 +202,7 @@ fn unmapped_organization_uses_the_default_store() {
             "presigned_url"
         ]
     );
-    assert!(mapped.calls().is_empty());
+    assert_eq!(mapped.calls(), Vec::<String>::new());
 }
 
 #[test]
@@ -198,10 +212,14 @@ fn unmapped_organization_without_default_reports_no_org_bucket() {
     let _guard = LOG_TEST_LOCK.lock().unwrap();
     LOG_CAPTURE.lock().unwrap().clear();
     let mapped = Double::new("acme-bucket");
-    let router = RoutingObjectStore::new(snapshot(None, None, vec![("acme", mapped.clone())]));
+    let router = RoutingObjectStore::new(snapshot(
+        None,
+        None,
+        vec![("acme", handle(Arc::clone(&mapped)))],
+    ));
 
     for result in [
-        router.put("unknown", CHEF_BLOB, b"hello").map(|_| ()),
+        router.put("unknown", CHEF_BLOB, b"hello"),
         router.get("unknown", CHEF_BLOB).map(|_| ()),
         router.delete("unknown", CHEF_BLOB).map(|_| ()),
         router.metadata("unknown", CHEF_BLOB).map(|_| ()),
@@ -215,7 +233,7 @@ fn unmapped_organization_without_default_reports_no_org_bucket() {
         );
     }
     assert!(!router.exists("unknown", CHEF_BLOB));
-    assert!(mapped.calls().is_empty());
+    assert_eq!(mapped.calls(), Vec::<String>::new());
 }
 
 #[test]
@@ -224,23 +242,24 @@ fn health_check_uses_only_the_health_store() {
     let default = Double::new("default-bucket");
     let mapped = Double::new("acme-bucket");
     let router = RoutingObjectStore::new(snapshot(
-        Some(default.clone()),
-        Some(health.clone()),
-        vec![("acme", mapped.clone())],
+        Some(handle(Arc::clone(&default))),
+        Some(handle(Arc::clone(&health))),
+        vec![("acme", handle(Arc::clone(&mapped)))],
     ));
 
     router.health_check().unwrap();
     router.health_check().unwrap();
 
     assert_eq!(health.calls(), vec!["health_check", "health_check"]);
-    assert!(default.calls().is_empty());
-    assert!(mapped.calls().is_empty());
+    assert_eq!(default.calls(), Vec::<String>::new());
+    assert_eq!(mapped.calls(), Vec::<String>::new());
 }
 
 #[test]
 fn health_check_falls_back_to_the_default_store() {
     let default = Double::new("default-bucket");
-    let router = RoutingObjectStore::new(snapshot(Some(default.clone()), None, vec![]));
+    let router =
+        RoutingObjectStore::new(snapshot(Some(handle(Arc::clone(&default))), None, vec![]));
 
     router.health_check().unwrap();
     assert_eq!(default.calls(), vec!["health_check"]);
@@ -262,26 +281,29 @@ fn install_replaces_the_whole_snapshot() {
     let old = Double::new("old-bucket");
     let default = Double::new("default-bucket");
     let router = RoutingObjectStore::new(snapshot(
-        Some(default.clone()),
+        Some(handle(Arc::clone(&default))),
         None,
-        vec![("acme", old.clone()), ("gone", old.clone())],
+        vec![
+            ("acme", handle(Arc::clone(&old))),
+            ("gone", handle(Arc::clone(&old))),
+        ],
     ));
 
     let new = Double::new("new-bucket");
     router.install(snapshot(
-        Some(default.clone()),
+        Some(handle(Arc::clone(&default))),
         None,
-        vec![("acme", new.clone())],
+        vec![("acme", handle(Arc::clone(&new)))],
     ));
 
     router.put("acme", CHEF_BLOB, b"hello").unwrap();
     assert_eq!(new.calls(), vec!["put"]);
-    assert!(old.calls().is_empty());
+    assert_eq!(old.calls(), Vec::<String>::new());
 
     // The removed mapping falls back to the default store.
     router.put("gone", OTHER_BLOB, b"hello").unwrap();
     assert_eq!(default.calls(), vec!["put"]);
-    assert!(old.calls().is_empty());
+    assert_eq!(old.calls(), Vec::<String>::new());
 }
 
 #[test]
@@ -297,7 +319,7 @@ fn presigned_url_uses_the_mapped_bucket() {
     let mapped: Arc<dyn ObjectStore + Send + Sync> = Arc::new(S3ObjectStore::new(config).unwrap());
     let default = Double::new("default-bucket");
     let router = RoutingObjectStore::new(snapshot(
-        Some(default.clone()),
+        Some(handle(Arc::clone(&default))),
         None,
         vec![("acme", mapped)],
     ));
@@ -311,7 +333,7 @@ fn presigned_url_uses_the_mapped_bucket() {
         url.contains(&format!("/organization-acme/checksum-{CHEF_BLOB}?")),
         "unexpected URL: {url}"
     );
-    assert!(default.calls().is_empty());
+    assert_eq!(default.calls(), Vec::<String>::new());
 }
 
 static LOG_CAPTURE: Mutex<Vec<u8>> = Mutex::new(Vec::new());
@@ -322,7 +344,10 @@ struct LogWriter;
 
 impl std::io::Write for LogWriter {
     fn write(&mut self, buffer: &[u8]) -> std::io::Result<usize> {
-        LOG_CAPTURE.lock().unwrap().extend_from_slice(buffer);
+        LOG_CAPTURE
+            .lock()
+            .expect("log capture mutex poisoned")
+            .extend_from_slice(buffer);
         Ok(buffer.len())
     }
 
@@ -343,7 +368,8 @@ impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for LogWriter {
 static LOG_TEST_LOCK: Mutex<()> = Mutex::new(());
 
 fn captured_log() -> String {
-    String::from_utf8_lossy(&LOG_CAPTURE.lock().unwrap()).into_owned()
+    let captured = LOG_CAPTURE.lock().expect("log capture mutex poisoned");
+    String::from_utf8_lossy(&captured).into_owned()
 }
 
 fn init_log() {
@@ -363,7 +389,7 @@ fn a_failing_put_logs_organization_operation_and_bucket_without_the_key() {
     LOG_CAPTURE.lock().unwrap().clear();
 
     let failing = Double::failing("acme-bucket");
-    let router = RoutingObjectStore::new(snapshot(None, None, vec![("acme", failing.clone())]));
+    let router = RoutingObjectStore::new(snapshot(None, None, vec![("acme", failing)]));
     router.put("acme", CHEF_BLOB, b"hello").unwrap_err();
 
     let log = captured_log();

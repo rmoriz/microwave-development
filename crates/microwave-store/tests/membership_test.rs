@@ -1,4 +1,6 @@
-use microwave_store::{Org, SqliteStore, StoreError, User};
+//! Organization and group membership: adding, listing and removing members.
+
+use microwave_store::{Admin, Org, SqliteStore, StoreError, User};
 
 fn user(store: &SqliteStore, name: &str) -> User {
     store
@@ -8,9 +10,9 @@ fn user(store: &SqliteStore, name: &str) -> User {
             "bcrypt",
             "h",
             "s",
-            false,
+            Admin::No,
         )
-        .unwrap()
+        .expect("create test user")
 }
 
 struct Fixture {
@@ -21,15 +23,17 @@ struct Fixture {
 }
 
 fn fixture() -> Fixture {
-    let store = SqliteStore::open_in_memory().unwrap();
-    let org = store.create_org("acme", "Acme Corp").unwrap();
+    let store = SqliteStore::open_in_memory().expect("open in-memory store");
+    let org = store
+        .create_org("acme", "Acme Corp")
+        .expect("create acme org");
     let users_group = store
         .create_group_for_org(&org.id, "users")
-        .unwrap()
+        .expect("create users group")
         .authz_id;
     let admins_group = store
         .create_group_for_org(&org.id, "admins")
-        .unwrap()
+        .expect("create admins group")
         .authz_id;
     Fixture {
         store,
@@ -70,7 +74,7 @@ fn associates_and_dissociates_users_with_the_org_users_group() {
     let members = store
         .list_group_members(&fixture.org.id, &fixture.users_group)
         .unwrap();
-    assert!(members.users.is_empty());
+    assert_eq!(members.users, Vec::<std::string::String>::new());
     assert_eq!(members.groups, vec![alice.id.clone()]);
     assert_eq!(
         store
@@ -87,7 +91,10 @@ fn associates_and_dissociates_users_with_the_org_users_group() {
         .unwrap();
 
     assert!(!store.is_user_in_org(&fixture.org.id, &alice.id).unwrap());
-    assert!(store.list_org_users(&fixture.org.id).unwrap().is_empty());
+    assert_eq!(
+        store.list_org_users(&fixture.org.id).unwrap(),
+        Vec::<microwave_store::User>::new()
+    );
     assert!(!store
         .user_in_group(&fixture.users_group, &alice.authz_id)
         .unwrap());
@@ -95,12 +102,17 @@ fn associates_and_dissociates_users_with_the_org_users_group() {
         .find_group(&fixture.org.id, &alice.id)
         .unwrap()
         .is_none());
-    assert!(store
-        .list_group_members(&fixture.org.id, &fixture.users_group)
-        .unwrap()
-        .groups
-        .is_empty());
-    assert!(store.list_user_orgs(&alice.id).unwrap().is_empty());
+    assert_eq!(
+        store
+            .list_group_members(&fixture.org.id, &fixture.users_group)
+            .unwrap()
+            .groups,
+        Vec::<std::string::String>::new()
+    );
+    assert_eq!(
+        store.list_user_orgs(&alice.id).unwrap(),
+        Vec::<microwave_store::Org>::new()
+    );
 }
 
 #[test]
@@ -164,14 +176,14 @@ fn creates_lists_and_accepts_invitations() {
     assert!(store
         .user_in_group(&fixture.users_group, &bob.authz_id)
         .unwrap());
-    assert!(
+    assert_eq!(
         store
             .find_group(&fixture.org.id, &bob.id)
             .unwrap()
             .expect("invitee USAG exists")
             .authz_id
-            .len()
-            == 32
+            .len(),
+        32
     );
     assert_eq!(
         store

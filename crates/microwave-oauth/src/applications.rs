@@ -8,10 +8,11 @@ use axum::extract::{Path, Request, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
+use microwave_store::Confidential;
 use microwave_store::OAuthApplication;
 use serde_json::{json, Value};
 
-pub async fn new_application(
+pub(crate) async fn new_application(
     State(state): State<OAuthState>,
     headers: HeaderMap,
 ) -> Result<Response, OAuthError> {
@@ -39,7 +40,7 @@ pub async fn new_application(
     Ok(page_with_token("New application", &body, &csrf).into_response())
 }
 
-pub async fn list_applications(
+pub(crate) async fn list_applications(
     State(state): State<OAuthState>,
     headers: HeaderMap,
 ) -> Result<Response, OAuthError> {
@@ -53,19 +54,7 @@ pub async fn list_applications(
         return Ok(Json(Value::Array(list)).into_response());
     }
 
-    let rows = applications
-        .iter()
-        .map(|application| {
-            format!(
-                "<tr><td><a href=\"/id/oauth/applications/{id}\">{name}</a></td>\
-                 <td>{redirect_uri}</td><td>{uid}</td></tr>",
-                id = application.id,
-                name = escape_html(&application.name),
-                redirect_uri = escape_html(&application.redirect_uri),
-                uid = escape_html(&application.uid)
-            )
-        })
-        .collect::<String>();
+    let rows = applications.iter().map(application_row).collect::<String>();
     let body = format!(
         "<h1>Your Applications</h1>\
          <p><a href=\"/id/oauth/applications\">Refresh</a></p>\
@@ -81,7 +70,7 @@ pub async fn list_applications(
     Ok(page("Your Applications", &body).into_response())
 }
 
-pub async fn create_application(
+pub(crate) async fn create_application(
     State(state): State<OAuthState>,
     headers: HeaderMap,
     request: Request,
@@ -97,12 +86,16 @@ pub async fn create_application(
     let scopes = params.get("scopes").unwrap_or_default();
     let confidential = params
         .get("confidential")
-        .map(|value| value != "false" && value != "0")
-        .unwrap_or(true);
+        .is_none_or(|value| value != "false" && value != "0");
 
     let application = state
         .store
-        .create_oauth_application(&name, &redirect_uri, &scopes, confidential)
+        .create_oauth_application(
+            &name,
+            &redirect_uri,
+            &scopes,
+            Confidential::from(confidential),
+        )
         .await?;
 
     if params.is_json() || wants_json(&headers) {
@@ -114,7 +107,7 @@ pub async fn create_application(
     )))
 }
 
-pub async fn get_application(
+pub(crate) async fn get_application(
     State(state): State<OAuthState>,
     Path(id): Path<i64>,
     headers: HeaderMap,
@@ -153,7 +146,7 @@ pub async fn get_application(
     Ok(page("Application", &body).into_response())
 }
 
-pub async fn update_application(
+pub(crate) async fn update_application(
     State(state): State<OAuthState>,
     Path(id): Path<i64>,
     headers: HeaderMap,
@@ -180,7 +173,7 @@ pub async fn update_application(
     Ok(redirect(&format!("/id/oauth/applications/{id}")))
 }
 
-pub async fn delete_application(
+pub(crate) async fn delete_application(
     State(state): State<OAuthState>,
     Path(id): Path<i64>,
     headers: HeaderMap,
@@ -191,6 +184,18 @@ pub async fn delete_application(
         return Ok(Json(json!({})).into_response());
     }
     Ok(redirect("/id/oauth/applications"))
+}
+
+/// One table row of the application list, with every value HTML-escaped.
+fn application_row(application: &OAuthApplication) -> String {
+    format!(
+        "<tr><td><a href=\"/id/oauth/applications/{id}\">{name}</a></td>\
+         <td>{redirect_uri}</td><td>{uid}</td></tr>",
+        id = application.id,
+        name = escape_html(&application.name),
+        redirect_uri = escape_html(&application.redirect_uri),
+        uid = escape_html(&application.uid)
+    )
 }
 
 fn application_json(application: &OAuthApplication) -> Value {

@@ -1,7 +1,12 @@
+//! OAuth application, access grant and access token lifecycle.
+
+use microwave_store::Admin;
+use microwave_store::Confidential;
+use microwave_store::RefreshToken;
 use microwave_store::SqliteStore;
 
 fn store_with_user_and_application() -> (SqliteStore, String, i64) {
-    let store = SqliteStore::open_in_memory().unwrap();
+    let store = SqliteStore::open_in_memory().expect("open in-memory store");
     let user = store
         .create_user(
             "alice",
@@ -9,17 +14,17 @@ fn store_with_user_and_application() -> (SqliteStore, String, i64) {
             "bcrypt",
             "hash",
             "salt",
-            false,
+            Admin::No,
         )
-        .unwrap();
+        .expect("create alice");
     let application = store
         .create_oauth_application(
             "Chef Supermarket",
             "https://supermarket.example/auth/chef/callback",
             "read",
-            true,
+            Confidential::Yes,
         )
-        .unwrap();
+        .expect("create the supermarket application");
     (store, user.id, application.id)
 }
 
@@ -31,13 +36,13 @@ fn creates_lists_updates_and_deletes_oauth_applications() {
             "Chef Supermarket",
             "https://supermarket.example/auth/chef/callback",
             "read",
-            true,
+            Confidential::Yes,
         )
         .unwrap();
 
     assert_eq!(application.name, "Chef Supermarket");
-    assert!(!application.uid.is_empty());
-    assert!(!application.secret.is_empty());
+    assert_ne!(application.uid, "");
+    assert_ne!(application.secret, "");
     assert!(application.confidential);
 
     assert_eq!(
@@ -113,7 +118,13 @@ fn issues_access_and_refresh_tokens() {
     let (store, user_id, application_id) = store_with_user_and_application();
 
     let token = store
-        .create_oauth_access_token(&user_id, application_id, "read", Some(7200), true)
+        .create_oauth_access_token(
+            &user_id,
+            application_id,
+            "read",
+            Some(7200),
+            RefreshToken::Include,
+        )
         .unwrap();
     assert_eq!(token.resource_owner_id.as_deref(), Some(user_id.as_str()));
     assert_eq!(token.application_id, Some(application_id));
@@ -121,7 +132,7 @@ fn issues_access_and_refresh_tokens() {
     assert_eq!(token.scopes, "read");
     assert!(token.revoked_at.is_none());
     let refresh_token = token.refresh_token.clone().unwrap();
-    assert!(!refresh_token.is_empty());
+    assert_ne!(refresh_token, "");
 
     assert_eq!(
         store
@@ -152,14 +163,26 @@ fn issues_access_and_refresh_tokens() {
         .is_none());
 
     let second = store
-        .create_oauth_access_token(&user_id, application_id, "read", Some(7200), false)
+        .create_oauth_access_token(
+            &user_id,
+            application_id,
+            "read",
+            Some(7200),
+            RefreshToken::Omit,
+        )
         .unwrap();
     assert!(second.refresh_token.is_none());
 
     let third = store
-        .create_oauth_access_token(&user_id, application_id, "read", Some(7200), true)
+        .create_oauth_access_token(
+            &user_id,
+            application_id,
+            "read",
+            Some(7200),
+            RefreshToken::Include,
+        )
         .unwrap();
-    let third_refresh = third.refresh_token.clone().unwrap();
+    let third_refresh = third.refresh_token.unwrap();
     store
         .revoke_oauth_access_token_by_refresh(&third_refresh)
         .unwrap();
@@ -184,7 +207,13 @@ fn deleting_an_application_removes_its_tokens_and_grants() {
         )
         .unwrap();
     let token = store
-        .create_oauth_access_token(&user_id, application_id, "read", Some(7200), true)
+        .create_oauth_access_token(
+            &user_id,
+            application_id,
+            "read",
+            Some(7200),
+            RefreshToken::Include,
+        )
         .unwrap();
 
     store.delete_oauth_application(application_id).unwrap();
@@ -203,7 +232,7 @@ fn deleting_an_application_removes_its_tokens_and_grants() {
 fn stores_and_deletes_id_sessions() {
     let store = SqliteStore::open_in_memory().unwrap();
     let token = store.create_id_session("alice").unwrap();
-    assert!(!token.is_empty());
+    assert_ne!(token, "");
     assert_eq!(
         store.find_id_session(&token).unwrap().as_deref(),
         Some("alice")
@@ -259,13 +288,13 @@ fn rejects_a_redirect_uri_that_is_not_an_absolute_http_url() {
     ] {
         assert!(
             store
-                .create_oauth_application("app", uri, "read", true)
+                .create_oauth_application("app", uri, "read", Confidential::Yes)
                 .is_err(),
             "{uri:?} should be rejected"
         );
     }
     assert!(store
-        .create_oauth_application("app", "https://example.test/cb", "read", true)
+        .create_oauth_application("app", "https://example.test/cb", "read", Confidential::Yes)
         .is_ok());
 }
 

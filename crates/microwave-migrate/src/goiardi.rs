@@ -91,18 +91,31 @@ impl GoiardiOptions {
 /// Counts and warnings from one goiardi crawl.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct GoiardiSummary {
+    /// Users imported from the source.
     pub users: usize,
+    /// Clients imported from the source.
     pub clients: usize,
+    /// Nodes imported from the source.
     pub nodes: usize,
+    /// Roles imported from the source.
     pub roles: usize,
+    /// Environments imported from the source, `_default` included.
     pub environments: usize,
+    /// Data bags imported from the source.
     pub data_bags: usize,
+    /// Data bag items imported from the source.
     pub data_bag_items: usize,
+    /// Cookbooks imported from the source.
     pub cookbooks: usize,
+    /// Cookbook versions imported from the source.
     pub cookbook_versions: usize,
+    /// Cookbook file checksums referenced by the imported versions.
     pub checksums: usize,
+    /// Blobs newly written to the local object store.
     pub blobs_downloaded: usize,
+    /// Blobs that already existed and were not requested again.
     pub blobs_skipped: usize,
+    /// Non-fatal skips, one human-readable line each.
     pub warnings: Vec<String>,
 }
 
@@ -116,6 +129,22 @@ pub struct GoiardiSummary {
 /// snapshot is returned either way, but a
 /// dry run leaves the output path untouched, copies no blobs and skips the
 /// blob half of the validation.
+///
+/// # Errors
+///
+/// Returns [`MigrateError::Config`] for an invalid organization name or TLS
+/// setting, [`MigrateError::Read`] when the signing key cannot be read, the
+/// API/transport variants when a request fails, [`MigrateError::Validation`]
+/// when the crawled snapshot would import half-broken, and
+/// [`MigrateError::Write`] when the snapshot cannot be written.
+#[expect(
+    clippy::print_stdout,
+    reason = "the snapshot path on stdout is this command's machine-readable output"
+)]
+#[expect(
+    clippy::print_stderr,
+    reason = "the crawl summary and dry-run notice are this command's operator output"
+)]
 pub fn crawl_from_goiardi(
     options: &GoiardiOptions,
 ) -> Result<(Snapshot, GoiardiSummary), MigrateError> {
@@ -181,6 +210,10 @@ pub fn crawl_from_goiardi(
 }
 
 /// Crawl a goiardi server, write the snapshot, and return the summary.
+///
+/// # Errors
+///
+/// Returns the same variants as [`crawl_from_goiardi`].
 pub fn from_goiardi_with_options(options: &GoiardiOptions) -> Result<GoiardiSummary, MigrateError> {
     crawl_from_goiardi(options).map(|(_, summary)| summary)
 }
@@ -190,6 +223,10 @@ pub fn from_goiardi_with_options(options: &GoiardiOptions) -> Result<GoiardiSumm
 /// The counts are diagnostics; the snapshot path alone goes to stdout so a
 /// caller can capture it. The blob counters close the table later, once the
 /// copy ran, so an aborted crawl still shows everything up to that point.
+#[expect(
+    clippy::print_stderr,
+    reason = "the crawl summary is this command's operator output"
+)]
 fn print_summary(summary: &GoiardiSummary) {
     eprintln!("goiardi crawl summary:");
     for (label, count) in [
@@ -212,6 +249,10 @@ fn print_summary(summary: &GoiardiSummary) {
 }
 
 /// Close the summary table with the blob counters of the finished copy.
+#[expect(
+    clippy::print_stderr,
+    reason = "the blob counters are part of the crawl summary's operator output"
+)]
 fn print_blob_counts(summary: &GoiardiSummary) {
     eprintln!("  blobs downloaded: {}", summary.blobs_downloaded);
     eprintln!("  blobs skipped: {}", summary.blobs_skipped);
@@ -222,6 +263,11 @@ fn print_blob_counts(summary: &GoiardiSummary) {
 /// Every `object` authz entity needs at least one actor or group ACL row. When
 /// a bookshelf directory is passed — a real run that copied blobs, never a dry
 /// run — every checksum row also needs its blob under that directory.
+///
+/// # Errors
+///
+/// Returns [`MigrateError::Validation`] listing every unguarded object and
+/// every missing blob; the first failed check wins.
 pub fn validate_snapshot(
     snapshot: &Snapshot,
     bookshelf_dir: Option<&Path>,
@@ -323,7 +369,10 @@ fn cookbook_of_checksum(snapshot: &Snapshot, checksum: &str) -> Option<String> {
 /// The layout is shared by every crawl step: identity first, then objects,
 /// cookbooks, and policy synthesis. That is why some fields are only filled or
 /// read by steps that land in later commits.
-#[allow(dead_code)]
+#[expect(
+    missing_debug_implementations,
+    reason = "Crawler holds the Fetcher, which owns the request-signing private key; deriving Debug would make the key printable"
+)]
 pub struct Crawler {
     pub(crate) fetcher: Fetcher,
     /// The single target organization every object is mapped into.
@@ -562,7 +611,6 @@ impl Crawler {
 
             let items_path = entry
                 .url
-                .clone()
                 .unwrap_or_else(|| format!("/data/{}", encode_segment(&name)));
             let items = self.fetcher.get_collection(&items_path)?;
             for item in items {
@@ -760,9 +808,7 @@ impl Crawler {
                 checksum: checksum.to_string(),
             });
         if self.bookshelf.is_some() {
-            let reference = url
-                .map(str::to_string)
-                .unwrap_or_else(|| format!("/file_store/{checksum}"));
+            let reference = url.map_or_else(|| format!("/file_store/{checksum}"), str::to_string);
             self.pending_blobs
                 .entry((org.id.clone(), checksum.to_string()))
                 .or_insert(reference);
@@ -835,7 +881,7 @@ impl Crawler {
     fn crawl_users(&mut self, org_id: &str) -> Result<(), MigrateError> {
         let entries = self.fetcher.get_collection("/users")?;
         for entry in entries {
-            let Some(value) = self.entry_value(&entry.url, &entry.value)? else {
+            let Some(value) = self.entry_value(entry.url.as_deref(), &entry.value)? else {
                 continue;
             };
 
@@ -881,7 +927,7 @@ impl Crawler {
     fn crawl_clients(&mut self, org_id: &str) -> Result<(), MigrateError> {
         let entries = self.fetcher.get_collection("/clients")?;
         for entry in entries {
-            let Some(value) = self.entry_value(&entry.url, &entry.value)? else {
+            let Some(value) = self.entry_value(entry.url.as_deref(), &entry.value)? else {
                 continue;
             };
 
@@ -1015,7 +1061,7 @@ impl Crawler {
             &client_authz,
             &object_authz,
             &self.generated_at,
-            self.client_data_bag_writes,
+            ClientDataBagWrites::from(self.client_data_bag_writes),
         );
         // The policy appends the `_default` environment the source crawl skips,
         // so the reported count has to come from the snapshot.
@@ -1032,7 +1078,7 @@ impl Crawler {
     /// embedded object is used as-is, and a 404 skips the entry.
     fn entry_value(
         &self,
-        url: &Option<String>,
+        url: Option<&str>,
         embedded: &Value,
     ) -> Result<Option<Value>, MigrateError> {
         if let Some(url) = url {
@@ -1079,6 +1125,33 @@ impl Crawler {
 /// from a created one.
 const DEFAULT_ENVIRONMENT_BODY: &str = r#"{"name":"_default","description":"The default Chef environment","json_class":"Chef::Environment","chef_type":"environment","cookbook_versions":{},"default_attributes":{},"override_attributes":{}}"#;
 
+/// Whether imported clients may write data bags and their items.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ClientDataBagWrites {
+    /// Grant the `clients` group write access, matching a stock goiardi policy.
+    Allowed,
+    /// Leave data-bag writes to admins only.
+    Denied,
+}
+
+impl From<bool> for ClientDataBagWrites {
+    fn from(allowed: bool) -> Self {
+        if allowed {
+            Self::Allowed
+        } else {
+            Self::Denied
+        }
+    }
+}
+
+impl ClientDataBagWrites {
+    /// Whether clients are granted write access.
+    fn allowed(self) -> bool {
+        matches!(self, Self::Allowed)
+    }
+}
+
 /// Write the default organization policy into a snapshot.
 ///
 /// goiardi has no organizations, groups or ACL endpoints, so the importer maps
@@ -1094,7 +1167,7 @@ pub fn apply_default_policy(
     client_authz: &[(String, bool)],
     object_authz: &[(String, String)],
     generated_at: &str,
-    client_data_bag_writes: bool,
+    client_data_bag_writes: ClientDataBagWrites,
 ) {
     // The source user is literally `admin`; fall back to its synthetic id when
     // the source did not export one.
@@ -1102,10 +1175,76 @@ pub fn apply_default_policy(
         .users
         .iter()
         .find(|user| user.authz_id == admin_authz)
-        .map(|user| user.id.clone())
-        .unwrap_or_else(|| synthetic_id("user:admin"));
+        .map_or_else(|| synthetic_id("user:admin"), |user| user.id.clone());
     ensure_entity(data, admin_authz, "actor", None, generated_at);
 
+    let DefaultPolicyIds {
+        containers,
+        groups,
+        read_access,
+        server_admins,
+    } = push_policy_skeleton(data, org, generated_at);
+
+    grant_user_acls(data, &server_admins);
+
+    let admins = group_authz(&groups, "admins");
+    let users = group_authz(&groups, "users");
+    let clients = group_authz(&groups, "clients");
+
+    if !data
+        .org_user_associations
+        .iter()
+        .any(|row| row.org_id == org.id && row.user_id == admin_user_id)
+    {
+        data.org_user_associations.push(OrgUserAssociationRow {
+            org_id: org.id.clone(),
+            user_id: admin_user_id,
+            last_updated_by: "admin".to_string(),
+            created_at: generated_at.to_string(),
+            updated_at: generated_at.to_string(),
+        });
+    }
+    // `associate_user_org` also lets the read-access group read the user.
+    push_acl_group(data, admin_authz, "read", &read_access);
+
+    add_group_member(data, admins, admin_authz);
+    add_group_member(data, users, admin_authz);
+    for (client, _) in client_authz {
+        add_group_member(data, clients, client);
+    }
+    add_group_child(data, &read_access, admins);
+    add_group_child(data, &read_access, users);
+    add_group_child(data, group_authz(&groups, "public_key_read_access"), users);
+    add_group_child(
+        data,
+        group_authz(&groups, "public_key_read_access"),
+        clients,
+    );
+
+    grant_creator_acls(data, org, &containers, &groups, &read_access, admin_authz);
+    push_default_environment(data, org, generated_at, &groups, admin_authz);
+    grant_imported_object_acls(data, org, object_authz, generated_at, admin_authz);
+    grant_client_node_ownership(data);
+    if client_data_bag_writes.allowed() {
+        grant_client_data_bag_writes(data, object_authz, client_authz);
+    }
+    grant_client_self_service(data, org, client_authz, generated_at, admin_authz);
+}
+
+/// Container and group ids the synthesized policy needs after the skeleton.
+struct DefaultPolicyIds {
+    containers: Vec<(&'static str, String)>,
+    groups: Vec<(&'static str, String)>,
+    read_access: String,
+    server_admins: String,
+}
+
+/// Synthesize the default containers, groups, and global ACL targets.
+fn push_policy_skeleton(
+    data: &mut StoreSnapshot,
+    org: &OrgRow,
+    generated_at: &str,
+) -> DefaultPolicyIds {
     let mut containers = Vec::with_capacity(DEFAULT_CONTAINERS.len());
     for name in DEFAULT_CONTAINERS {
         let authz_id = synthetic_id(&format!("authz:container:{}:{name}", org.name));
@@ -1151,6 +1290,16 @@ pub fn apply_default_policy(
     push_global_container(data, "users", generated_at, Some(&server_admins));
     push_global_container(data, "organizations", generated_at, None);
 
+    DefaultPolicyIds {
+        containers,
+        groups,
+        read_access,
+        server_admins,
+    }
+}
+
+/// Give every user ALL on itself and `server-admins` the four write ACEs.
+fn grant_user_acls(data: &mut StoreSnapshot, server_admins: &str) {
     // `create_user` gives every user ALL on itself and hands `server-admins`
     // create/read/update/delete on it; admins also join that group.
     let users_acls: Vec<(String, bool)> = data
@@ -1169,55 +1318,37 @@ pub fn apply_default_policy(
                 Permission::Update,
                 Permission::Delete,
             ],
-            &server_admins,
+            server_admins,
         );
         if admin {
-            add_group_member(data, &server_admins, &authz_id);
+            add_group_member(data, server_admins, &authz_id);
         }
     }
+}
 
-    let admins = group_authz(&groups, "admins");
-    let users = group_authz(&groups, "users");
-    let clients = group_authz(&groups, "clients");
-    let public_key_read_access = group_authz(&groups, "public_key_read_access");
-
-    if !data
-        .org_user_associations
-        .iter()
-        .any(|row| row.org_id == org.id && row.user_id == admin_user_id)
-    {
-        data.org_user_associations.push(OrgUserAssociationRow {
-            org_id: org.id.clone(),
-            user_id: admin_user_id,
-            last_updated_by: "admin".to_string(),
-            created_at: generated_at.to_string(),
-            updated_at: generated_at.to_string(),
-        });
-    }
-    // `associate_user_org` also lets the read-access group read the user.
-    push_acl_group(data, admin_authz, "read", &read_access);
-
-    add_group_member(data, admins, admin_authz);
-    add_group_member(data, users, admin_authz);
-    for (client, _) in client_authz {
-        add_group_member(data, clients, client);
-    }
-    add_group_child(data, &read_access, admins);
-    add_group_child(data, &read_access, users);
-    add_group_child(data, public_key_read_access, users);
-    add_group_child(data, public_key_read_access, clients);
+/// Grant the creator and admins every permission on the synthesized policy.
+fn grant_creator_acls(
+    data: &mut StoreSnapshot,
+    org: &OrgRow,
+    containers: &[(&'static str, String)],
+    groups: &[(&'static str, String)],
+    read_access: &str,
+    admin_authz: &str,
+) {
+    let admins = group_authz(groups, "admins");
+    let public_key_read_access = group_authz(groups, "public_key_read_access");
 
     // The creator gets every permission on every object created by the policy.
-    for (_, container) in &containers {
+    for (_, container) in containers {
         grant_actor_all(data, container, admin_authz);
         grant_group_all(data, container, admins);
     }
-    for (_, group) in &groups {
+    for (_, group) in groups {
         grant_actor_all(data, group, admin_authz);
     }
-    grant_actor_all(data, &read_access, admin_authz);
+    grant_actor_all(data, read_access, admin_authz);
     for name in ["admins", "clients", "users"] {
-        grant_group_all(data, group_authz(&groups, name), admins);
+        grant_group_all(data, group_authz(groups, name), admins);
     }
     grant_group(
         data,
@@ -1228,6 +1359,17 @@ pub fn apply_default_policy(
     grant_actor_all(data, &org.authz_id, admin_authz);
     grant_group_all(data, &org.authz_id, admins);
 
+    grant_member_container_acls(data, org, containers, groups, admin_authz);
+}
+
+/// Grant the `users` and `clients` groups their container capabilities.
+fn grant_member_container_acls(
+    data: &mut StoreSnapshot,
+    org: &OrgRow,
+    containers: &[(&'static str, String)],
+    groups: &[(&'static str, String)],
+    admin_authz: &str,
+) {
     // Normal users can manage cookbooks, data, nodes, roles, environments and
     // policies.
     const USERS_MANAGE: [&str; 8] = [
@@ -1240,10 +1382,14 @@ pub fn apply_default_policy(
         "policy_groups",
         "cookbook_artifacts",
     ];
+
+    let users = group_authz(groups, "users");
+    let clients = group_authz(groups, "clients");
+
     for name in USERS_MANAGE {
         grant_group(
             data,
-            container_authz(&containers, name),
+            container_authz(containers, name),
             &[
                 Permission::Create,
                 Permission::Read,
@@ -1255,20 +1401,20 @@ pub fn apply_default_policy(
     }
     grant_group(
         data,
-        container_authz(&containers, "clients"),
+        container_authz(containers, "clients"),
         &[Permission::Read, Permission::Delete],
         users,
     );
     grant_group(
         data,
-        container_authz(&containers, "sandboxes"),
+        container_authz(containers, "sandboxes"),
         &[Permission::Create],
         users,
     );
     for name in ["groups", "containers"] {
         grant_group(
             data,
-            container_authz(&containers, name),
+            container_authz(containers, name),
             &[Permission::Read],
             users,
         );
@@ -1280,13 +1426,13 @@ pub fn apply_default_policy(
     // the bag write ACEs are per object and follow below.
     grant_group(
         data,
-        container_authz(&containers, "nodes"),
+        container_authz(containers, "nodes"),
         &[Permission::Read, Permission::Create],
         clients,
     );
     grant_group(
         data,
-        container_authz(&containers, "data"),
+        container_authz(containers, "data"),
         &[Permission::Read],
         clients,
     );
@@ -1300,14 +1446,14 @@ pub fn apply_default_policy(
     ] {
         grant_group(
             data,
-            container_authz(&containers, name),
+            container_authz(containers, name),
             &[Permission::Read],
             clients,
         );
     }
 
     // Billing admins can read and update the billing-admins group.
-    let billing_admins = group_authz(&groups, "billing-admins");
+    let billing_admins = group_authz(groups, "billing-admins");
     grant_actor(
         data,
         billing_admins,
@@ -1320,7 +1466,19 @@ pub fn apply_default_policy(
         &[Permission::Read, Permission::Update],
         billing_admins,
     );
+}
 
+/// Create the default environment after every container ACL is in place.
+fn push_default_environment(
+    data: &mut StoreSnapshot,
+    org: &OrgRow,
+    generated_at: &str,
+    groups: &[(&'static str, String)],
+    admin_authz: &str,
+) {
+    let admins = group_authz(groups, "admins");
+    let users = group_authz(groups, "users");
+    let clients = group_authz(groups, "clients");
     // Create the default environment only after every container ACL is in
     // place: object ACLs are copied from their container, and creating it
     // earlier would leave clients without the read grant they need.
@@ -1356,13 +1514,25 @@ pub fn apply_default_policy(
         users,
     );
     grant_group(data, &environment_authz, &[Permission::Read], clients);
+}
 
+/// Give every imported object its container ACL.
+fn grant_imported_object_acls(
+    data: &mut StoreSnapshot,
+    org: &OrgRow,
+    object_authz: &[(String, String)],
+    generated_at: &str,
+    admin_authz: &str,
+) {
     // Every imported object inherits its container ACL plus the creator grant.
     for (container, target) in object_authz {
         ensure_entity(data, target, "object", Some(&org.id), generated_at);
         copy_container_acl(data, container, target, admin_authz);
     }
+}
 
+/// Replay the creator grant a client holds on the node it owns.
+fn grant_client_node_ownership(data: &mut StoreSnapshot) {
     // A node created by a client holds a creator grant for it, which is how the
     // client saves the node at the end of every converge. The crawl creates all
     // nodes as the admin, so replay that grant for imported nodes whose name
@@ -1381,32 +1551,46 @@ pub fn apply_default_policy(
     for (node, client) in own_nodes {
         grant_actor_all(data, &node, &client);
     }
+}
 
+/// Grant every client write access to imported data bags.
+fn grant_client_data_bag_writes(
+    data: &mut StoreSnapshot,
+    object_authz: &[(String, String)],
+    client_authz: &[(String, bool)],
+) {
     // Cookbooks save certificates into a bag during a converge
     // (`acme_persistence`). The source server let them, so every client gets
     // create/update/delete on every imported bag. Granting it per bag object
     // instead of on the `data` container keeps that container's ACL, and with
     // it the rendered ACL bodies, at the upstream shape.
-    if client_data_bag_writes {
-        let mut bags: Vec<String> = object_authz
-            .iter()
-            .filter(|(container, _)| container == "data")
-            .map(|(_, target)| target.clone())
-            .collect();
-        bags.sort_unstable();
-        let mut clients: Vec<&str> = client_authz
-            .iter()
-            .map(|(authz_id, _)| authz_id.as_str())
-            .collect();
-        clients.sort_unstable();
-        let bag_writes = [Permission::Create, Permission::Update, Permission::Delete];
-        for bag in bags {
-            for client in &clients {
-                grant_actor(data, &bag, &bag_writes, client);
-            }
+    let mut bags: Vec<String> = object_authz
+        .iter()
+        .filter(|(container, _)| container == "data")
+        .map(|(_, target)| target.clone())
+        .collect();
+    bags.sort_unstable();
+    let mut clients: Vec<&str> = client_authz
+        .iter()
+        .map(|(authz_id, _)| authz_id.as_str())
+        .collect();
+    clients.sort_unstable();
+    let bag_writes = [Permission::Create, Permission::Update, Permission::Delete];
+    for bag in bags {
+        for client in &clients {
+            grant_actor(data, &bag, &bag_writes, client);
         }
     }
+}
 
+/// Give imported clients their container ACL and non-validator self-service.
+fn grant_client_self_service(
+    data: &mut StoreSnapshot,
+    org: &OrgRow,
+    client_authz: &[(String, bool)],
+    generated_at: &str,
+    admin_authz: &str,
+) {
     // A client is an object of the `clients` container and inherits its ACL.
     // Non-validator clients may also manage themselves; validators have no
     // self-service grants, matching `create_client_with_acl`.
@@ -1425,8 +1609,10 @@ fn copy_container_acl(data: &mut StoreSnapshot, container: &str, target: &str, c
         .containers
         .iter()
         .find(|row| row.name == container)
-        .map(|row| row.authz_id.clone())
-        .unwrap_or_else(|| panic!("default container {container}"));
+        .map_or_else(
+            || panic!("default container {container}"),
+            |row| row.authz_id.clone(),
+        );
     let actors: Vec<(String, String)> = data
         .authz_acl_actor
         .iter()

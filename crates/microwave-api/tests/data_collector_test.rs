@@ -1,3 +1,6 @@
+//! Data collector ingestion: local storage, forwarding, and the timeout and
+//! validation behaviour of both modes.
+
 mod support;
 
 use axum::body::{to_bytes, Body};
@@ -50,7 +53,8 @@ async fn mock_handler(
         tokio::time::sleep(state.delay).await;
     }
     let mut response = Response::new(Body::from(state.body.clone()));
-    *response.status_mut() = StatusCode::from_u16(state.status).unwrap();
+    *response.status_mut() =
+        StatusCode::from_u16(state.status).expect("mock status is a valid code");
     response.headers_mut().insert(
         header::CONTENT_TYPE,
         HeaderValue::from_static("application/json"),
@@ -63,18 +67,24 @@ async fn start_mock(
     body: &str,
     delay: Duration,
 ) -> (String, Arc<Mutex<Vec<CapturedRequest>>>) {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("ephemeral port binds");
+    let address = listener
+        .local_addr()
+        .expect("bound listener has an address");
     let captured = Arc::new(Mutex::new(Vec::new()));
     let state = MockState {
         status,
         body: body.to_string(),
         delay,
-        captured: captured.clone(),
+        captured: Arc::clone(&captured),
     };
     let app = Router::new().fallback(mock_handler).with_state(state);
     tokio::spawn(async move {
-        axum::serve(listener, app).await.unwrap();
+        axum::serve(listener, app)
+            .await
+            .expect("mock collector keeps serving");
     });
     (format!("http://{address}/data-collector/v0/"), captured)
 }
@@ -83,10 +93,14 @@ async fn start_mock(
 /// exercises the response-body read timeout rather than the connect/headers
 /// timeout covered by `start_mock`.
 async fn start_slow_body_upstream(stall: Duration) -> String {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("ephemeral port binds");
+    let address = listener
+        .local_addr()
+        .expect("bound listener has an address");
     tokio::spawn(async move {
-        let (stream, _) = listener.accept().await.unwrap();
+        let (stream, _) = listener.accept().await.expect("one client connects");
         read_request_headers(&stream).await;
         write_all(
             &stream,
@@ -151,7 +165,7 @@ fn token_request(path: &str, token: &str, body: &'static [u8]) -> Request<Body> 
         .header("x-data-collector-token", token)
         .header("x-data-collector-auth", "version=1.0")
         .body(Body::from(body))
-        .unwrap()
+        .expect("request body is valid")
 }
 
 fn signed_post(path: &str, body: &'static [u8]) -> Request<Body> {
@@ -167,7 +181,7 @@ fn signed_post(path: &str, body: &'static [u8]) -> Request<Body> {
 async fn body_bytes(response: Response) -> Vec<u8> {
     to_bytes(response.into_body(), usize::MAX)
         .await
-        .unwrap()
+        .expect("response body collects")
         .to_vec()
 }
 
@@ -185,7 +199,7 @@ fn token_request_owned(path: &str, token: &str, body: Vec<u8>) -> Request<Body> 
         .header("x-data-collector-token", token)
         .header("x-data-collector-auth", "version=1.0")
         .body(Body::from(body))
-        .unwrap()
+        .expect("request body is valid")
 }
 
 fn converge_body(run_id: &str, start_time: &str) -> Vec<u8> {
@@ -216,7 +230,7 @@ async fn runs(
             },
         )
         .await
-        .unwrap()
+        .expect("node runs are listed")
 }
 
 #[tokio::test]
@@ -345,7 +359,7 @@ async fn invalid_token_without_a_signature_is_rejected_without_forwarding() {
         .oneshot(token_request(
             "/organizations/acme/data-collector",
             "wrong-token",
-            br#"{}"#,
+            br"{}",
         ))
         .await
         .unwrap();
@@ -367,7 +381,7 @@ async fn upstream_error_status_and_body_are_preserved() {
         .oneshot(token_request(
             "/organizations/acme/data-collector",
             "server-token",
-            br#"{}"#,
+            br"{}",
         ))
         .await
         .unwrap();
@@ -388,7 +402,7 @@ async fn timeout_returns_gateway_timeout() {
         .oneshot(token_request(
             "/organizations/acme/data-collector",
             "server-token",
-            br#"{}"#,
+            br"{}",
         ))
         .await
         .unwrap();
@@ -405,7 +419,7 @@ async fn slow_response_body_returns_gateway_timeout() {
         .oneshot(token_request(
             "/organizations/acme/data-collector",
             "server-token",
-            br#"{}"#,
+            br"{}",
         ))
         .await
         .unwrap();
@@ -427,7 +441,7 @@ async fn oversized_upstream_response_returns_bad_gateway() {
         .oneshot(token_request(
             "/organizations/acme/data-collector",
             "server-token",
-            br#"{}"#,
+            br"{}",
         ))
         .await
         .unwrap();
@@ -448,7 +462,7 @@ async fn token_request_is_forwarded_without_an_org_lookup() {
         .oneshot(token_request(
             "/organizations/missing/data-collector",
             "server-token",
-            br#"{}"#,
+            br"{}",
         ))
         .await
         .unwrap();
@@ -510,7 +524,7 @@ async fn token_config_is_optional_for_signed_requests() {
         .oneshot(token_request(
             "/organizations/acme/data-collector",
             "anything",
-            br#"{}"#,
+            br"{}",
         ))
         .await
         .unwrap();
@@ -566,7 +580,7 @@ async fn config_serializes_data_collector_and_telemetry_defaults() {
 async fn local_storage_stores_without_forwarding() {
     let state = support::state_with_config(local_config(Some("server-token"), 50));
     let org = support::add_org(&state, "acme").await;
-    let store = state.store.clone();
+    let store = Arc::clone(&state.store);
     let app = support::app(state);
 
     let response = app
@@ -593,7 +607,7 @@ async fn local_with_root_url_does_not_forward() {
     config.data_collector.root_url = Some(root_url);
     let state = support::state_with_config(config);
     let org = support::add_org(&state, "acme").await;
-    let store = state.store.clone();
+    let store = Arc::clone(&state.store);
     let app = support::app(state);
 
     let response = app
@@ -616,7 +630,7 @@ async fn both_stores_and_forwards() {
     config.data_collector.store = DataCollectorStore::Both;
     let state = support::state_with_config(config);
     let org = support::add_org(&state, "acme").await;
-    let store = state.store.clone();
+    let store = Arc::clone(&state.store);
     let app = support::app(state);
 
     let response = app
@@ -639,7 +653,7 @@ async fn both_keeps_the_row_when_forwarding_fails() {
     config.data_collector.store = DataCollectorStore::Both;
     let state = support::state_with_config(config);
     let org = support::add_org(&state, "acme").await;
-    let store = state.store.clone();
+    let store = Arc::clone(&state.store);
     let app = support::app(state);
 
     let response = app
@@ -675,7 +689,7 @@ async fn local_storage_rejects_unknown_organizations() {
 async fn local_storage_ignores_run_start_and_action_messages() {
     let state = support::state_with_config(local_config(Some("server-token"), 50));
     let org = support::add_org(&state, "acme").await;
-    let store = state.store.clone();
+    let store = Arc::clone(&state.store);
     let app = support::app(state);
 
     for body in [
@@ -693,14 +707,17 @@ async fn local_storage_ignores_run_start_and_action_messages() {
             .unwrap();
         assert_eq!(response.status(), StatusCode::OK);
     }
-    assert!(runs(&store, &org.id).await.is_empty());
+    assert!(
+        runs(&store, &org.id).await.is_empty(),
+        "run_start and action messages must not store a node run"
+    );
 }
 
 #[tokio::test]
 async fn local_storage_rejects_invalid_json_and_missing_run_id() {
     let state = support::state_with_config(local_config(Some("server-token"), 50));
     let org = support::add_org(&state, "acme").await;
-    let store = state.store.clone();
+    let store = Arc::clone(&state.store);
     let app = support::app(state);
 
     for body in [
@@ -718,14 +735,17 @@ async fn local_storage_rejects_invalid_json_and_missing_run_id() {
             .unwrap();
         assert_eq!(response.status(), StatusCode::BAD_REQUEST);
     }
-    assert!(runs(&store, &org.id).await.is_empty());
+    assert!(
+        runs(&store, &org.id).await.is_empty(),
+        "run_start and action messages must not store a node run"
+    );
 }
 
 #[tokio::test]
 async fn local_storage_prunes_to_keep_runs() {
     let state = support::state_with_config(local_config(Some("server-token"), 2));
     let org = support::add_org(&state, "acme").await;
-    let store = state.store.clone();
+    let store = Arc::clone(&state.store);
     let app = support::app(state);
 
     for (run_id, start) in [
@@ -758,7 +778,7 @@ async fn local_storage_prunes_to_keep_runs() {
 async fn local_storage_accepts_signed_requests() {
     let state = support::state_with_config(local_config(None, 50));
     let org = support::add_org(&state, "acme").await;
-    let store = state.store.clone();
+    let store = Arc::clone(&state.store);
     let app = support::app(state);
 
     let response = app
@@ -776,7 +796,7 @@ async fn local_storage_accepts_signed_requests() {
 async fn local_storage_still_rejects_a_wrong_token() {
     let state = support::state_with_config(local_config(Some("server-token"), 50));
     let org = support::add_org(&state, "acme").await;
-    let store = state.store.clone();
+    let store = Arc::clone(&state.store);
     let app = support::app(state);
 
     let response = app
@@ -788,5 +808,8 @@ async fn local_storage_still_rejects_a_wrong_token() {
         .await
         .unwrap();
     assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
-    assert!(runs(&store, &org.id).await.is_empty());
+    assert!(
+        runs(&store, &org.id).await.is_empty(),
+        "run_start and action messages must not store a node run"
+    );
 }

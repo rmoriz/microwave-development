@@ -1,3 +1,6 @@
+//! Health snapshots: dependency probes, bounded hangs and the cached refresh
+//! behaviour.
+
 mod support;
 
 use async_trait::async_trait;
@@ -19,10 +22,10 @@ async fn status_body(app: &axum::Router) -> (StatusCode, serde_json::Value) {
             Request::builder()
                 .uri("/_status")
                 .body(Body::empty())
-                .unwrap(),
+                .expect("the request builder accepts the URI"),
         )
         .await
-        .unwrap();
+        .expect("the router handles the status request");
     let status = response.status();
     (status, support::response_json(response).await)
 }
@@ -265,8 +268,11 @@ async fn status_reuses_the_cached_snapshot_and_refreshes_after_its_ttl() {
     );
 
     tokio::time::sleep(Duration::from_millis(1_100)).await;
-    let (_, stale) = status_body(&app).await;
-    assert_eq!(stale["status"], "pong", "stale-while-refresh keeps serving");
+    let (_, stale_snapshot) = status_body(&app).await;
+    assert_eq!(
+        stale_snapshot["status"], "pong",
+        "stale-while-refresh keeps serving"
+    );
 
     let deadline = Instant::now() + Duration::from_secs(2);
     while calls.load(Ordering::SeqCst) < 2 && Instant::now() < deadline {

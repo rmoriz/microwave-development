@@ -1,4 +1,7 @@
-#![allow(dead_code)]
+#![allow(
+    dead_code,
+    reason = "shared by every integration test binary, each of which uses only a subset"
+)]
 
 use axum::body::Body;
 use axum::http::Request;
@@ -8,17 +11,18 @@ use microwave_api::{router, AppState};
 use microwave_config::Config;
 use microwave_crypto::{generate_rsa_keypair, sign_request, CanonicalRequest, SignVersion};
 use microwave_objectstore::{LocalObjectStore, ObjectStore};
-use microwave_store::{ActorType, Org, SqliteStore, User};
+use microwave_store::{ActorType, Admin, Org, SqliteStore, User};
 use std::sync::{Arc, OnceLock};
 use uuid::Uuid;
 
-pub const PRIVATE_KEY: &str = include_str!("../../../microwave-crypto/tests/fixtures/test_key.pem");
-pub const PUBLIC_KEY: &str =
+pub(crate) const PRIVATE_KEY: &str =
+    include_str!("../../../microwave-crypto/tests/fixtures/test_key.pem");
+pub(crate) const PUBLIC_KEY: &str =
     include_str!("../../../microwave-crypto/tests/fixtures/test_key_pub.pem");
 
-pub mod mock_opensearch;
+pub(crate) mod mock_opensearch;
 
-pub fn state_with_pivotal() -> AppState {
+pub(crate) fn state_with_pivotal() -> AppState {
     state_with_config(Config::default())
 }
 
@@ -27,42 +31,53 @@ pub fn state_with_pivotal() -> AppState {
 /// Integration tests create many app states; pre-generating RSA keys in every
 /// one of them would make the suite needlessly slow. API paths still generate
 /// on demand, and tests that exercise the cache use [`state_with_keygen`].
-pub fn state_with_config(config: Config) -> AppState {
-    build_state(config, false)
+pub(crate) fn state_with_config(mut config: Config) -> AppState {
+    disable_keygen(&mut config);
+    build_state(config)
 }
 
 /// Build state that keeps the keygen cache settings from `config`.
-pub fn state_with_keygen(config: Config) -> AppState {
-    build_state(config, true)
+pub(crate) fn state_with_keygen(config: Config) -> AppState {
+    build_state(config)
 }
 
 /// Disable background/pre-generated key generation for test fixtures that do
 /// not exercise the cache. API paths still fall back to on-demand generation.
-pub fn disable_keygen(config: &mut Config) {
+pub(crate) fn disable_keygen(config: &mut Config) {
     config.keygen.size = 0;
     config.keygen.workers = 0;
     config.keygen.warm_up = false;
 }
 
-fn build_state(mut config: Config, keygen_enabled: bool) -> AppState {
-    if !keygen_enabled {
-        disable_keygen(&mut config);
-    }
-    let store = Arc::new(SqliteStore::open_in_memory().unwrap());
+fn build_state(mut config: Config) -> AppState {
+    let store = Arc::new(SqliteStore::open_in_memory().expect("open in-memory SQLite store"));
     let user = store
-        .create_user("pivotal", "pivotal@example.com", "bcrypt", "h", "s", true)
-        .unwrap();
+        .create_user(
+            "pivotal",
+            "pivotal@example.com",
+            "bcrypt",
+            "h",
+            "s",
+            Admin::Yes,
+        )
+        .expect("create pivotal user");
     store
         .add_actor_key(&user.id, ActorType::User, "default", PUBLIC_KEY)
-        .unwrap();
+        .expect("add pivotal actor key");
     // Mirror the bootstrap's platform ACL graph; `create_user` seeds the
     // `users` container, and organization creation needs its sibling.
-    store.ensure_global_container("organizations").unwrap();
+    store
+        .ensure_global_container("organizations")
+        .expect("ensure organizations container");
     config
         .object_store
         .secret
         .get_or_insert_with(|| "test-secret".into());
-    let secret = config.object_store.secret.clone().unwrap();
+    let secret = config
+        .object_store
+        .secret
+        .clone()
+        .expect("object-store secret inserted above");
     let scheme = if config.server.tls.is_enabled() {
         "https"
     } else {
@@ -73,29 +88,29 @@ fn build_state(mut config: Config, keygen_enabled: bool) -> AppState {
         &secret,
         format!("{scheme}://{}", config.server.bind),
     ));
-    AppState::from_sqlite(store, Arc::new(config), object_store).unwrap()
+    AppState::from_sqlite(store, Arc::new(config), object_store).expect("build app state")
 }
 
-pub fn app(state: AppState) -> axum::Router {
+pub(crate) fn app(state: AppState) -> axum::Router {
     router(state)
 }
 
 static WEBUI_KEYPAIR: OnceLock<(String, String)> = OnceLock::new();
 
 /// A keypair distinct from the shared test key, generated once per test binary.
-pub fn webui_keypair() -> &'static (String, String) {
-    WEBUI_KEYPAIR.get_or_init(|| generate_rsa_keypair().unwrap())
+pub(crate) fn webui_keypair() -> &'static (String, String) {
+    WEBUI_KEYPAIR.get_or_init(|| generate_rsa_keypair().expect("generate webui keypair"))
 }
 
 /// State with `auth.webui_key = true` and the matching public key loaded.
-pub fn state_with_webui_key() -> AppState {
+pub(crate) fn state_with_webui_key() -> AppState {
     let mut config = Config::default();
     config.auth.webui_key = true;
     state_with_config(config).with_webui_key(webui_keypair().1.clone())
 }
 
 /// State with `auth.webui_key = true` but no loaded public key.
-pub fn state_with_webui_key_missing() -> AppState {
+pub(crate) fn state_with_webui_key_missing() -> AppState {
     let mut config = Config::default();
     config.auth.webui_key = true;
     state_with_config(config)
@@ -104,20 +119,28 @@ pub fn state_with_webui_key_missing() -> AppState {
 /// Add a user with the shared test key and a default profile derived from the
 /// username. The `admin` flag is global metadata; organization-level admin
 /// behavior is driven by org group membership.
-pub fn add_user(state: &AppState, username: &str, email: &str, admin: bool) -> User {
+#[expect(
+    clippy::fn_params_excessive_bools,
+    reason = "the flag is the store's global-admin argument and every existing caller passes a literal"
+)]
+pub(crate) fn add_user(state: &AppState, username: &str, email: &str, admin: bool) -> User {
     let user = state
         .sqlite()
-        .create_user(username, email, "bcrypt", "h", "s", admin)
-        .unwrap();
+        .create_user(username, email, "bcrypt", "h", "s", Admin::from(admin))
+        .expect("create test user");
     state
         .sqlite()
         .add_actor_key(&user.id, ActorType::User, "default", PUBLIC_KEY)
-        .unwrap();
+        .expect("add test user actor key");
     user
 }
 
-pub async fn add_org(state: &AppState, name: &str) -> Org {
-    let creator = state.sqlite().find_user("pivotal").unwrap().unwrap();
+pub(crate) async fn add_org(state: &AppState, name: &str) -> Org {
+    let creator = state
+        .sqlite()
+        .find_user("pivotal")
+        .expect("look up pivotal")
+        .expect("pivotal exists");
     microwave_authz::create_organization(
         state.sqlite(),
         name,
@@ -127,14 +150,17 @@ pub async fn add_org(state: &AppState, name: &str) -> Org {
         None,
     )
     .await
-    .unwrap()
+    .expect("create test organization")
 }
 
-pub fn associate(state: &AppState, org: &Org, user: &User) {
-    state.sqlite().add_user_to_org(&org.id, &user.id).unwrap();
+pub(crate) fn associate(state: &AppState, org: &Org, user: &User) {
+    state
+        .sqlite()
+        .add_user_to_org(&org.id, &user.id)
+        .expect("associate user with organization");
 }
 
-pub fn signed_request(
+pub(crate) fn signed_request(
     method: &str,
     path: &str,
     body: &[u8],
@@ -144,7 +170,7 @@ pub fn signed_request(
     signed_request_with_key_and_api_version(method, path, body, version, user_id, PRIVATE_KEY, "2")
 }
 
-pub fn signed_request_with_api_version(
+pub(crate) fn signed_request_with_api_version(
     method: &str,
     path: &str,
     body: &[u8],
@@ -163,7 +189,7 @@ pub fn signed_request_with_api_version(
     )
 }
 
-pub fn signed_request_with_key(
+pub(crate) fn signed_request_with_key(
     method: &str,
     path: &str,
     body: &[u8],
@@ -200,8 +226,7 @@ fn signed_request_with_key_and_api_version(
 ///
 /// The signature validation endpoint (`/organizations/:org/validate/*`) is
 /// signed for the real resource path, not for the validation URL.
-#[allow(clippy::too_many_arguments)]
-pub fn signed_request_with_signed_path(
+pub(crate) fn signed_request_with_signed_path(
     method: &str,
     path: &str,
     signed_path: &str,
@@ -226,8 +251,7 @@ pub fn signed_request_with_signed_path(
 ///
 /// Used to prove that signatures are bound to the body actually sent: the
 /// validation endpoint must reject a valid signature for another body.
-#[allow(clippy::too_many_arguments)]
-pub fn signed_request_with_signed_path_and_body(
+pub(crate) fn signed_request_with_signed_path_and_body(
     method: &str,
     path: &str,
     signed_path: &str,
@@ -249,7 +273,10 @@ pub fn signed_request_with_signed_path_and_body(
     )
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "single signing primitive behind the smaller wrappers; splitting it would duplicate the header assembly"
+)]
 fn signed_request_with_key_api_version_and_signed_path(
     method: &str,
     path: &str,
@@ -272,7 +299,7 @@ fn signed_request_with_key_api_version_and_signed_path(
         api_version: Some(api_version),
         version,
     };
-    let signed = sign_request(private_key, &request).unwrap();
+    let signed = sign_request(private_key, &request).expect("sign test request");
     let sign = match version {
         SignVersion::V1_0 => "algorithm=sha1;version=1.0;",
         SignVersion::V1_1 => "algorithm=sha1;version=1.1;",
@@ -295,21 +322,23 @@ fn signed_request_with_key_api_version_and_signed_path(
     for (index, chunk) in encoded.as_bytes().chunks(60).enumerate() {
         builder = builder.header(
             format!("x-ops-authorization-{}", index + 1),
-            String::from_utf8(chunk.to_vec()).unwrap(),
+            String::from_utf8(chunk.to_vec()).expect("authorization chunks are base64 ASCII"),
         );
     }
-    builder.body(Body::from(body.to_vec())).unwrap()
+    builder
+        .body(Body::from(body.to_vec()))
+        .expect("build test request")
 }
 
-pub async fn response_json(response: axum::response::Response) -> serde_json::Value {
+pub(crate) async fn response_json(response: axum::response::Response) -> serde_json::Value {
     let body = axum::body::to_bytes(response.into_body(), usize::MAX)
         .await
-        .unwrap();
-    serde_json::from_slice(&body).unwrap()
+        .expect("read response body");
+    serde_json::from_slice(&body).expect("response body is JSON")
 }
 
 #[derive(Clone, Default)]
-pub struct RecordingMailer {
+pub(crate) struct RecordingMailer {
     pub messages: Arc<std::sync::Mutex<Vec<microwave_mail::MailMessage>>>,
     pub enabled: bool,
     pub fail: bool,
@@ -327,7 +356,10 @@ impl microwave_mail::Mailer for RecordingMailer {
         if self.fail {
             return Err(microwave_mail::MailError::Transport("test failure".into()));
         }
-        self.messages.lock().unwrap().push(message.clone());
+        self.messages
+            .lock()
+            .expect("recording mailer mutex")
+            .push(message.clone());
         Ok(())
     }
 }

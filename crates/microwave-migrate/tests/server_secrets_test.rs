@@ -1,3 +1,5 @@
+//! Planning, staging, permissions, and rollback of server secrets.
+
 use flate2::write::GzEncoder;
 use flate2::Compression as GzipCompression;
 use microwave_migrate::{apply_server_secrets, prepare_server_secrets, ServerSecretsOptions};
@@ -6,8 +8,12 @@ use std::path::{Path, PathBuf};
 use tar::{Builder, EntryType, Header};
 
 fn write(path: &Path, contents: &[u8]) {
-    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-    std::fs::write(path, contents).unwrap();
+    std::fs::create_dir_all(
+        path.parent()
+            .expect("the path must have a parent directory"),
+    )
+    .expect("create_dir_all failed");
+    std::fs::write(path, contents).expect("write failed");
 }
 
 fn make_options(source: &Path, target: &Path) -> ServerSecretsOptions {
@@ -56,35 +62,51 @@ fn header(size: u64, mode: u32, entry_type: EntryType) -> Header {
 }
 
 fn append_file<W: Write>(builder: &mut Builder<W>, name: &str, data: &[u8]) {
-    let mut header = header(data.len() as u64, 0o600, EntryType::Regular);
+    let mut header = header(
+        u64::try_from(data.len()).expect("a byte length always fits in u64"),
+        0o600,
+        EntryType::Regular,
+    );
     header.set_cksum();
-    builder.append_data(&mut header, name, data).unwrap();
+    builder
+        .append_data(&mut header, name, data)
+        .expect("append_data failed");
 }
 
 fn gzip_archive(path: &Path, files: &[(&str, &[u8])]) {
-    let file = std::fs::File::create(path).unwrap();
+    let file = std::fs::File::create(path).expect("create failed");
     let encoder = GzEncoder::new(file, GzipCompression::default());
     let mut builder = Builder::new(encoder);
     for (name, data) in files {
         append_file(&mut builder, name, data);
     }
-    let encoder = builder.into_inner().unwrap();
-    encoder.finish().unwrap();
+    let encoder = builder
+        .into_inner()
+        .expect("the encoder must be recoverable");
+    encoder
+        .finish()
+        .expect("finishing the encoder must succeed");
 }
 
 fn plain_archive(path: &Path, files: &[(&str, &[u8])]) {
-    let file = std::fs::File::create(path).unwrap();
+    let file = std::fs::File::create(path).expect("create failed");
     let mut builder = Builder::new(file);
     for (name, data) in files {
         append_file(&mut builder, name, data);
     }
-    builder.finish().unwrap();
+    builder
+        .finish()
+        .expect("finishing the encoder must succeed");
 }
 
 #[cfg(unix)]
 fn mode(path: &Path) -> u32 {
     use std::os::unix::fs::PermissionsExt;
-    std::fs::metadata(path).unwrap().permissions().mode() & 0o777
+    std::fs::metadata(path)
+        .expect("metadata failed")
+        .permissions()
+        .mode()
+        & 0o777
 }
 
 #[test]

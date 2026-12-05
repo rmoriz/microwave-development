@@ -1,9 +1,18 @@
 //! Filtered metadata dumps and log collection.
+#![expect(
+    clippy::print_stdout,
+    clippy::print_stderr,
+    reason = "this module is the CLI's output layer: progress and result lines go to stdout, warnings to stderr"
+)]
 
-use crate::{context::Context, CtlError};
+use crate::{
+    context::{Context, StoreHandle},
+    CtlError,
+};
 use chrono::Utc;
 use flate2::{write::GzEncoder, Compression as GzipCompression};
-use microwave_config::DatabaseDriver;
+use microwave_config::{Config, DatabaseDriver};
+use microwave_store::Org;
 use serde_json::{json, Value};
 use std::fmt::Write as _;
 use std::io::Read;
@@ -38,24 +47,45 @@ const LOG_DATA_LISTING: &str = "data-listing.txt";
 
 /// Write redacted, indexable metadata for every organization, or only the
 /// selected one, as pretty-printed JSON files.
-pub fn filtered_dump(context: &Context, output: &Path, org: Option<&str>) -> Result<(), CtlError> {
+pub(crate) fn filtered_dump(
+    context: &Context,
+    output: &Path,
+    org: Option<&str>,
+) -> Result<(), CtlError> {
     let store = context.open_metadata_store()?;
+    let organizations = select_organizations(&store, org)?;
+
+    std::fs::create_dir_all(output)?;
+
+    export_organizations(&organizations, output)?;
+    export_nodes(&store, &organizations, output)?;
+    export_environments(&store, &organizations, output)?;
+    export_roles(&store, &organizations, output)?;
+    export_data_bag_items(&store, &organizations, output)?;
+    export_clients(&store, &organizations, output)?;
+
+    println!("Output directory: {}", output.display());
+    Ok(())
+}
+
+/// Every organization, or only the one selected with `--org`.
+fn select_organizations(store: &StoreHandle, org: Option<&str>) -> Result<Vec<Org>, CtlError> {
     let organizations = store.run(store.store().list_orgs())?;
-    let organizations = match org {
+    match org {
         Some(name) => {
             let selected = organizations
                 .into_iter()
                 .find(|organization| organization.name == name)
                 .ok_or_else(|| CtlError::message(format!("organization {name} does not exist")))?;
-            vec![selected]
+            Ok(vec![selected])
         }
-        None => organizations,
-    };
+        None => Ok(organizations),
+    }
+}
 
-    std::fs::create_dir_all(output)?;
-
+fn export_organizations(organizations: &[Org], output: &Path) -> Result<(), CtlError> {
     println!("Exporting organizations");
-    let org_values: Vec<Value> = organizations
+    let values: Vec<Value> = organizations
         .iter()
         .map(|organization| {
             json!({
@@ -66,14 +96,16 @@ pub fn filtered_dump(context: &Context, output: &Path, org: Option<&str>) -> Res
             })
         })
         .collect();
-    write_json(&output.join("organizations.json"), &org_values)?;
+    write_json(&output.join("organizations.json"), &values)
+}
 
+fn export_nodes(store: &StoreHandle, organizations: &[Org], output: &Path) -> Result<(), CtlError> {
     println!("Exporting nodes");
-    let mut node_values = Vec::new();
-    for organization in &organizations {
+    let mut values = Vec::new();
+    for organization in organizations {
         let nodes = store.run(store.store().list_nodes(&organization.id))?;
         for node in nodes {
-            node_values.push(json!({
+            values.push(json!({
                 "org_id": organization.id,
                 "id": node.id,
                 "name": node.name,
@@ -84,14 +116,20 @@ pub fn filtered_dump(context: &Context, output: &Path, org: Option<&str>) -> Res
             }));
         }
     }
-    write_json(&output.join("nodes.json"), &node_values)?;
+    write_json(&output.join("nodes.json"), &values)
+}
 
+fn export_environments(
+    store: &StoreHandle,
+    organizations: &[Org],
+    output: &Path,
+) -> Result<(), CtlError> {
     println!("Exporting environments");
-    let mut environment_values = Vec::new();
-    for organization in &organizations {
+    let mut values = Vec::new();
+    for organization in organizations {
         let environments = store.run(store.store().list_environments(&organization.id))?;
         for environment in environments {
-            environment_values.push(json!({
+            values.push(json!({
                 "org_id": organization.id,
                 "id": environment.id,
                 "name": environment.name,
@@ -104,14 +142,16 @@ pub fn filtered_dump(context: &Context, output: &Path, org: Option<&str>) -> Res
             }));
         }
     }
-    write_json(&output.join("environments.json"), &environment_values)?;
+    write_json(&output.join("environments.json"), &values)
+}
 
+fn export_roles(store: &StoreHandle, organizations: &[Org], output: &Path) -> Result<(), CtlError> {
     println!("Exporting roles");
-    let mut role_values = Vec::new();
-    for organization in &organizations {
+    let mut values = Vec::new();
+    for organization in organizations {
         let roles = store.run(store.store().list_roles(&organization.id))?;
         for role in roles {
-            role_values.push(json!({
+            values.push(json!({
                 "org_id": organization.id,
                 "id": role.id,
                 "name": role.name,
@@ -121,11 +161,17 @@ pub fn filtered_dump(context: &Context, output: &Path, org: Option<&str>) -> Res
             }));
         }
     }
-    write_json(&output.join("roles.json"), &role_values)?;
+    write_json(&output.join("roles.json"), &values)
+}
 
+fn export_data_bag_items(
+    store: &StoreHandle,
+    organizations: &[Org],
+    output: &Path,
+) -> Result<(), CtlError> {
     println!("Exporting data bag items");
-    let mut data_bag_values = Vec::new();
-    for organization in &organizations {
+    let mut values = Vec::new();
+    for organization in organizations {
         let data_bags = store.run(store.store().list_data_bags(&organization.id))?;
         for data_bag in data_bags {
             let items = store.run(
@@ -134,7 +180,7 @@ pub fn filtered_dump(context: &Context, output: &Path, org: Option<&str>) -> Res
                     .list_data_bag_items(&organization.id, &data_bag.name),
             )?;
             for item in items {
-                data_bag_values.push(json!({
+                values.push(json!({
                     "org_id": organization.id,
                     "id": item.id,
                     "data_bag_name": item.data_bag_name,
@@ -150,14 +196,20 @@ pub fn filtered_dump(context: &Context, output: &Path, org: Option<&str>) -> Res
             }
         }
     }
-    write_json(&output.join("data_bag_items.json"), &data_bag_values)?;
+    write_json(&output.join("data_bag_items.json"), &values)
+}
 
+fn export_clients(
+    store: &StoreHandle,
+    organizations: &[Org],
+    output: &Path,
+) -> Result<(), CtlError> {
     println!("Exporting clients");
-    let mut client_values = Vec::new();
-    for organization in &organizations {
+    let mut values = Vec::new();
+    for organization in organizations {
         let clients = store.run(store.store().list_clients(&organization.id))?;
         for client in clients {
-            client_values.push(json!({
+            values.push(json!({
                 "org_id": organization.id,
                 "id": client.id,
                 "name": client.name,
@@ -168,10 +220,7 @@ pub fn filtered_dump(context: &Context, output: &Path, org: Option<&str>) -> Res
             }));
         }
     }
-    write_json(&output.join("clients.json"), &client_values)?;
-
-    println!("Output directory: {}", output.display());
-    Ok(())
+    write_json(&output.join("clients.json"), &values)
 }
 
 fn write_json(path: &Path, values: &[Value]) -> Result<(), CtlError> {
@@ -260,7 +309,7 @@ fn redact_data_bag_item(serialized_object: &str, data_bag_name: &str, item_name:
             );
         }
     }
-    for (key, value) in object.iter_mut() {
+    for (key, value) in &mut object {
         if key != "id" {
             *value = Value::String("value removed".into());
         }
@@ -269,7 +318,7 @@ fn redact_data_bag_item(serialized_object: &str, data_bag_name: &str, item_name:
 }
 
 /// Create a `.tar.gz` with recent logs and redacted system information.
-pub fn gather_logs(context: &Context, output: Option<&Path>) -> Result<(), CtlError> {
+pub(crate) fn gather_logs(context: &Context, output: Option<&Path>) -> Result<(), CtlError> {
     let output = match output {
         Some(path) => path.to_path_buf(),
         None => PathBuf::from(format!(
@@ -311,86 +360,121 @@ pub fn gather_logs(context: &Context, output: Option<&Path>) -> Result<(), CtlEr
     Ok(())
 }
 
+/// Append one formatted line to a generated report.
+///
+/// Reports are built in memory and writing into a `String` cannot fail, so no
+/// caller needs to see the `write!` result.
+fn push_line(out: &mut String, line: std::fmt::Arguments<'_>) {
+    writeln!(out, "{line}").expect("writing into a String cannot fail");
+}
+
 fn readme_report() -> String {
     let mut out = String::new();
-    writeln!(out, "Microwave Server diagnostic log bundle").unwrap();
-    writeln!(out, "Generated at: {}", Utc::now().to_rfc3339()).unwrap();
-    writeln!(out).unwrap();
-    writeln!(out, "Contents:").unwrap();
-    writeln!(
-        out,
-        "- system.txt: operating system, CLI version, data directory, database driver, \
-         filesystem usage, and SQLite file size."
-    )
-    .unwrap();
-    writeln!(
-        out,
-        "- status.txt: non-secret data directory, database readability, superuser, and \
-         maintenance-mode state."
-    )
-    .unwrap();
-    writeln!(
-        out,
-        "- config.toml: a redacted summary of non-secret configuration settings."
-    )
-    .unwrap();
-    writeln!(
-        out,
-        "- journal.txt: the last 1000 lines of the service journal, when journalctl is \
-         available. On a packaged host it holds only unit lifecycle lines; the \
-         application log is /var/log/microwave/microwave.log."
-    )
-    .unwrap();
-    writeln!(
-        out,
-        "- data-listing.txt: names and sizes of the data directory's top-level entries."
-    )
-    .unwrap();
-    writeln!(out).unwrap();
-    writeln!(out, "Excluded on purpose:").unwrap();
-    writeln!(
-        out,
-        "- database files and database contents (including operator-managed secrets)"
-    )
-    .unwrap();
-    writeln!(out, "- bookshelf and object-store blobs").unwrap();
-    writeln!(out, "- private keys, TLS keys, and credentials").unwrap();
-    writeln!(out, "- environment variables").unwrap();
-    writeln!(
-        out,
-        "- arbitrary files from disk, and full command output beyond the 4 MiB capture cap"
-    )
-    .unwrap();
+    push_line(
+        &mut out,
+        format_args!("Microwave Server diagnostic log bundle"),
+    );
+    push_line(
+        &mut out,
+        format_args!("Generated at: {}", Utc::now().to_rfc3339()),
+    );
+    out.push('\n');
+    push_line(&mut out, format_args!("Contents:"));
+    push_line(
+        &mut out,
+        format_args!(
+            "- system.txt: operating system, CLI version, data directory, database driver, \
+             filesystem usage, and SQLite file size."
+        ),
+    );
+    push_line(
+        &mut out,
+        format_args!(
+            "- status.txt: non-secret data directory, database readability, superuser, and \
+             maintenance-mode state."
+        ),
+    );
+    push_line(
+        &mut out,
+        format_args!("- config.toml: a redacted summary of non-secret configuration settings."),
+    );
+    push_line(
+        &mut out,
+        format_args!(
+            "- journal.txt: the last 1000 lines of the service journal, when journalctl is \
+             available. On a packaged host it holds only unit lifecycle lines; the \
+             application log is /var/log/microwave/microwave.log."
+        ),
+    );
+    push_line(
+        &mut out,
+        format_args!(
+            "- data-listing.txt: names and sizes of the data directory's top-level entries."
+        ),
+    );
+    out.push('\n');
+    push_line(&mut out, format_args!("Excluded on purpose:"));
+    push_line(
+        &mut out,
+        format_args!("- database files and database contents (including operator-managed secrets)"),
+    );
+    push_line(&mut out, format_args!("- bookshelf and object-store blobs"));
+    push_line(
+        &mut out,
+        format_args!("- private keys, TLS keys, and credentials"),
+    );
+    push_line(&mut out, format_args!("- environment variables"));
+    push_line(
+        &mut out,
+        format_args!(
+            "- arbitrary files from disk, and full command output beyond the 4 MiB capture cap"
+        ),
+    );
     out
 }
 
 fn system_report(context: &Context) -> String {
     let mut out = String::new();
-    writeln!(out, "Microwave Server system information").unwrap();
-    writeln!(out, "Generated at: {}", Utc::now().to_rfc3339()).unwrap();
-    writeln!(out, "CLI version: {}", env!("CARGO_PKG_VERSION")).unwrap();
-    writeln!(
-        out,
-        "Current directory: {}",
-        std::env::current_dir()
-            .map(|path| path.display().to_string())
-            .unwrap_or_else(|error| format!("unavailable: {error}"))
-    )
-    .unwrap();
-    writeln!(out, "Data directory: {}", context.data_dir.display()).unwrap();
-    writeln!(
-        out,
-        "Database driver: {}",
-        database_driver_name(context.config.database.driver)
-    )
-    .unwrap();
-    writeln!(out).unwrap();
+    push_line(
+        &mut out,
+        format_args!("Microwave Server system information"),
+    );
+    push_line(
+        &mut out,
+        format_args!("Generated at: {}", Utc::now().to_rfc3339()),
+    );
+    push_line(
+        &mut out,
+        format_args!("CLI version: {}", env!("CARGO_PKG_VERSION")),
+    );
+    push_line(
+        &mut out,
+        format_args!(
+            "Current directory: {}",
+            std::env::current_dir().map_or_else(
+                |error| format!("unavailable: {error}"),
+                |path| path.display().to_string()
+            )
+        ),
+    );
+    push_line(
+        &mut out,
+        format_args!("Data directory: {}", context.data_dir.display()),
+    );
+    push_line(
+        &mut out,
+        format_args!(
+            "Database driver: {}",
+            database_driver_name(context.config.database.driver)
+        ),
+    );
+    out.push('\n');
 
     let mut uname = Command::new("uname");
     uname.arg("-a");
     command_section(&mut out, "uname -a", uname);
 
-    writeln!(out, "== /etc/os-release ==").unwrap();
+    push_line(&mut out, format_args!("== /etc/os-release =="));
     match std::fs::read_to_string("/etc/os-release") {
         Ok(contents) => {
             out.push_str(&contents);
@@ -398,7 +482,7 @@ fn system_report(context: &Context) -> String {
                 out.push('\n');
             }
         }
-        Err(error) => writeln!(out, "unavailable: {error}").unwrap(),
+        Err(error) => push_line(&mut out, format_args!("unavailable: {error}")),
     }
     out.push('\n');
 
@@ -411,29 +495,33 @@ fn system_report(context: &Context) -> String {
             command,
         );
     } else {
-        writeln!(out, "== df -h ==").unwrap();
-        writeln!(
-            out,
-            "unavailable: data directory {} does not exist",
-            context.data_dir.display()
-        )
-        .unwrap();
+        push_line(&mut out, format_args!("== df -h =="));
+        push_line(
+            &mut out,
+            format_args!(
+                "unavailable: data directory {} does not exist",
+                context.data_dir.display()
+            ),
+        );
         out.push('\n');
     }
 
-    writeln!(out, "== SQLite database ==").unwrap();
+    push_line(&mut out, format_args!("== SQLite database =="));
     match &context.database_path {
         Some(path) => match std::fs::metadata(path) {
-            Ok(metadata) => {
-                writeln!(out, "{}: {} bytes", path.display(), metadata.len()).unwrap();
-            }
-            Err(error) => {
-                writeln!(out, "{}: unavailable: {error}", path.display()).unwrap();
-            }
+            Ok(metadata) => push_line(
+                &mut out,
+                format_args!("{}: {} bytes", path.display(), metadata.len()),
+            ),
+            Err(error) => push_line(
+                &mut out,
+                format_args!("{}: unavailable: {error}", path.display()),
+            ),
         },
-        None => {
-            writeln!(out, "not applicable: the postgresql driver is configured").unwrap();
-        }
+        None => push_line(
+            &mut out,
+            format_args!("not applicable: the postgresql driver is configured"),
+        ),
     }
     out
 }
@@ -441,31 +529,36 @@ fn system_report(context: &Context) -> String {
 fn status_report(context: &Context) -> String {
     let (readable, superuser_present, maintenance) = probe_store(context);
     let mut out = String::new();
-    writeln!(out, "data_dir: {}", context.data_dir.display()).unwrap();
-    writeln!(
-        out,
-        "database_driver: {}",
-        database_driver_name(context.config.database.driver)
-    )
-    .unwrap();
-    writeln!(out, "database_readable: {readable}").unwrap();
-    writeln!(
-        out,
-        "superuser: {} ({})",
-        context.superuser_name(),
-        if superuser_present {
-            "present"
-        } else {
-            "absent"
-        }
-    )
-    .unwrap();
+    push_line(
+        &mut out,
+        format_args!("data_dir: {}", context.data_dir.display()),
+    );
+    push_line(
+        &mut out,
+        format_args!(
+            "database_driver: {}",
+            database_driver_name(context.config.database.driver)
+        ),
+    );
+    push_line(&mut out, format_args!("database_readable: {readable}"));
+    push_line(
+        &mut out,
+        format_args!(
+            "superuser: {} ({})",
+            context.superuser_name(),
+            if superuser_present {
+                "present"
+            } else {
+                "absent"
+            }
+        ),
+    );
     let maintenance = match maintenance {
         Some(true) => "enabled",
         Some(false) => "disabled",
         None => "unknown",
     };
-    writeln!(out, "maintenance: {maintenance}").unwrap();
+    push_line(&mut out, format_args!("maintenance: {maintenance}"));
     out
 }
 
@@ -500,108 +593,135 @@ fn config_report(context: &Context) -> String {
     );
 
     out.push_str("[server]\n");
-    writeln!(out, "bind = {}", toml_string(&config.server.bind)).unwrap();
-    writeln!(out, "tls_enabled = {}", config.server.tls.is_enabled()).unwrap();
-    writeln!(
-        out,
-        "tls_cert_path = {}",
-        toml_string(config.server.tls.cert_path.as_deref().unwrap_or(""))
-    )
-    .unwrap();
-    writeln!(
-        out,
-        "tls_key_path = {}",
-        toml_string(config.server.tls.key_path.as_deref().unwrap_or(""))
-    )
-    .unwrap();
+    push_line(
+        &mut out,
+        format_args!("bind = {}", toml_string(&config.server.bind)),
+    );
+    push_line(
+        &mut out,
+        format_args!("tls_enabled = {}", config.server.tls.is_enabled()),
+    );
+    push_line(
+        &mut out,
+        format_args!(
+            "tls_cert_path = {}",
+            toml_string(config.server.tls.cert_path.as_deref().unwrap_or(""))
+        ),
+    );
+    push_line(
+        &mut out,
+        format_args!(
+            "tls_key_path = {}",
+            toml_string(config.server.tls.key_path.as_deref().unwrap_or(""))
+        ),
+    );
 
     out.push_str("\n[paths]\n");
-    writeln!(out, "data_dir = {}", toml_string(&config.paths.data_dir)).unwrap();
+    push_line(
+        &mut out,
+        format_args!("data_dir = {}", toml_string(&config.paths.data_dir)),
+    );
 
     out.push_str("\n[database]\n");
-    writeln!(
-        out,
-        "driver = {}",
-        toml_string(database_driver_name(config.database.driver))
-    )
-    .unwrap();
+    push_line(
+        &mut out,
+        format_args!(
+            "driver = {}",
+            toml_string(database_driver_name(config.database.driver))
+        ),
+    );
 
     out.push_str("\n[search]\n");
-    writeln!(
-        out,
-        "backend = {}",
-        toml_string(crate::diagnostics::search_backend_name(
-            config.search.backend
-        ))
-    )
-    .unwrap();
-    writeln!(
-        out,
-        "url = {}",
-        toml_string(&redacted_url(config.search.url.as_deref().unwrap_or("")))
-    )
-    .unwrap();
+    push_line(
+        &mut out,
+        format_args!(
+            "backend = {}",
+            toml_string(crate::diagnostics::search_backend_name(
+                config.search.backend
+            ))
+        ),
+    );
+    push_line(
+        &mut out,
+        format_args!(
+            "url = {}",
+            toml_string(&redacted_url(config.search.url.as_deref().unwrap_or("")))
+        ),
+    );
 
+    push_object_store_section(&mut out, config);
+
+    out
+}
+
+/// Append `[object_store]`, including one table per configured organization.
+fn push_object_store_section(out: &mut String, config: &Config) {
     out.push_str("\n[object_store]\n");
-    writeln!(
+    push_line(
         out,
-        "backend = {}",
-        toml_string(crate::diagnostics::object_store_backend_name(
-            config.object_store.backend
-        ))
-    )
-    .unwrap();
+        format_args!(
+            "backend = {}",
+            toml_string(crate::diagnostics::object_store_backend_name(
+                config.object_store.backend
+            ))
+        ),
+    );
     // Omit unset values: an empty string fails `Config::validate`, so the
     // report would not load back unchanged.
     if let Some(endpoint) = config.object_store.endpoint.as_deref() {
-        writeln!(out, "endpoint = {}", toml_string(&redacted_url(endpoint))).unwrap();
+        push_line(
+            out,
+            format_args!("endpoint = {}", toml_string(&redacted_url(endpoint))),
+        );
     }
     if let Some(bucket) = config.object_store.bucket.as_deref() {
-        writeln!(out, "bucket = {}", toml_string(bucket)).unwrap();
+        push_line(out, format_args!("bucket = {}", toml_string(bucket)));
     }
-    writeln!(
+    push_line(
         out,
-        "require_org_bucket = {}",
-        config.object_store.require_org_bucket
-    )
-    .unwrap();
+        format_args!(
+            "require_org_bucket = {}",
+            config.object_store.require_org_bucket
+        ),
+    );
     if let Some(health_bucket) = config.object_store.health_bucket.as_deref() {
-        writeln!(out, "health_bucket = {}", toml_string(health_bucket)).unwrap();
+        push_line(
+            out,
+            format_args!("health_bucket = {}", toml_string(health_bucket)),
+        );
     }
-    writeln!(
+    push_line(
         out,
-        "verify_buckets = {}",
-        config.object_store.verify_buckets
-    )
-    .unwrap();
-    writeln!(
+        format_args!("verify_buckets = {}", config.object_store.verify_buckets),
+    );
+    push_line(
         out,
-        "reload_interval_seconds = {}",
-        config.object_store.reload_interval_seconds
-    )
-    .unwrap();
+        format_args!(
+            "reload_interval_seconds = {}",
+            config.object_store.reload_interval_seconds
+        ),
+    );
 
     for (organization, entry) in &config.object_store.organizations {
-        writeln!(out).unwrap();
-        writeln!(
+        out.push('\n');
+        push_line(
             out,
-            "[object_store.organizations.{}]",
-            toml_string(organization)
-        )
-        .unwrap();
-        writeln!(out, "bucket = {}", toml_string(&entry.bucket)).unwrap();
+            format_args!("[object_store.organizations.{}]", toml_string(organization)),
+        );
+        push_line(out, format_args!("bucket = {}", toml_string(&entry.bucket)));
         if let Some(endpoint) = &entry.endpoint {
-            writeln!(out, "endpoint = {}", toml_string(&redacted_url(endpoint))).unwrap();
+            push_line(
+                out,
+                format_args!("endpoint = {}", toml_string(&redacted_url(endpoint))),
+            );
         }
         if let Some(region) = &entry.region {
-            writeln!(out, "region = {}", toml_string(region)).unwrap();
+            push_line(out, format_args!("region = {}", toml_string(region)));
         }
         if let Some(path_style) = entry.path_style {
-            writeln!(out, "path_style = {path_style}").unwrap();
+            push_line(out, format_args!("path_style = {path_style}"));
         }
     }
-
-    out
 }
 
 /// Build a TOML basic string. JSON string escaping is compatible with TOML for
@@ -642,46 +762,60 @@ fn journal_report() -> String {
         .unwrap_or_else(|| "microwave-server".into());
 
     let mut out = String::new();
-    writeln!(out, "Unit: {unit}").unwrap();
-    writeln!(out, "Command: journalctl -u {unit} -n 1000 --no-pager\n").unwrap();
+    push_line(&mut out, format_args!("Unit: {unit}"));
+    push_line(
+        &mut out,
+        format_args!("Command: journalctl -u {unit} -n 1000 --no-pager"),
+    );
+    out.push('\n');
 
     let mut command = Command::new("journalctl");
     command.args(["-u", unit.as_str(), "-n", "1000", "--no-pager"]);
     match run_capped(command) {
         Ok(captured) => {
             if captured.status.success() {
-                append_captured(&mut out, &captured.stdout, captured.stdout_truncated);
+                append_captured(&mut out, &captured.stdout, captured.stdout_truncation);
                 if !captured.stderr.is_empty() {
                     out.push_str("[stderr]\n");
-                    append_captured(&mut out, &captured.stderr, captured.stderr_truncated);
+                    append_captured(&mut out, &captured.stderr, captured.stderr_truncation);
                 }
             } else {
-                writeln!(out, "journalctl failed with {}.", captured.status).unwrap();
+                push_line(
+                    &mut out,
+                    format_args!("journalctl failed with {}.", captured.status),
+                );
                 let stderr = String::from_utf8_lossy(&captured.stderr);
                 if !stderr.trim().is_empty() {
-                    writeln!(out, "reason:\n{stderr}").unwrap();
+                    push_line(&mut out, format_args!("reason:\n{stderr}"));
                 }
                 let stdout = String::from_utf8_lossy(&captured.stdout);
                 if !stdout.trim().is_empty() {
-                    writeln!(out, "stdout (truncated):\n{stdout}").unwrap();
+                    push_line(&mut out, format_args!("stdout (truncated):\n{stdout}"));
                 }
             }
         }
-        Err(error) => {
-            writeln!(out, "journalctl could not be run: {error}").unwrap();
-        }
+        Err(error) => push_line(
+            &mut out,
+            format_args!("journalctl could not be run: {error}"),
+        ),
     }
     out
 }
 
 fn data_listing(context: &Context) -> Result<String, CtlError> {
     let mut out = String::new();
-    writeln!(out, "Data directory: {}", context.data_dir.display()).unwrap();
-    writeln!(out, "Names and sizes only. File contents are not included.").unwrap();
-    writeln!(out).unwrap();
+    push_line(
+        &mut out,
+        format_args!("Data directory: {}", context.data_dir.display()),
+    );
+    push_line(
+        &mut out,
+        format_args!("Names and sizes only. File contents are not included."),
+    );
+    out.push('\n');
 
     if !context.data_dir.exists() {
-        writeln!(out, "The data directory does not exist.").unwrap();
+        push_line(&mut out, format_args!("The data directory does not exist."));
         return Ok(out);
     }
 
@@ -708,7 +842,7 @@ fn data_listing(context: &Context) -> Result<String, CtlError> {
     }
     entries.sort_by(|left, right| left.0.cmp(&right.0));
     for (name, kind, size) in entries {
-        writeln!(out, "{name}\t{kind}\t{size}").unwrap();
+        push_line(&mut out, format_args!("{name}\t{kind}\t{size}"));
     }
     Ok(out)
 }
@@ -733,7 +867,8 @@ fn write_log_archive(
         for (name, contents) in entries {
             let mut header = tar::Header::new_gnu();
             header.set_entry_type(tar::EntryType::Regular);
-            header.set_size(contents.len() as u64);
+            header
+                .set_size(u64::try_from(contents.len()).expect("a captured log entry fits in u64"));
             header.set_mode(0o600);
             header.set_mtime(archive_mtime());
             header.set_cksum();
@@ -756,45 +891,55 @@ fn write_log_archive(
 fn archive_mtime() -> u64 {
     SystemTime::now()
         .duration_since(SystemTime::UNIX_EPOCH)
-        .map(|duration| duration.as_secs())
-        .unwrap_or(0)
+        .map_or(0, |duration| duration.as_secs())
 }
 
 fn command_section(out: &mut String, heading: &str, command: Command) {
-    writeln!(out, "== {heading} ==").unwrap();
+    push_line(out, format_args!("== {heading} =="));
     match run_capped(command) {
         Ok(captured) => {
             if !captured.status.success() {
-                writeln!(out, "[command exited with {}]", captured.status).unwrap();
+                push_line(
+                    out,
+                    format_args!("[command exited with {}]", captured.status),
+                );
             }
-            append_captured(out, &captured.stdout, captured.stdout_truncated);
+            append_captured(out, &captured.stdout, captured.stdout_truncation);
             if !captured.stderr.is_empty() {
                 out.push_str("[stderr]\n");
-                append_captured(out, &captured.stderr, captured.stderr_truncated);
+                append_captured(out, &captured.stderr, captured.stderr_truncation);
             }
         }
-        Err(error) => {
-            writeln!(out, "unavailable: {error}").unwrap();
-        }
+        Err(error) => push_line(out, format_args!("unavailable: {error}")),
     }
     out.push('\n');
 }
 
-fn append_captured(out: &mut String, bytes: &[u8], truncated: bool) {
+fn append_captured(out: &mut String, bytes: &[u8], truncation: Truncation) {
     out.push_str(&String::from_utf8_lossy(bytes));
-    if truncated {
-        writeln!(out, "\n[output truncated at {MAX_CAPTURE_BYTES} bytes]").unwrap();
+    if matches!(truncation, Truncation::Truncated) {
+        push_line(
+            out,
+            format_args!("\n[output truncated at {MAX_CAPTURE_BYTES} bytes]"),
+        );
     } else if !bytes.is_empty() && !bytes.ends_with(b"\n") {
         out.push('\n');
     }
+}
+
+/// Whether a captured command stream was cut off at [`MAX_CAPTURE_BYTES`].
+#[derive(Clone, Copy, Debug)]
+enum Truncation {
+    Complete,
+    Truncated,
 }
 
 struct Captured {
     status: ExitStatus,
     stdout: Vec<u8>,
     stderr: Vec<u8>,
-    stdout_truncated: bool,
-    stderr_truncated: bool,
+    stdout_truncation: Truncation,
+    stderr_truncation: Truncation,
 }
 
 /// Run a command and read each stream up to [`MAX_CAPTURE_BYTES`]. Reading with
@@ -820,11 +965,11 @@ fn run_capped(mut command: Command) -> Result<Captured, String> {
         .wait()
         .map_err(|error| format!("could not wait for command: {error}"))?;
 
-    let (stdout, stdout_truncated) = stdout_reader
+    let (stdout, stdout_truncation) = stdout_reader
         .join()
         .map_err(|_| "stdout reader panicked".to_string())?
         .map_err(|error| format!("could not read stdout: {error}"))?;
-    let (stderr, stderr_truncated) = stderr_reader
+    let (stderr, stderr_truncation) = stderr_reader
         .join()
         .map_err(|_| "stderr reader panicked".to_string())?
         .map_err(|error| format!("could not read stderr: {error}"))?;
@@ -833,20 +978,24 @@ fn run_capped(mut command: Command) -> Result<Captured, String> {
         status,
         stdout,
         stderr,
-        stdout_truncated,
-        stderr_truncated,
+        stdout_truncation,
+        stderr_truncation,
     })
 }
 
-fn read_capped(mut reader: impl Read) -> std::io::Result<(Vec<u8>, bool)> {
+fn read_capped(mut reader: impl Read) -> std::io::Result<(Vec<u8>, Truncation)> {
     let mut data = Vec::new();
     reader
         .by_ref()
-        .take((MAX_CAPTURE_BYTES + 1) as u64)
+        .take(u64::try_from(MAX_CAPTURE_BYTES + 1).expect("the capture cap fits in u64"))
         .read_to_end(&mut data)?;
-    let truncated = data.len() > MAX_CAPTURE_BYTES;
+    let truncation = if data.len() > MAX_CAPTURE_BYTES {
+        Truncation::Truncated
+    } else {
+        Truncation::Complete
+    };
     data.truncate(MAX_CAPTURE_BYTES);
-    Ok((data, truncated))
+    Ok((data, truncation))
 }
 
 fn database_driver_name(driver: DatabaseDriver) -> &'static str {

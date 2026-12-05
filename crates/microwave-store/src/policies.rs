@@ -6,45 +6,89 @@ use crate::sqlite::{SqliteStore, StoreError};
 use rusqlite::{params, OptionalExtension, Transaction};
 use serde_json::Value;
 
+/// A policy object: the named container that revisions belong to.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StoredPolicy {
+    /// Policy row identifier, distinct from the name the client uses.
     pub id: String,
+    /// Authorization entity that carries the policy's ACL.
     pub authz_id: String,
+    /// Policy name within the organization.
     pub name: String,
 }
 
+/// One revision of a policy, as Chef clients upload it.
+///
+/// `revision_id` is the Chef revision identifier chosen by the client, so the
+/// pair `(name, revision_id)` identifies a revision here and in every API path.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StoredPolicyRevision {
+    /// Revision row identifier.
     pub id: String,
+    /// Row identifier of the containing policy.
     pub policy_id: String,
+    /// Authorization entity of the containing policy, used for ACL checks.
     pub policy_authz_id: String,
+    /// Policy name, repeated from the containing policy.
     pub name: String,
+    /// Client-chosen revision identifier, for example
+    /// `37f7e1b0b6ac9bd1e2b6e3a7c7d1c2b3`.
     pub revision_id: String,
+    /// Revision body as plain JSON text; compressed in the database.
     pub serialized_object: String,
+    /// RFC 3339 creation timestamp.
     pub created_at: String,
+    /// RFC 3339 timestamp of the last change to the revision.
     pub updated_at: String,
 }
 
+/// A policy group: the named set of `(policy, revision)` pairs a node runs.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StoredPolicyGroup {
+    /// Policy group row identifier.
     pub id: String,
+    /// Authorization entity that carries the group's ACL.
     pub authz_id: String,
+    /// Group name within the organization.
     pub name: String,
+    /// Group body as plain JSON text; compressed in the database.
     pub serialized_object: String,
 }
 
+/// One `policy_group -> policy revision` entry, with the revision body joined
+/// in so callers do not need a second lookup.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StoredPolicyGroupAssociation {
+    /// Association row identifier.
     pub id: String,
+    /// Name of the policy group this entry belongs to.
     pub policy_group_name: String,
+    /// Authorization entity of that policy group.
     pub policy_group_authz_id: String,
+    /// Name of the associated policy.
     pub policy_name: String,
+    /// Revision identifier of the associated policy revision.
     pub revision_id: String,
+    /// The revision body as plain JSON text.
     pub serialized_object: String,
 }
 
 impl SqliteStore {
     /// Create a revision, creating the policy object on first use.
+    ///
+    /// Name, revision id and body are validated before anything is written, so
+    /// an invalid request leaves no policy behind.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Invalid`] when the name or revision id is empty,
+    /// longer than 255 characters or has characters outside
+    /// `[A-Za-z0-9_\-:.]`, when the body is not a JSON object, or when the body
+    /// cannot be compressed. Returns [`StoreError::Quota`] when the
+    /// organization's policy-revision ceiling is reached,
+    /// [`StoreError::Conflict`] when the revision already exists,
+    /// [`StoreError::NotFound`] when the organization has no `policies`
+    /// container, and [`StoreError::Sqlite`] when the transaction fails.
     pub fn create_policy_revision(
         &self,
         org_id: &str,
@@ -93,6 +137,11 @@ impl SqliteStore {
         })
     }
 
+    /// Load a policy by name, or `None` when the organization has none.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Sqlite`] when the query fails.
     pub fn find_policy(
         &self,
         org_id: &str,
@@ -114,6 +163,12 @@ impl SqliteStore {
             .optional()?)
     }
 
+    /// Every policy of an organization, ordered by name. Revisions are not
+    /// included.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Sqlite`] when the query fails.
     pub fn list_policies(&self, org_id: &str) -> Result<Vec<StoredPolicy>, StoreError> {
         let connection = self.connection();
         let mut statement = connection
@@ -132,6 +187,13 @@ impl SqliteStore {
         Ok(policies)
     }
 
+    /// Load one revision with its body decoded, or `None` when it does not
+    /// exist.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Compression`] when the stored body cannot be
+    /// decoded, and [`StoreError::Sqlite`] when the query fails.
     pub fn find_policy_revision(
         &self,
         org_id: &str,
@@ -153,6 +215,12 @@ impl SqliteStore {
         decode_policy_revision_option(revision)
     }
 
+    /// All revisions of one policy, ordered by revision id.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Compression`] when a stored body cannot be
+    /// decoded, and [`StoreError::Sqlite`] when the query fails.
     pub fn list_policy_revisions(
         &self,
         org_id: &str,
@@ -161,6 +229,13 @@ impl SqliteStore {
         self.list_revisions(org_id, Some(name))
     }
 
+    /// Every revision of the organization, ordered by policy name and revision
+    /// id. Used by the dependency solver, which needs the whole set at once.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Compression`] when a stored body cannot be
+    /// decoded, and [`StoreError::Sqlite`] when the query fails.
     pub fn list_all_policy_revisions(
         &self,
         org_id: &str,
@@ -170,6 +245,10 @@ impl SqliteStore {
 
     /// Lists policy name and revision id pairs without decoding the revision
     /// documents.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Sqlite`] when the query fails.
     pub fn list_policy_revision_refs(
         &self,
         org_id: &str,
@@ -210,6 +289,14 @@ impl SqliteStore {
     }
 
     /// Delete a policy and (by cascade) all its revisions and group associations.
+    ///
+    /// The deletion goes through the policy's authorization entity, so the ACL
+    /// rows are removed with it.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::NotFound`] when the policy does not exist, and
+    /// [`StoreError::Sqlite`] when the delete or the commit fails.
     pub fn delete_policy(&self, org_id: &str, name: &str) -> Result<(), StoreError> {
         let mut connection = self.connection();
         let tx = connection.transaction()?;
@@ -228,6 +315,11 @@ impl SqliteStore {
 
     /// Delete a single revision. The containing policy (and its authz object)
     /// survives so that a new revision can be created under the same name.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::NotFound`] when the revision does not exist, and
+    /// [`StoreError::Sqlite`] when the delete fails.
     pub fn delete_policy_revision(
         &self,
         org_id: &str,
@@ -248,6 +340,15 @@ impl SqliteStore {
         Ok(())
     }
 
+    /// Create a policy group with an ACL entry copied from the
+    /// `policy_groups` container.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Invalid`] when the name or body is invalid,
+    /// [`StoreError::Conflict`] when the group already exists,
+    /// [`StoreError::NotFound`] when the organization has no `policy_groups`
+    /// container, and [`StoreError::Sqlite`] when the transaction fails.
     pub fn create_policy_group(
         &self,
         org_id: &str,
@@ -281,6 +382,13 @@ impl SqliteStore {
         })
     }
 
+    /// Load a policy group by name with its body decoded, or `None` when it does
+    /// not exist.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Compression`] when the stored body cannot be
+    /// decoded, and [`StoreError::Sqlite`] when the query fails.
     pub fn find_policy_group(
         &self,
         org_id: &str,
@@ -298,6 +406,13 @@ impl SqliteStore {
         decode_policy_group_option(group)
     }
 
+    /// Every policy group of an organization, ordered by name, with bodies
+    /// decoded.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Compression`] when a stored body cannot be
+    /// decoded, and [`StoreError::Sqlite`] when the query fails.
     pub fn list_policy_groups(&self, org_id: &str) -> Result<Vec<StoredPolicyGroup>, StoreError> {
         let connection = self.connection();
         let mut statement = connection.prepare(
@@ -314,6 +429,11 @@ impl SqliteStore {
 
     /// Delete a policy group and its associations. Policy revisions are left
     /// untouched, matching the upstream CASCADE behavior.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::NotFound`] when the group does not exist, and
+    /// [`StoreError::Sqlite`] when a statement or the commit fails.
     pub fn delete_policy_group(&self, org_id: &str, name: &str) -> Result<(), StoreError> {
         let mut connection = self.connection();
         let tx = connection.transaction()?;
@@ -338,7 +458,20 @@ impl SqliteStore {
     /// Associate a policy revision with a policy group. The policy, policy
     /// group and revision are created on demand. Returns the association and
     /// whether it was newly created.
-    #[allow(clippy::too_many_arguments)]
+    ///
+    /// Re-associating an existing `(group, policy)` pair moves it to the given
+    /// revision instead of failing, and reports `created = false`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Invalid`] when a name, revision id or body is
+    /// invalid, [`StoreError::Quota`] when the organization's policy-revision
+    /// ceiling is reached, [`StoreError::NotFound`] when a container is
+    /// missing, and [`StoreError::Sqlite`] when the transaction fails.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the upstream call names the group, the policy, the revision and both bodies in one request"
+    )]
     pub fn associate_policy_revision(
         &self,
         org_id: &str,
@@ -395,39 +528,36 @@ impl SqliteStore {
             )
             .optional()?;
 
-        let (id, created) = match existing_id {
-            Some(id) => {
-                tx.execute(
-                    "UPDATE policy_group_revision_associations
-                     SET policy_revision_id = ?2, policy_revision_revision_id = ?3,
-                         last_updated_by = ?4, updated_at = ?5
-                     WHERE id = ?1",
-                    params![id, revision_row_id, revision_id, creator_authz_id, now],
-                )?;
-                (id, false)
-            }
-            None => {
-                let id = new_id();
-                tx.execute(
-                    "INSERT INTO policy_group_revision_associations
-                     (id, org_id, policy_revision_id, policy_group_authz_id,
-                      policy_revision_name, policy_revision_revision_id, policy_group_name,
-                      last_updated_by, created_at, updated_at)
-                     VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?9)",
-                    params![
-                        id,
-                        org_id,
-                        revision_row_id,
-                        group_authz_id,
-                        policy_name,
-                        revision_id,
-                        group_name,
-                        creator_authz_id,
-                        now
-                    ],
-                )?;
-                (id, true)
-            }
+        let (id, created) = if let Some(id) = existing_id {
+            tx.execute(
+                "UPDATE policy_group_revision_associations
+                 SET policy_revision_id = ?2, policy_revision_revision_id = ?3,
+                     last_updated_by = ?4, updated_at = ?5
+                 WHERE id = ?1",
+                params![id, revision_row_id, revision_id, creator_authz_id, now],
+            )?;
+            (id, false)
+        } else {
+            let id = new_id();
+            tx.execute(
+                "INSERT INTO policy_group_revision_associations
+                 (id, org_id, policy_revision_id, policy_group_authz_id,
+                  policy_revision_name, policy_revision_revision_id, policy_group_name,
+                  last_updated_by, created_at, updated_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?9)",
+                params![
+                    id,
+                    org_id,
+                    revision_row_id,
+                    group_authz_id,
+                    policy_name,
+                    revision_id,
+                    group_name,
+                    creator_authz_id,
+                    now
+                ],
+            )?;
+            (id, true)
         };
         tx.commit()?;
 
@@ -444,6 +574,13 @@ impl SqliteStore {
         ))
     }
 
+    /// Load one group-to-policy association with the revision body decoded, or
+    /// `None` when the policy is not in the group.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Compression`] when the stored body cannot be
+    /// decoded, and [`StoreError::Sqlite`] when the query fails.
     pub fn find_policy_group_association(
         &self,
         org_id: &str,
@@ -467,6 +604,13 @@ impl SqliteStore {
         decode_policy_group_association_option(association)
     }
 
+    /// Every association of a policy group, ordered by policy name, with bodies
+    /// decoded.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Compression`] when a stored body cannot be
+    /// decoded, and [`StoreError::Sqlite`] when the query fails.
     pub fn list_policy_group_associations(
         &self,
         org_id: &str,
@@ -493,6 +637,12 @@ impl SqliteStore {
         Ok(associations)
     }
 
+    /// Names of the policy groups that reference one `(policy, revision)` pair,
+    /// in insertion order.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Sqlite`] when the query fails.
     pub fn list_policy_groups_for_revision(
         &self,
         org_id: &str,
@@ -517,6 +667,13 @@ impl SqliteStore {
         Ok(groups)
     }
 
+    /// Remove a policy from a policy group. The policy, its revision and the
+    /// group itself are left untouched.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::NotFound`] when the policy is not in the group,
+    /// and [`StoreError::Sqlite`] when the delete fails.
     pub fn delete_policy_group_association(
         &self,
         org_id: &str,
@@ -609,7 +766,10 @@ fn ensure_policy_group(
     Ok((id, authz_id))
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal helper that inserts a revision row; the columns are passed straight through"
+)]
 fn ensure_policy_revision(
     tx: &Transaction<'_>,
     org_id: &str,
@@ -649,7 +809,10 @@ fn ensure_policy_revision(
     Ok((id, body.into()))
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "internal helper mirroring the policy_revisions columns one-to-one"
+)]
 fn insert_revision(
     tx: &Transaction<'_>,
     id: &str,

@@ -2,7 +2,7 @@
 //!
 //! [`EmbeddedSearch`] evaluates the parsed query against the flattened
 //! documents in the relational store. [`OpenSearchBackend`] sends the query to
-//! a remote OpenSearch or Elasticsearch cluster and returns matching IDs,
+//! a remote `OpenSearch` or Elasticsearch cluster and returns matching IDs,
 //! which the API hydrates from the store.
 
 use crate::search::index;
@@ -15,10 +15,18 @@ use std::sync::Arc;
 
 /// The logical Chef search index being queried.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "the search index kinds are a closed set that must always map to an index and an id column"
+)]
 pub enum IndexKind {
+    /// The `node` index.
     Node,
+    /// The `role` index.
     Role,
+    /// The `environment` index.
     Environment,
+    /// The `client` index.
     Client,
     /// Any non-built-in index name is a data bag.
     DataBag(String),
@@ -61,11 +69,15 @@ impl IndexKind {
 #[derive(Debug, Clone)]
 pub struct SearchRequest {
     /// Store organization id, formatted as `chef_{org_id}` when sent to
-    /// OpenSearch.
+    /// `OpenSearch`.
     pub org_id: String,
+    /// Index to search.
     pub kind: IndexKind,
+    /// Parsed query to evaluate.
     pub query: Query,
+    /// Zero-based offset of the first hit to return.
     pub start: usize,
+    /// Maximum number of hits to return.
     pub rows: usize,
     /// Actor whose read ACLs should be applied by the embedded backend's
     /// local filtering. The API applies strict filtering centrally for both
@@ -76,16 +88,20 @@ pub struct SearchRequest {
 /// Matching document IDs in backend order.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SearchHits {
+    /// Number of documents that matched, before paging.
     pub total: usize,
+    /// Identifiers of the requested page, in backend order.
     pub ids: Vec<String>,
 }
 
 /// A flattened document ready to be sent to the index.
 #[derive(Debug, Clone)]
 pub struct SearchDocument {
-    /// Store identifier, used as the OpenSearch `_id`.
+    /// Store identifier, used as the `OpenSearch` `_id`.
     pub id: String,
+    /// Store organization id the document belongs to.
     pub org_id: String,
+    /// Index the document is written to.
     pub kind: IndexKind,
     /// Whitespace-tokenized `key__=__value` content.
     pub content: String,
@@ -93,15 +109,26 @@ pub struct SearchDocument {
 
 /// Errors surfaced by a search backend.
 #[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
 pub enum SearchError {
+    /// The query is invalid for this backend.
     #[error("invalid search query")]
     BadRequest,
+    /// The request to the backend failed at the transport level.
     #[error("search backend request failed: {0}")]
     Transport(#[from] reqwest::Error),
+    /// The backend answered with an error status.
     #[error("search backend returned status {status} for {url}")]
-    Backend { status: u16, url: String },
+    Backend {
+        /// HTTP status the backend returned.
+        status: u16,
+        /// Request URL, with any credentials redacted.
+        url: String,
+    },
+    /// The backend response could not be understood.
     #[error("invalid search backend response: {0}")]
     Response(String),
+    /// The configured backend cannot be used.
     #[error("invalid search configuration: {0}")]
     Configuration(String),
 }
@@ -127,6 +154,7 @@ impl SearchError {
 /// the number submitted.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct IndexOutcome {
+    /// Documents the backend confirmed in this write.
     pub acknowledged: usize,
 }
 
@@ -198,7 +226,14 @@ pub struct EmbeddedSearch {
     store: Arc<dyn MetadataStore>,
 }
 
+impl std::fmt::Debug for EmbeddedSearch {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("EmbeddedSearch").finish_non_exhaustive()
+    }
+}
+
 impl EmbeddedSearch {
+    /// An embedded backend reading from `store`.
     pub fn new(store: Arc<dyn MetadataStore>) -> Self {
         Self { store }
     }
@@ -270,6 +305,11 @@ impl SearchBackend for EmbeddedSearch {
 ///
 /// The embedded backend is the default. Remote backends require
 /// `search.url`, for example `http://localhost:9200`.
+///
+/// # Errors
+///
+/// Returns [`SearchError::Configuration`] when the remote backend is selected
+/// without a usable `search.url`.
 pub fn build_search_backend(
     config: &SearchConfig,
     store: Arc<dyn MetadataStore>,

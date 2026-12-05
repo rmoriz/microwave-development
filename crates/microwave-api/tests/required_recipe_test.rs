@@ -1,3 +1,6 @@
+//! The optional required-recipe endpoint: disabled, enabled, and the refusal
+//! cases for permissions, size and non-regular files.
+
 mod support;
 
 use axum::body::{to_bytes, Body};
@@ -22,10 +25,10 @@ async fn body_text(response: axum::response::Response) -> String {
     String::from_utf8(
         to_bytes(response.into_body(), usize::MAX)
             .await
-            .unwrap()
+            .expect("the response body can be collected")
             .to_vec(),
     )
-    .unwrap()
+    .expect("the response body is valid UTF-8")
 }
 
 #[tokio::test]
@@ -101,7 +104,7 @@ async fn enabled_required_recipe_requires_authentication_for_head() {
         response.headers().get("content-type").unwrap(),
         "text/plain; charset=utf-8"
     );
-    assert!(body_text(response).await.is_empty());
+    assert_eq!(body_text(response).await, "");
 
     let response = app
         .oneshot(signed("HEAD", path, "unknown-client"))

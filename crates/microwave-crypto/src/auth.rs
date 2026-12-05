@@ -1,3 +1,9 @@
+//! Canonical request construction and `X-Ops-Sign` header parsing.
+//!
+//! Chef clients authenticate by signing a canonical string built from the
+//! request method, path, body hash, timestamp and user id. This module builds
+//! that string for every supported protocol version.
+
 use crate::error::CryptoError;
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
@@ -6,10 +12,17 @@ use sha1::{Digest, Sha1};
 use sha2::Sha256;
 
 /// Supported `X-Ops-Sign` protocol versions.
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "the three sign versions are a closed protocol set that this workspace matches exhaustively; adding #[non_exhaustive] would only force wildcard arms"
+)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SignVersion {
+    /// Version 1.0: SHA-1 content hash, verbatim user id.
     V1_0,
+    /// Version 1.1: like 1.0 but the user id is hashed into the canonical string.
     V1_1,
+    /// Version 1.3: SHA-256 digest and the version 1.3 canonical layout.
     V1_3,
 }
 
@@ -33,16 +46,33 @@ impl SignVersion {
 /// The inputs needed to construct the canonical string that is signed.
 #[derive(Debug, Clone, Copy)]
 pub struct CanonicalRequest<'a> {
+    /// Upper- or lower-case HTTP method; it is uppercased before hashing.
     pub method: &'a str,
+    /// Request path, collapsed and stripped of a trailing slash before hashing.
     pub path: &'a str,
+    /// Raw request body; hashed with the digest the sign version requires.
     pub body: &'a [u8],
+    /// Chef user id (the client name).
     pub user_id: &'a str,
+    /// `X-Ops-Timestamp` value as an RFC 3339 string.
     pub timestamp: &'a str,
+    /// `X-Ops-Server-API-Version`; only used by version 1.3 and defaults to `0`.
     pub api_version: Option<&'a str>,
+    /// Protocol version that decides the canonical layout and digest.
     pub version: SignVersion,
 }
 
 /// Parse an `X-Ops-Sign` header, for example `algorithm=sha1;version=1.0;`.
+///
+/// A missing version, a version this server does not implement, or an
+/// algorithm that does not belong to the version is rejected.
+///
+/// # Errors
+///
+/// Returns [`CryptoError::MalformedSignHeader`] when a part is not `key=value`
+/// or the version is absent, [`CryptoError::UnsupportedSignVersion`] for an
+/// unknown version, and [`CryptoError::AlgorithmVersionMismatch`] when the
+/// named algorithm is not the one the version uses.
 pub fn parse_sign_header(value: &str) -> Result<SignVersion, CryptoError> {
     let mut algorithm = None;
     let mut version = None;
@@ -115,6 +145,11 @@ pub fn content_hash(body: &[u8], version: SignVersion) -> String {
 }
 
 /// Build the canonical request string used by the signature operation.
+///
+/// # Errors
+///
+/// Returns [`CryptoError::InvalidTimestamp`] when `request.timestamp` is not a
+/// valid RFC 3339 timestamp.
 pub fn canonical_request(request: &CanonicalRequest<'_>) -> Result<String, CryptoError> {
     let timestamp = canonical_time(request.timestamp)?;
     let body_hash = content_hash(request.body, request.version);

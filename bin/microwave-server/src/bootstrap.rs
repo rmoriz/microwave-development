@@ -4,7 +4,7 @@ use microwave_crypto::{
     public_key_pem_from_private,
 };
 use microwave_store::{
-    ActorType, MetadataStore, Permission, StoreError, BOOKSHELF_ACCESS_KEY_ID,
+    ActorType, Admin, MetadataStore, Permission, StoreError, BOOKSHELF_ACCESS_KEY_ID,
     BOOKSHELF_SECRET_ACCESS_KEY, BOOKSHELF_SECRET_GROUP, OBJECT_STORE_SECRET_GROUP,
     OBJECT_STORE_SECRET_NAME, OTEL_SECRET_GROUP, OTEL_SECRET_NAME, WEBUI_PRIVATE_KEY_NAME,
     WEBUI_PUBLIC_KEY_NAME, WEBUI_SECRET_GROUP,
@@ -23,7 +23,7 @@ use uuid::Uuid;
 /// silently given a new account; the operator must create or rename it first.
 /// Several replicas may start at once. When another replica wins the
 /// `create_user` race this re-reads the existing row instead of failing.
-pub async fn ensure_superuser(
+pub(crate) async fn ensure_superuser(
     store: &dyn MetadataStore,
     config: &Config,
 ) -> Result<(), Box<dyn std::error::Error>> {
@@ -31,47 +31,46 @@ pub async fn ensure_superuser(
     std::fs::create_dir_all(data_dir)?;
     let superuser = config.auth.superuser_name.clone();
 
-    let user = match store.find_user(&superuser).await? {
-        Some(user) => user,
-        None => {
-            if !store.list_users().await?.is_empty() {
-                return Err(format!(
-                    "configured superuser {superuser:?} does not exist; create it with \
-                     `microwave-ctl user-create {superuser}` or change auth.superuser_name"
-                )
-                .into());
+    let user = if let Some(user) = store.find_user(&superuser).await? {
+        user
+    } else {
+        if !store.list_users().await?.is_empty() {
+            return Err(format!(
+                "configured superuser {superuser:?} does not exist; create it with \
+                 `microwave-ctl user-create {superuser}` or change auth.superuser_name"
+            )
+            .into());
+        }
+        // The file is the only record of the generated password, so it is
+        // written before the account exists. Reusing an existing file also
+        // keeps a retry after a failed create on the same password.
+        let password_path = data_dir.join(format!("{superuser}.password"));
+        let password = match std::fs::read_to_string(&password_path) {
+            Ok(existing) if !existing.trim().is_empty() => existing.trim().to_string(),
+            _ => {
+                let password = format!("mw-{}", Uuid::new_v4().simple());
+                write_private_file(&password_path, &password)?;
+                password
             }
-            // The file is the only record of the generated password, so it is
-            // written before the account exists. Reusing an existing file also
-            // keeps a retry after a failed create on the same password.
-            let password_path = data_dir.join(format!("{superuser}.password"));
-            let password = match std::fs::read_to_string(&password_path) {
-                Ok(existing) if !existing.trim().is_empty() => existing.trim().to_string(),
-                _ => {
-                    let password = format!("mw-{}", Uuid::new_v4().simple());
-                    write_private_file(&password_path, &password)?;
-                    password
-                }
-            };
-            let hash = hash_password(&password)?;
-            let created = store
-                .create_user(
-                    &superuser,
-                    &format!("{superuser}@localhost"),
-                    &hash.hash_type,
-                    &hash.hash,
-                    &hash.salt,
-                    true,
-                )
-                .await;
-            match created {
-                Ok(user) => user,
-                Err(StoreError::Conflict(_)) => store
-                    .find_user(&superuser)
-                    .await?
-                    .ok_or("superuser creation lost a race but the user could not be read back")?,
-                Err(error) => return Err(error.into()),
-            }
+        };
+        let hash = hash_password(&password)?;
+        let created = store
+            .create_user(
+                &superuser,
+                &format!("{superuser}@localhost"),
+                &hash.hash_type,
+                &hash.hash,
+                &hash.salt,
+                Admin::Yes,
+            )
+            .await;
+        match created {
+            Ok(user) => user,
+            Err(StoreError::Conflict(_)) => store
+                .find_user(&superuser)
+                .await?
+                .ok_or("superuser creation lost a race but the user could not be read back")?,
+            Err(error) => return Err(error.into()),
         }
     };
 
@@ -179,7 +178,7 @@ async fn ensure_platform_acl(
 /// The pass re-inherits the global `users` container on the superuser, which
 /// carries the `server-admins` grants [`ensure_platform_acl`] just revoked, so
 /// the revoke is re-asserted here.
-pub async fn upgrade_legacy_acls(
+pub(crate) async fn upgrade_legacy_acls(
     store: &dyn MetadataStore,
     config: &Config,
 ) -> Result<u64, StoreError> {
@@ -203,6 +202,8 @@ fn write_private_file(path: &Path, contents: &str) -> Result<(), std::io::Error>
 }
 
 fn write_materialized_file(path: &Path, contents: &str, mode: u32) -> Result<(), std::io::Error> {
+    use std::io::Write;
+
     // A bare file name has an empty parent, which `DirBuilder` cannot create.
     let parent = path
         .parent()
@@ -225,7 +226,6 @@ fn write_materialized_file(path: &Path, contents: &str, mode: u32) -> Result<(),
         options.mode(mode);
     }
     let mut file = options.open(&temp)?;
-    use std::io::Write;
     let written = (|| -> std::io::Result<()> {
         file.write_all(contents.as_bytes())?;
         file.sync_all()
@@ -275,7 +275,7 @@ fn create_private_dirs(path: &Path) -> Result<(), std::io::Error> {
     }
 }
 
-/// Ensure a dedicated WebUI keypair exists and is materialized.
+/// Ensure a dedicated `WebUI` keypair exists and is materialized.
 ///
 /// The metadata store is the source of truth: a stored key wins over the
 /// import file, and a divergent materialized file is overwritten. Without a
@@ -283,7 +283,7 @@ fn create_private_dirs(path: &Path) -> Result<(), std::io::Error> {
 /// generated. Returns the public PEM when `auth.webui_key` is enabled.
 ///
 /// Only the public fingerprint is logged, never key material.
-pub async fn ensure_webui_key(
+pub(crate) async fn ensure_webui_key(
     config: &Config,
     store: &dyn MetadataStore,
 ) -> Result<Option<String>, Box<dyn std::error::Error>> {
@@ -400,7 +400,7 @@ fn write_error(path: &Path, error: &dyn std::fmt::Display) -> String {
 /// The store write uses [`MetadataStore`]'s atomic `set_secret_if_absent`
 /// primitive, so concurrent first starts of several replicas converge on a
 /// single secret instead of overwriting each other.
-pub async fn ensure_object_store_secret(
+pub(crate) async fn ensure_object_store_secret(
     config: &Config,
     store: &dyn MetadataStore,
 ) -> Result<String, Box<dyn std::error::Error>> {
@@ -471,7 +471,7 @@ pub async fn ensure_object_store_secret(
 
 /// Fill S3/Garage credentials from the secret store when configuration does
 /// not provide them. Explicit configuration always wins.
-pub async fn apply_bookshelf_secrets(
+pub(crate) async fn apply_bookshelf_secrets(
     config: &mut Config,
     store: &dyn MetadataStore,
 ) -> Result<(), Box<dyn std::error::Error>> {
@@ -504,7 +504,7 @@ pub async fn apply_bookshelf_secrets(
 /// every other organization stay unread. Each organization gets an entry even
 /// when a half is missing; the tenant validation reports the gap. Values are
 /// trimmed because an untrimmed key never signs a request correctly.
-pub async fn load_org_credentials(
+pub(crate) async fn load_org_credentials(
     store: &dyn MetadataStore,
     orgs: &BTreeSet<String>,
 ) -> Result<BTreeMap<String, OrgCredentials>, StoreError> {
@@ -540,7 +540,7 @@ pub async fn load_org_credentials(
 /// `microwave-ctl set-secret otel headers` writes it. The block is validated
 /// again afterwards so a malformed stored value fails closed at startup instead
 /// of failing on the first export. An absent secret is not an error.
-pub async fn apply_otel_secrets(
+pub(crate) async fn apply_otel_secrets(
     config: &mut Config,
     store: &dyn MetadataStore,
 ) -> Result<(), Box<dyn std::error::Error>> {
@@ -569,7 +569,7 @@ pub async fn apply_otel_secrets(
 #[cfg(test)]
 mod tests {
     use super::*;
-    use microwave_store::SqliteStore;
+    use microwave_store::{SqliteStore, Validator};
 
     fn scratch_config(data_dir: &Path) -> Config {
         let mut config = Config::default();
@@ -594,7 +594,7 @@ mod tests {
             )
             .unwrap();
         let client = store
-            .create_client_with_acl(&org.id, "web1", false, false, None)
+            .create_client_with_acl(&org.id, "web1", Validator::No, Admin::No, None)
             .unwrap();
         for permission in Permission::ALL {
             store
@@ -664,7 +664,11 @@ mod tests {
 
         apply_otel_secrets(&mut config, &store).await.unwrap();
 
-        assert!(config.otel.headers.is_empty());
+        assert!(
+            config.otel.headers.is_empty(),
+            "expected no headers, got {:?}",
+            config.otel.headers
+        );
     }
 
     #[tokio::test]
@@ -966,10 +970,13 @@ mod superuser_tests {
             .expect("configured superuser");
         assert!(user.admin);
         assert!(store.find_user("pivotal").unwrap().is_none());
-        assert!(!store
-            .find_actor_keys(&user.id, ActorType::User)
-            .unwrap()
-            .is_empty());
+        assert!(
+            !store
+                .find_actor_keys(&user.id, ActorType::User)
+                .unwrap()
+                .is_empty(),
+            "the superuser must get an actor key"
+        );
         assert!(data_dir.path().join("root.pem").is_file());
         assert!(data_dir.path().join("root.password").is_file());
     }
@@ -982,7 +989,14 @@ mod superuser_tests {
         config.auth.superuser_name = "root".into();
         let store = SqliteStore::open_in_memory().unwrap();
         store
-            .create_user("pivotal", "pivotal@localhost", "bcrypt", "h", "s", true)
+            .create_user(
+                "pivotal",
+                "pivotal@localhost",
+                "bcrypt",
+                "h",
+                "s",
+                Admin::Yes,
+            )
             .unwrap();
 
         let error = ensure_superuser(&store, &config)
@@ -1025,7 +1039,7 @@ mod superuser_tests {
         let stored = microwave_crypto::PasswordHash {
             hash: user.password_hash.clone(),
             salt: user.password_salt.clone(),
-            hash_type: user.hash_type.clone(),
+            hash_type: user.hash_type,
         };
         assert!(microwave_crypto::verify_password(
             "preset-password",
@@ -1214,12 +1228,16 @@ mod webui_tests {
     /// set; the explicit `chmod` before the rename must still yield `0644`.
     #[tokio::test]
     async fn materialized_modes_are_exact_under_a_0077_umask() {
+        // SAFETY: `libc::umask` only stores a process-wide mode mask and returns
+        // the previous one; the test restores it right after the call under test.
         let previous = unsafe { libc::umask(0o077) };
         let data_dir = tempfile::tempdir().unwrap();
         let store = SqliteStore::open_in_memory().unwrap();
         let config = webui_config(data_dir.path());
 
         let result = ensure_webui_key(&config, &store).await;
+        // SAFETY: restores the mask read above; no other thread of this test
+        // creates files while the reduced mask is in effect.
         unsafe { libc::umask(previous) };
         result.unwrap().unwrap();
 

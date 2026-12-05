@@ -17,14 +17,14 @@ impl PostgresStore {
     pub(crate) fn quota_metrics(&self) -> Option<Arc<Metrics>> {
         self.metrics
             .read()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone()
     }
 
     pub(crate) fn quota_limit(&self, org_id: &str, kind: QuotaKind) -> Option<u64> {
         self.quotas
             .read()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .limit(org_id, kind)
     }
 
@@ -143,21 +143,21 @@ async fn count_quota(
         .fetch_one(&mut **tx)
         .await
         .map_err(db)?;
-    Ok(count as u64)
+    u64::try_from(count).map_err(|_| StoreError::Invalid("negative quota count".into()))
 }
 
 impl microwave_store::QuotaRepository for PostgresStore {
     fn set_quotas(&self, policy: QuotaPolicy) {
         self.quotas
             .write()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .replace(policy);
     }
 
     fn set_org_quotas(&self, org_id: &str, quotas: Option<OrgQuotas>) {
         self.quotas
             .write()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .set_org(org_id, quotas);
     }
 

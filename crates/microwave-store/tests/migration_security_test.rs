@@ -1,3 +1,5 @@
+//! Password-reset rows must never appear in a snapshot export.
+
 use microwave_store::{KvPairRow, SqliteStore};
 
 #[test]

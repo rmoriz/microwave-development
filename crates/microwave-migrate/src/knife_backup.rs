@@ -1,6 +1,6 @@
 //! Offline importer for `knife-ec-backup` repositories.
 //!
-//! `knife ec backup` writes a ChefFS repository rather than a database dump:
+//! `knife ec backup` writes a `ChefFS` repository rather than a database dump:
 //! users and their ACLs, one directory per organization, API objects as JSON,
 //! cookbooks as directories with `metadata.rb`/`metadata.json` and an optional
 //! `status.json`, plus optional `key_dump.json`/`key_table_dump.json` files.
@@ -70,31 +70,57 @@ const PERMISSIONS: [&str; 5] = ["create", "read", "update", "delete", "grant"];
 /// Counts and warnings produced by parsing one backup directory.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct KnifeBackupSummary {
+    /// Users read from `users/`.
     pub users: usize,
+    /// Global user ACL files applied.
     pub user_acls: usize,
+    /// Organizations read from `organizations/`.
     pub organizations: usize,
+    /// Organization membership rows created.
     pub org_user_associations: usize,
+    /// Pending organization invitations seen.
     pub org_user_invitations: usize,
+    /// Clients read from each organization.
     pub clients: usize,
+    /// Client and user keys read from the backup.
     pub actor_keys: usize,
+    /// Organization containers read.
     pub containers: usize,
+    /// Organization groups read, defaults included.
     pub groups: usize,
+    /// Nodes read.
     pub nodes: usize,
+    /// Roles read.
     pub roles: usize,
+    /// Environments read.
     pub environments: usize,
+    /// Data bags read.
     pub data_bags: usize,
+    /// Data bag items read.
     pub data_bag_items: usize,
+    /// Cookbooks read.
     pub cookbooks: usize,
+    /// Cookbook versions read.
     pub cookbook_versions: usize,
+    /// Cookbook files seen in versions.
     pub cookbook_files: usize,
+    /// Cookbook artifacts read.
     pub cookbook_artifacts: usize,
+    /// Cookbook artifact versions read.
     pub cookbook_artifact_versions: usize,
+    /// Policies read.
     pub policies: usize,
+    /// Policy revisions read.
     pub policy_revisions: usize,
+    /// Policy groups read.
     pub policy_groups: usize,
+    /// Distinct cookbook file checksums.
     pub checksums: usize,
+    /// Organization object ACL files applied.
     pub acls: usize,
+    /// Cookbook blobs staged for the object store.
     pub blobs: usize,
+    /// Non-fatal skips, one human-readable line each.
     pub warnings: Vec<String>,
 }
 
@@ -140,8 +166,11 @@ impl KnifeBackupSummary {
 /// under `(org_id, checksum)` before the snapshot is imported.
 #[derive(Clone)]
 pub struct KnifeBackupPlan {
+    /// Store rows parsed from the backup, with all authz relationships.
     pub snapshot: StoreSnapshot,
+    /// Cookbook blobs to write to the object store before the import.
     pub blobs: Vec<BackupBlob>,
+    /// Counts and warnings from parsing the backup.
     pub summary: KnifeBackupSummary,
     /// ACL targets present in the backup, including targets whose ACEs are
     /// empty. Used by `--replace-acls`.
@@ -151,6 +180,10 @@ pub struct KnifeBackupPlan {
     pub group_authz_ids: Vec<String>,
 }
 
+#[expect(
+    clippy::missing_fields_in_debug,
+    reason = "the snapshot can hold a whole installation; Debug only summarises the plan"
+)]
 impl std::fmt::Debug for KnifeBackupPlan {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter
@@ -236,6 +269,14 @@ struct KeyIdentity {
     org_name: Option<String>,
 }
 
+/// Which ACL body an ACL file carries: a global user ACL or an organization
+/// object ACL. They resolve actors and groups differently.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum AclScope {
+    User,
+    Organization,
+}
+
 #[derive(Debug, Clone)]
 struct PendingAcl {
     path: PathBuf,
@@ -246,6 +287,13 @@ struct PendingAcl {
 
 /// Parse a `knife-ec-backup` directory without touching a database or object
 /// store. This is also the dry-run path.
+///
+/// # Errors
+///
+/// Returns [`MigrateError::InvalidBackup`] when `input` is not a backup
+/// directory or holds a malformed or symlinked user, organization, or object
+/// file, and [`MigrateError::Read`] / [`MigrateError::InvalidJson`] for
+/// unreadable or undecodable files.
 pub fn prepare_knife_backup(input: &Path) -> Result<KnifeBackupPlan, MigrateError> {
     if !input.is_dir() {
         return Err(MigrateError::InvalidBackup {
@@ -281,6 +329,11 @@ pub fn prepare_knife_backup(input: &Path) -> Result<KnifeBackupPlan, MigrateErro
 
 /// Import a backup into `<data_dir>/microwave.db` and
 /// `<data_dir>/bookshelf`, using the default compression.
+///
+/// # Errors
+///
+/// Returns the [`prepare_knife_backup`] failures and the
+/// [`apply_knife_backup_plan_sqlite`] failures when the plan cannot be applied.
 pub fn import_knife_backup(
     data_dir: &Path,
     input: &Path,
@@ -295,6 +348,11 @@ pub fn import_knife_backup(
 
 /// Import a backup into a SQLite data directory with an explicit compression
 /// mode and object-store root.
+///
+/// # Errors
+///
+/// Returns the [`prepare_knife_backup`] failures and the
+/// [`apply_knife_backup_plan_sqlite`] failures when the plan cannot be applied.
 pub fn import_knife_backup_to(
     data_dir: &Path,
     input: &Path,
@@ -306,6 +364,12 @@ pub fn import_knife_backup_to(
 }
 
 /// Import a backup into PostgreSQL using the default compression.
+///
+/// # Errors
+///
+/// Returns the [`prepare_knife_backup`] failures, the
+/// [`apply_knife_backup_plan_postgres`] failures, and
+/// [`MigrateError::InvalidDatabaseUrl`] for a non-PostgreSQL URL.
 pub fn import_knife_backup_postgres(
     database_url: &str,
     input: &Path,
@@ -320,6 +384,12 @@ pub fn import_knife_backup_postgres(
 }
 
 /// Import a backup into PostgreSQL with an explicit compression mode.
+///
+/// # Errors
+///
+/// Returns the [`prepare_knife_backup`] failures, the
+/// [`apply_knife_backup_plan_postgres`] failures, and
+/// [`MigrateError::InvalidDatabaseUrl`] for a non-PostgreSQL URL.
 pub fn import_knife_backup_postgres_with_compression(
     database_url: &str,
     input: &Path,
@@ -330,7 +400,7 @@ pub fn import_knife_backup_postgres_with_compression(
     apply_knife_backup_plan_postgres(database_url, &plan, bookshelf_dir, compression)
 }
 
-fn validate_apply_options(options: &KnifeBackupApplyOptions) -> Result<(), MigrateError> {
+fn validate_apply_options(options: KnifeBackupApplyOptions) -> Result<(), MigrateError> {
     if options.replace_user_credentials && !options.merge_users {
         return Err(MigrateError::Config(
             "--replace-user-credentials requires --merge-users".into(),
@@ -340,6 +410,13 @@ fn validate_apply_options(options: &KnifeBackupApplyOptions) -> Result<(), Migra
 }
 
 /// Apply an already-parsed backup to SQLite with default merge behavior.
+///
+/// # Errors
+///
+/// Returns [`MigrateError::Store`] when the store cannot be opened or written,
+/// [`MigrateError::ExistingUser`] for a user the target already holds under a
+/// different id, and [`MigrateError::ObjectStore`] when a blob cannot be
+/// stored.
 pub fn apply_knife_backup_plan_sqlite(
     data_dir: &Path,
     plan: &KnifeBackupPlan,
@@ -356,6 +433,14 @@ pub fn apply_knife_backup_plan_sqlite(
 }
 
 /// Apply an already-parsed backup to SQLite with explicit merge behavior.
+///
+/// # Errors
+///
+/// Returns [`MigrateError::Config`] for an inconsistent option combination,
+/// [`MigrateError::Store`] when the store cannot be opened or written,
+/// [`MigrateError::ExistingUser`] for a user the target already holds under a
+/// different id, and [`MigrateError::ObjectStore`] when a blob cannot be
+/// stored.
 pub fn apply_knife_backup_plan_sqlite_with_options(
     data_dir: &Path,
     plan: &KnifeBackupPlan,
@@ -363,7 +448,7 @@ pub fn apply_knife_backup_plan_sqlite_with_options(
     compression: Compression,
     options: &KnifeBackupApplyOptions,
 ) -> Result<KnifeBackupSummary, MigrateError> {
-    validate_apply_options(options)?;
+    validate_apply_options(*options)?;
     let store = microwave_store::SqliteStore::open_with_compression(
         &data_dir.join(DATABASE_FILE),
         compression,
@@ -388,7 +473,7 @@ pub fn apply_knife_backup_plan_sqlite_with_options(
     let plan = reconcile_global_groups(plan, &existing_groups);
     let plan = reconcile_global_containers(&plan, &existing_containers);
     let (mut plan, merged_admins) =
-        reconcile_users(&plan, &existing_users, &existing_default_keys, options)?;
+        reconcile_users(&plan, &existing_users, &existing_default_keys, *options)?;
     let existing = store.export_snapshot_with_options(false)?;
     let merge = merge_snapshot_into(&existing, &mut plan.snapshot);
     apply_merge_to_plan(&mut plan, &merge);
@@ -425,6 +510,14 @@ pub fn apply_knife_backup_plan_sqlite_with_options(
 }
 
 /// Apply an already-parsed backup to PostgreSQL with default merge behavior.
+///
+/// # Errors
+///
+/// Returns [`MigrateError::InvalidDatabaseUrl`] for a non-PostgreSQL URL,
+/// [`MigrateError::Store`] when the store cannot be opened or written,
+/// [`MigrateError::ExistingUser`] for a user the target already holds under a
+/// different id, and [`MigrateError::ObjectStore`] when a blob cannot be
+/// stored.
 pub fn apply_knife_backup_plan_postgres(
     database_url: &str,
     plan: &KnifeBackupPlan,
@@ -441,6 +534,15 @@ pub fn apply_knife_backup_plan_postgres(
 }
 
 /// Apply an already-parsed backup to PostgreSQL with explicit merge behavior.
+///
+/// # Errors
+///
+/// Returns [`MigrateError::Config`] for an inconsistent option combination,
+/// [`MigrateError::InvalidDatabaseUrl`] for a non-PostgreSQL URL,
+/// [`MigrateError::Store`] when the store cannot be opened or written,
+/// [`MigrateError::ExistingUser`] for a user the target already holds under a
+/// different id, and [`MigrateError::ObjectStore`] when a blob cannot be
+/// stored.
 pub fn apply_knife_backup_plan_postgres_with_options(
     database_url: &str,
     plan: &KnifeBackupPlan,
@@ -448,7 +550,7 @@ pub fn apply_knife_backup_plan_postgres_with_options(
     compression: Compression,
     options: &KnifeBackupApplyOptions,
 ) -> Result<KnifeBackupSummary, MigrateError> {
-    validate_apply_options(options)?;
+    validate_apply_options(*options)?;
     validate_postgres_url(database_url)?;
     let runtime = runtime()?;
     let store = runtime.block_on(
@@ -478,7 +580,7 @@ pub fn apply_knife_backup_plan_postgres_with_options(
     let plan = reconcile_global_groups(plan, &existing_groups);
     let plan = reconcile_global_containers(&plan, &existing_containers);
     let (mut plan, merged_admins) =
-        reconcile_users(&plan, &existing_users, &existing_default_keys, options)?;
+        reconcile_users(&plan, &existing_users, &existing_default_keys, *options)?;
     let existing = runtime.block_on(store.export_snapshot_with_options(false))?;
     let merge = merge_snapshot_into(&existing, &mut plan.snapshot);
     apply_merge_to_plan(&mut plan, &merge);
@@ -661,7 +763,7 @@ fn merged_admin_states(
     snapshot: &StoreSnapshot,
     matched: &[User],
     merged_ids: &HashSet<String>,
-    options: &KnifeBackupApplyOptions,
+    options: KnifeBackupApplyOptions,
 ) -> Vec<MergedUserAdmin> {
     matched
         .iter()
@@ -683,7 +785,7 @@ fn merged_admin_states(
                 id: existing.id.clone(),
                 authz_id: existing.authz_id.clone(),
                 username: existing.username.clone(),
-                admin: source.map(|user| user.admin).unwrap_or(existing.admin),
+                admin: source.map_or(existing.admin, |user| user.admin),
                 previous_admin: existing.admin,
                 remove_target_default_key: options.replace_user_credentials
                     && merged_ids.contains(&existing.id)
@@ -697,7 +799,7 @@ fn reconcile_users(
     plan: &KnifeBackupPlan,
     existing: &[User],
     existing_default_keys: &HashSet<String>,
-    options: &KnifeBackupApplyOptions,
+    options: KnifeBackupApplyOptions,
 ) -> Result<(KnifeBackupPlan, Vec<MergedUserAdmin>), MigrateError> {
     let mut id_replacements: HashMap<String, String> = HashMap::new();
     let mut authz_replacements: HashMap<String, String> = HashMap::new();
@@ -749,6 +851,54 @@ fn reconcile_users(
     let mut snapshot = plan.snapshot.clone();
     let mut acl_targets = plan.acl_targets.clone();
     let mut summary = plan.summary.clone();
+    rewrite_merged_user_ids(
+        &mut snapshot,
+        acl_targets.as_mut_slice(),
+        &mut summary,
+        &merged_users,
+        existing_default_keys,
+        &id_replacements,
+        &authz_replacements,
+        options,
+    );
+    let merged_admins = if options.merge_users {
+        merged_admin_states(&snapshot, &matched_users, &merged_ids, options)
+    } else {
+        Vec::new()
+    };
+
+    Ok((
+        KnifeBackupPlan {
+            snapshot,
+            blobs: plan.blobs.clone(),
+            summary,
+            acl_targets,
+            group_authz_ids: plan.group_authz_ids.clone(),
+        },
+        merged_admins,
+    ))
+}
+
+/// Rewrite every user reference in `snapshot` and `acl_targets` to the ids the
+/// target already uses, and reconcile merged users' keys and profiles.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "each argument is a distinct slice of the plan being rewritten in place"
+)]
+fn rewrite_merged_user_ids(
+    snapshot: &mut StoreSnapshot,
+    acl_targets: &mut [String],
+    summary: &mut KnifeBackupSummary,
+    merged_users: &[User],
+    existing_default_keys: &HashSet<String>,
+    id_replacements: &HashMap<String, String>,
+    authz_replacements: &HashMap<String, String>,
+    options: KnifeBackupApplyOptions,
+) {
+    let merged_ids: HashSet<String> = merged_users
+        .iter()
+        .map(|existing| existing.id.clone())
+        .collect();
     let replace_id = |value: &mut String| {
         if let Some(replacement) = id_replacements.get(value) {
             *value = replacement.clone();
@@ -789,7 +939,7 @@ fn reconcile_users(
             .actor_keys
             .saturating_sub(before.saturating_sub(snapshot.actor_keys.len()));
     }
-    for existing in &merged_users {
+    for existing in merged_users {
         if !snapshot
             .actor_keys
             .iter()
@@ -827,53 +977,185 @@ fn reconcile_users(
     for row in &mut snapshot.authz_group_actors {
         replace_authz(&mut row.actor_authz_id);
     }
-    for target in &mut acl_targets {
+    for target in acl_targets.iter_mut() {
         replace_authz(target);
     }
     summary.warnings.sort();
     summary.warnings.dedup();
-    let merged_admins = if options.merge_users {
-        merged_admin_states(&snapshot, &matched_users, &merged_ids, options)
-    } else {
-        Vec::new()
-    };
+}
 
-    Ok((
-        KnifeBackupPlan {
-            snapshot,
-            blobs: plan.blobs.clone(),
-            summary,
-            acl_targets,
-            group_authz_ids: plan.group_authz_ids.clone(),
-        },
-        merged_admins,
-    ))
+/// Resolve a user's password hash, salt, and hash type from the key dump,
+/// falling back to the user file and then to bcrypt.
+fn user_credentials(dump: Option<&KeyDumpUser>, value: &Value) -> (String, String, String) {
+    let Some(dump) = dump else {
+        return (
+            string_field(value, "password_hash")
+                .or_else(|| string_field(value, "hashed_password"))
+                .unwrap_or_default(),
+            string_field(value, "password_salt")
+                .or_else(|| string_field(value, "salt"))
+                .unwrap_or_default(),
+            string_field(value, "hash_type").unwrap_or_else(|| "bcrypt".into()),
+        );
+    };
+    let hash_type = if dump.hash_type.is_empty() {
+        string_field(value, "hash_type").unwrap_or_else(|| "bcrypt".into())
+    } else {
+        dump.hash_type.clone()
+    };
+    (
+        dump.password_hash.clone(),
+        dump.password_salt.clone(),
+        hash_type,
+    )
+}
+
+/// Resolve a user's timestamps from the key dump, falling back to the user file
+/// and then to the crawl timestamp.
+fn user_timestamps(
+    dump: Option<&KeyDumpUser>,
+    value: &Value,
+    generated_at: &str,
+) -> (String, String) {
+    let created_at = dump
+        .as_ref()
+        .and_then(|dump| dump.created_at.clone())
+        .or_else(|| timestamp_field(value, "created_at"))
+        .unwrap_or_else(|| generated_at.to_string());
+    let updated_at = dump
+        .and_then(|dump| dump.updated_at.clone())
+        .or_else(|| timestamp_field(value, "updated_at"))
+        .unwrap_or_else(|| created_at.clone());
+    (created_at, updated_at)
+}
+
+/// Header fields every cookbook version needs, resolved from metadata.
+struct CookbookHeader {
+    name: String,
+    version: String,
+    metadata: Map<String, Value>,
+}
+
+/// Render a cookbook version's manifest body with its per-segment file lists.
+#[expect(
+    clippy::fn_params_excessive_bools,
+    reason = "the bool is the version's frozen flag, which the manifest stores verbatim; a wrapper enum would only be converted back here"
+)]
+fn cookbook_manifest(
+    name: &str,
+    version: &str,
+    frozen: bool,
+    metadata: &Map<String, Value>,
+    segments: &mut BTreeMap<&str, Vec<Value>>,
+) -> Result<String, MigrateError> {
+    let mut manifest = Map::new();
+    manifest.insert("name".into(), json!(format!("{name}-{version}")));
+    manifest.insert("cookbook_name".into(), json!(name));
+    manifest.insert("version".into(), json!(version));
+    manifest.insert("json_class".into(), json!("Chef::CookbookVersion"));
+    manifest.insert("chef_type".into(), json!("cookbook_version"));
+    manifest.insert("frozen?".into(), json!(frozen));
+    manifest.insert("metadata".into(), Value::Object(metadata.clone()));
+    for segment in SEGMENTS {
+        manifest.insert(
+            segment.into(),
+            Value::Array(segments.remove(segment).unwrap_or_default()),
+        );
+    }
+    serde_json::to_string(&Value::Object(manifest)).map_err(MigrateError::InvalidJson)
+}
+
+/// Directory name, identifier, metadata, name, and version of one artifact.
+struct ArtifactHeader {
+    name: String,
+    identifier: String,
+    version: String,
+    metadata: Map<String, Value>,
+}
+
+/// Render a cookbook artifact's manifest body with its per-segment file lists.
+fn artifact_manifest(
+    name: &str,
+    identifier: &str,
+    version: &str,
+    metadata: &Map<String, Value>,
+    all_files: Vec<Value>,
+    mut segments: BTreeMap<&str, Vec<Value>>,
+) -> Result<String, MigrateError> {
+    let mut manifest = Map::new();
+    manifest.insert("name".into(), json!(name));
+    manifest.insert("identifier".into(), json!(identifier));
+    manifest.insert("version".into(), json!(version));
+    manifest.insert("metadata".into(), Value::Object(metadata.clone()));
+    manifest.insert("all_files".into(), Value::Array(all_files));
+    for segment in SEGMENTS {
+        manifest.insert(
+            segment.into(),
+            Value::Array(segments.remove(segment).unwrap_or_default()),
+        );
+    }
+    serde_json::to_string(&Value::Object(manifest)).map_err(MigrateError::InvalidJson)
+}
+
+/// Cookbook metadata text and the three columns derived from it.
+struct CookbookMetadataColumns {
+    text: String,
+    attributes: Option<String>,
+    dependencies: Option<String>,
+    long_description: Option<String>,
+}
+
+/// Serialize a cookbook's metadata text and its three derived columns.
+fn cookbook_metadata_columns(
+    metadata: &Map<String, Value>,
+) -> Result<CookbookMetadataColumns, MigrateError> {
+    let metadata_text = serde_json::to_string(&Value::Object(metadata.clone()))
+        .map_err(MigrateError::InvalidJson)?;
+    let meta_attributes = metadata
+        .get("attributes")
+        .filter(|value| !value.is_null())
+        .and_then(|value| serde_json::to_string(value).ok());
+    let meta_deps = metadata
+        .get("dependencies")
+        .filter(|value| !value.is_null())
+        .and_then(|value| serde_json::to_string(value).ok());
+    let meta_long_desc = match metadata.get("long_description") {
+        Some(Value::String(text)) => Some(text.clone()),
+        Some(value) if !value.is_null() => serde_json::to_string(value).ok(),
+        _ => None,
+    };
+    Ok(CookbookMetadataColumns {
+        text: metadata_text,
+        attributes: meta_attributes,
+        dependencies: meta_deps,
+        long_description: meta_long_desc,
+    })
 }
 
 fn preserve_user_profile(user: &mut UserRow, existing: &User) {
     if !existing.password_hash.is_empty() {
-        user.password_hash = existing.password_hash.clone();
-        user.password_salt = existing.password_salt.clone();
+        user.password_hash.clone_from(&existing.password_hash);
+        user.password_salt.clone_from(&existing.password_salt);
         if !existing.hash_type.is_empty() {
-            user.hash_type = existing.hash_type.clone();
+            user.hash_type.clone_from(&existing.hash_type);
         }
     }
     user.admin = existing.admin;
     user.recovery_authentication_enabled = existing.recovery_authentication_enabled;
-    preserve_option(&mut user.email, &existing.email);
+    preserve_option(&mut user.email, existing.email.as_deref());
     preserve_option(
         &mut user.external_authentication_uid,
-        &existing.external_authentication_uid,
+        existing.external_authentication_uid.as_deref(),
     );
-    preserve_option(&mut user.display_name, &existing.display_name);
-    preserve_option(&mut user.first_name, &existing.first_name);
-    preserve_option(&mut user.middle_name, &existing.middle_name);
-    preserve_option(&mut user.last_name, &existing.last_name);
+    preserve_option(&mut user.display_name, existing.display_name.as_deref());
+    preserve_option(&mut user.first_name, existing.first_name.as_deref());
+    preserve_option(&mut user.middle_name, existing.middle_name.as_deref());
+    preserve_option(&mut user.last_name, existing.last_name.as_deref());
 }
 
-fn preserve_option(target: &mut Option<String>, existing: &Option<String>) {
-    if existing.as_deref().is_some_and(|value| !value.is_empty()) {
-        *target = existing.clone();
+fn preserve_option(target: &mut Option<String>, existing: Option<&str>) {
+    if let Some(value) = existing.filter(|value| !value.is_empty()) {
+        *target = Some(value.to_string());
     }
 }
 
@@ -1348,37 +1630,9 @@ impl Builder {
                 .or_else(|| usable_id(string_field(&value, "authz_id")))
                 .unwrap_or_else(|| stable_id(&format!("user:authz:{username}")));
 
-            let (password_hash, password_salt, hash_type) = match dump.as_ref() {
-                Some(dump) => (
-                    dump.password_hash.clone(),
-                    dump.password_salt.clone(),
-                    if dump.hash_type.is_empty() {
-                        string_field(&value, "hash_type").unwrap_or_else(|| "bcrypt".into())
-                    } else {
-                        dump.hash_type.clone()
-                    },
-                ),
-                None => (
-                    string_field(&value, "password_hash")
-                        .or_else(|| string_field(&value, "hashed_password"))
-                        .unwrap_or_default(),
-                    string_field(&value, "password_salt")
-                        .or_else(|| string_field(&value, "salt"))
-                        .unwrap_or_default(),
-                    string_field(&value, "hash_type").unwrap_or_else(|| "bcrypt".into()),
-                ),
-            };
-
-            let created_at = dump
-                .as_ref()
-                .and_then(|dump| dump.created_at.clone())
-                .or_else(|| timestamp_field(&value, "created_at"))
-                .unwrap_or_else(|| self.generated_at.clone());
-            let updated_at = dump
-                .as_ref()
-                .and_then(|dump| dump.updated_at.clone())
-                .or_else(|| timestamp_field(&value, "updated_at"))
-                .unwrap_or_else(|| created_at.clone());
+            let (password_hash, password_salt, hash_type) = user_credentials(dump.as_ref(), &value);
+            let (created_at, updated_at) =
+                user_timestamps(dump.as_ref(), &value, &self.generated_at);
 
             self.ensure_authz(&authz_id, "actor", None);
             self.user_authz.insert(username.clone(), authz_id.clone());
@@ -1422,7 +1676,7 @@ impl Builder {
                 self.inline_keys.push(InlineKey {
                     actor_id: id,
                     actor_type: "user",
-                    actor_name: username.clone(),
+                    actor_name: username,
                     org_name: None,
                     public_key,
                 });
@@ -1481,9 +1735,9 @@ impl Builder {
                 Err(message) => {
                     if key_name == "default" {
                         self.skipped_default_keys.insert(KeyIdentity {
-                            actor_type: actor_type.clone(),
+                            actor_type,
                             actor_name: name.clone(),
-                            org_name: org_name.clone(),
+                            org_name,
                         });
                     }
                     self.warn(format!(
@@ -1672,7 +1926,7 @@ impl Builder {
         self.read_clients(&name, dir)?;
         self.read_containers(&name, dir)?;
         self.read_groups(&name, dir)?;
-        self.ensure_default_policy(&name)?;
+        self.ensure_default_policy(&name);
         self.read_nodes(&name, dir)?;
         self.read_named_objects(&name, dir)?;
         self.read_data_bags(&name, dir)?;
@@ -1737,7 +1991,7 @@ impl Builder {
                 self.inline_keys.push(InlineKey {
                     actor_id: id,
                     actor_type: "client",
-                    actor_name: name.clone(),
+                    actor_name: name,
                     org_name: Some(org_name.to_string()),
                     public_key,
                 });
@@ -1895,9 +2149,9 @@ impl Builder {
         }
     }
 
-    fn ensure_default_policy(&mut self, org_name: &str) -> Result<(), MigrateError> {
+    fn ensure_default_policy(&mut self, org_name: &str) {
         let Some(org_id) = self.org_ids.get(org_name).cloned() else {
-            return Ok(());
+            return;
         };
         for container in DEFAULT_CONTAINERS {
             if self
@@ -1943,7 +2197,6 @@ impl Builder {
                 self.summary.groups += 1;
             }
         }
-        Ok(())
     }
 
     fn read_nodes(&mut self, org_name: &str, dir: &Path) -> Result<(), MigrateError> {
@@ -2139,80 +2392,14 @@ impl Builder {
         let Some(org_id) = self.org_ids.get(org_name).cloned() else {
             return Ok(());
         };
-        let dir_name = dir_name(dir).unwrap_or_default();
-        let (dir_cookbook, dir_version) = split_cookbook_dir(&dir_name);
-        let metadata_path_json = dir.join("metadata.json");
-        let metadata_path_rb = dir.join("metadata.rb");
-        let metadata_source = if metadata_path_json.is_file() {
-            let value = read_json(&metadata_path_json)?;
-            value
-                .as_object()
-                .ok_or_else(|| MigrateError::InvalidBackup {
-                    path: metadata_path_json.clone(),
-                    message: "metadata.json is not an object".into(),
-                })?;
-            value
-        } else if metadata_path_rb.is_file() {
-            parse_metadata_rb(&metadata_path_rb)?
-        } else {
-            self.warn(format!(
-                "cookbook {} has no metadata.rb or metadata.json; using the directory name",
-                dir.display()
-            ));
-            Value::Object(Map::new())
-        };
-
-        let Some(name) = string_field(&metadata_source, "name")
-            .or_else(|| dir_cookbook.clone())
-            .or_else(|| Some(dir_name.clone()))
+        let Some(CookbookHeader {
+            name,
+            version,
+            metadata,
+        }) = self.cookbook_header(dir)?
         else {
-            self.warn(format!(
-                "skipping cookbook {} without a name",
-                dir.display()
-            ));
             return Ok(());
         };
-        let Some(version) =
-            string_field(&metadata_source, "version").or_else(|| dir_version.clone())
-        else {
-            self.warn(format!(
-                "skipping cookbook {name:?} at {} without a version",
-                dir.display()
-            ));
-            return Ok(());
-        };
-        if parse_version(&version).is_err() {
-            self.warn(format!(
-                "skipping cookbook {name:?} at {} with invalid version {version:?}",
-                dir.display()
-            ));
-            return Ok(());
-        }
-        if dir_cookbook
-            .as_deref()
-            .is_some_and(|dir_name| dir_name != name)
-        {
-            self.warn(format!(
-                "cookbook directory {dir_name:?} contains metadata name {name:?}; using the metadata name"
-            ));
-        }
-        if dir_version
-            .as_deref()
-            .is_some_and(|dir_version| dir_version != version)
-        {
-            self.warn(format!(
-                "cookbook directory {dir_name:?} contains metadata version {version:?}; using the metadata version"
-            ));
-        }
-
-        let mut metadata = metadata_source.as_object().cloned().unwrap_or_default();
-        metadata.insert("name".into(), json!(name));
-        metadata.insert("version".into(), json!(version));
-        metadata.entry("attributes").or_insert_with(|| json!({}));
-        metadata.entry("dependencies").or_insert_with(|| json!({}));
-        metadata
-            .entry("long_description")
-            .or_insert_with(|| json!(""));
 
         let frozen = read_frozen_status(dir)?;
         let files = collect_cookbook_files(dir)?;
@@ -2253,71 +2440,17 @@ impl Builder {
             return Ok(());
         }
 
-        let mut segments: BTreeMap<&str, Vec<Value>> = BTreeMap::new();
-        let mut checksums = Vec::new();
-        for (relative, bytes) in &files {
-            let checksum = md5_hex(bytes);
-            checksums.push(checksum.clone());
-            if self
-                .seen_checksums
-                .insert((org_id.clone(), checksum.clone()))
-            {
-                self.data.checksums.push(ChecksumRow {
-                    org_id: org_id.clone(),
-                    checksum: checksum.clone(),
-                    created_at: self.generated_at.clone(),
-                });
-                self.summary.checksums += 1;
-            }
-            self.blobs
-                .entry((org_id.clone(), checksum.clone()))
-                .or_insert_with(|| bytes.clone());
-            let segment = cookbook_segment(relative);
-            let filename = relative.rsplit('/').next().unwrap_or(relative);
-            segments.entry(segment).or_default().push(json!({
-                "name": filename,
-                "path": relative,
-                "checksum": checksum,
-                "specificity": cookbook_specificity(relative),
-            }));
-            self.summary.cookbook_files += 1;
-        }
-        checksums.sort();
-        checksums.dedup();
+        let (mut segments, checksums) = self.collect_version_segments(&org_id, &files);
 
         let (major, minor, patch) = parse_version(&version)?;
-        let mut manifest = Map::new();
-        manifest.insert("name".into(), json!(format!("{name}-{version}")));
-        manifest.insert("cookbook_name".into(), json!(name));
-        manifest.insert("version".into(), json!(version));
-        manifest.insert("json_class".into(), json!("Chef::CookbookVersion"));
-        manifest.insert("chef_type".into(), json!("cookbook_version"));
-        manifest.insert("frozen?".into(), json!(frozen));
-        manifest.insert("metadata".into(), Value::Object(metadata.clone()));
-        for segment in SEGMENTS {
-            manifest.insert(
-                segment.into(),
-                Value::Array(segments.remove(segment).unwrap_or_default()),
-            );
-        }
-        let manifest_text =
-            serde_json::to_string(&Value::Object(manifest)).map_err(MigrateError::InvalidJson)?;
+        let manifest_text = cookbook_manifest(&name, &version, frozen, &metadata, &mut segments)?;
 
-        let metadata_text = serde_json::to_string(&Value::Object(metadata.clone()))
-            .map_err(MigrateError::InvalidJson)?;
-        let meta_attributes = metadata
-            .get("attributes")
-            .filter(|value| !value.is_null())
-            .and_then(|value| serde_json::to_string(value).ok());
-        let meta_deps = metadata
-            .get("dependencies")
-            .filter(|value| !value.is_null())
-            .and_then(|value| serde_json::to_string(value).ok());
-        let meta_long_desc = match metadata.get("long_description") {
-            Some(Value::String(text)) => Some(text.clone()),
-            Some(value) if !value.is_null() => serde_json::to_string(value).ok(),
-            _ => None,
-        };
+        let CookbookMetadataColumns {
+            text: metadata_text,
+            attributes: meta_attributes,
+            dependencies: meta_deps,
+            long_description: meta_long_desc,
+        } = cookbook_metadata_columns(&metadata)?;
         self.data.cookbook_versions.push(CookbookVersionRow {
             id: stable_id(&format!("cookbook_version:id:{org_name}:{name}:{version}")),
             cookbook_id,
@@ -2355,6 +2488,134 @@ impl Builder {
         Ok(())
     }
 
+    /// Resolve a cookbook directory's metadata, name, and version.
+    ///
+    /// Returns `None` after warning when the directory carries no usable name,
+    /// version, or version syntax, so the caller skips it.
+    fn cookbook_header(&mut self, dir: &Path) -> Result<Option<CookbookHeader>, MigrateError> {
+        let dir_name = dir_name(dir).unwrap_or_default();
+        let (dir_cookbook, dir_version) = split_cookbook_dir(&dir_name);
+        let metadata_path_json = dir.join("metadata.json");
+        let metadata_path_rb = dir.join("metadata.rb");
+        let metadata_source = if metadata_path_json.is_file() {
+            let value = read_json(&metadata_path_json)?;
+            value
+                .as_object()
+                .ok_or_else(|| MigrateError::InvalidBackup {
+                    path: metadata_path_json.clone(),
+                    message: "metadata.json is not an object".into(),
+                })?;
+            value
+        } else if metadata_path_rb.is_file() {
+            parse_metadata_rb(&metadata_path_rb)?
+        } else {
+            self.warn(format!(
+                "cookbook {} has no metadata.rb or metadata.json; using the directory name",
+                dir.display()
+            ));
+            Value::Object(Map::new())
+        };
+
+        let Some(name) = string_field(&metadata_source, "name")
+            .or_else(|| dir_cookbook.clone())
+            .or_else(|| Some(dir_name.clone()))
+        else {
+            self.warn(format!(
+                "skipping cookbook {} without a name",
+                dir.display()
+            ));
+            return Ok(None);
+        };
+        let Some(version) =
+            string_field(&metadata_source, "version").or_else(|| dir_version.clone())
+        else {
+            self.warn(format!(
+                "skipping cookbook {name:?} at {} without a version",
+                dir.display()
+            ));
+            return Ok(None);
+        };
+        if parse_version(&version).is_err() {
+            self.warn(format!(
+                "skipping cookbook {name:?} at {} with invalid version {version:?}",
+                dir.display()
+            ));
+            return Ok(None);
+        }
+        if dir_cookbook
+            .as_deref()
+            .is_some_and(|dir_name| dir_name != name)
+        {
+            self.warn(format!(
+                "cookbook directory {dir_name:?} contains metadata name {name:?}; using the metadata name"
+            ));
+        }
+        if dir_version
+            .as_deref()
+            .is_some_and(|dir_version| dir_version != version)
+        {
+            self.warn(format!(
+                "cookbook directory {dir_name:?} contains metadata version {version:?}; using the metadata version"
+            ));
+        }
+
+        let mut metadata = metadata_source.as_object().cloned().unwrap_or_default();
+        metadata.insert("name".into(), json!(name));
+        metadata.insert("version".into(), json!(version));
+        metadata.entry("attributes").or_insert_with(|| json!({}));
+        metadata.entry("dependencies").or_insert_with(|| json!({}));
+        metadata
+            .entry("long_description")
+            .or_insert_with(|| json!(""));
+
+        Ok(Some(CookbookHeader {
+            name,
+            version,
+            metadata,
+        }))
+    }
+
+    /// Register every cookbook file's blob and checksum and group the file
+    /// specs by cookbook segment.
+    fn collect_version_segments(
+        &mut self,
+        org_id: &str,
+        files: &[(String, Vec<u8>)],
+    ) -> (BTreeMap<&'static str, Vec<Value>>, Vec<String>) {
+        let mut segments: BTreeMap<&str, Vec<Value>> = BTreeMap::new();
+        let mut checksums = Vec::new();
+        for (relative, bytes) in files {
+            let checksum = md5_hex(bytes);
+            checksums.push(checksum.clone());
+            if self
+                .seen_checksums
+                .insert((org_id.to_string(), checksum.clone()))
+            {
+                self.data.checksums.push(ChecksumRow {
+                    org_id: org_id.to_string(),
+                    checksum: checksum.clone(),
+                    created_at: self.generated_at.clone(),
+                });
+                self.summary.checksums += 1;
+            }
+            self.blobs
+                .entry((org_id.to_string(), checksum.clone()))
+                .or_insert_with(|| bytes.clone());
+            let segment = cookbook_segment(relative);
+            let filename = relative.rsplit('/').next().unwrap_or(relative);
+            segments.entry(segment).or_default().push(json!({
+                "name": filename,
+                "path": relative,
+                "checksum": checksum,
+                "specificity": cookbook_specificity(relative),
+            }));
+            self.summary.cookbook_files += 1;
+        }
+        checksums.sort();
+        checksums.dedup();
+        (segments, checksums)
+    }
+
     // ------------------------------------------------------------------
     // Cookbook artifacts
     // ------------------------------------------------------------------
@@ -2368,57 +2629,15 @@ impl Builder {
             if !artifact_dir.is_dir() {
                 continue;
             }
-            let dir_name = dir_name(&artifact_dir).unwrap_or_default();
-            let Some((prefix, identifier)) = dir_name.rsplit_once('-') else {
-                self.warn(format!(
-                    "skipping cookbook artifact {} without a name-identifier directory",
-                    artifact_dir.display()
-                ));
-                continue;
-            };
-            if !valid_artifact_identifier(identifier) {
-                self.warn(format!(
-                    "skipping cookbook artifact {} with invalid identifier {identifier:?}",
-                    artifact_dir.display()
-                ));
-                continue;
-            }
-            let metadata_source = self.read_artifact_metadata(&artifact_dir, prefix)?;
-            let Some(name) = string_field(&metadata_source, "name")
-                .filter(|name| !name.is_empty())
-                .or_else(|| (!prefix.is_empty()).then(|| prefix.to_string()))
+            let Some(ArtifactHeader {
+                name,
+                identifier,
+                version,
+                metadata,
+            }) = self.artifact_header(&artifact_dir)?
             else {
-                self.warn(format!(
-                    "skipping cookbook artifact {} without a name",
-                    artifact_dir.display()
-                ));
                 continue;
             };
-            if prefix != name {
-                self.warn(format!(
-                    "cookbook artifact directory {prefix:?} contains metadata name {name:?}; using the metadata name"
-                ));
-            }
-            let version = match string_field(&metadata_source, "version")
-                .filter(|version| !version.is_empty())
-            {
-                Some(version) => version,
-                None => {
-                    self.warn(format!(
-                        "cookbook artifact {name} at {} has no metadata version",
-                        artifact_dir.display()
-                    ));
-                    String::new()
-                }
-            };
-            let mut metadata = metadata_source.as_object().cloned().unwrap_or_default();
-            metadata.insert("name".into(), json!(name));
-            metadata.insert("version".into(), json!(version));
-            metadata.entry("attributes").or_insert_with(|| json!({}));
-            metadata.entry("dependencies").or_insert_with(|| json!({}));
-            metadata
-                .entry("long_description")
-                .or_insert_with(|| json!(""));
 
             let artifact_key = (org_name.to_string(), name.clone());
             let artifact_id = *self
@@ -2449,7 +2668,7 @@ impl Builder {
             if !self.seen_cookbook_artifact_versions.insert((
                 org_name.to_string(),
                 name.clone(),
-                identifier.to_string(),
+                identifier.clone(),
             )) {
                 self.warn(format!(
                     "duplicate cookbook artifact {name} {identifier}; keeping the first"
@@ -2458,54 +2677,10 @@ impl Builder {
             }
 
             let files = collect_cookbook_files(&artifact_dir)?;
-            let mut segments: BTreeMap<&str, Vec<Value>> = BTreeMap::new();
-            let mut all_files = Vec::new();
-            let mut checksums = Vec::new();
-            for (relative, bytes) in &files {
-                let checksum = md5_hex(bytes);
-                checksums.push(checksum.clone());
-                if self
-                    .seen_checksums
-                    .insert((org_id.clone(), checksum.clone()))
-                {
-                    self.data.checksums.push(ChecksumRow {
-                        org_id: org_id.clone(),
-                        checksum: checksum.clone(),
-                        created_at: self.generated_at.clone(),
-                    });
-                    self.summary.checksums += 1;
-                }
-                self.blobs
-                    .entry((org_id.clone(), checksum.clone()))
-                    .or_insert_with(|| bytes.clone());
-                let segment = cookbook_segment(relative);
-                let filename = relative.rsplit('/').next().unwrap_or(relative);
-                let spec = json!({
-                    "name": format!("{segment}/{filename}"),
-                    "path": relative,
-                    "checksum": checksum,
-                    "specificity": cookbook_specificity(relative),
-                });
-                segments.entry(segment).or_default().push(spec.clone());
-                all_files.push(spec);
-            }
-            checksums.sort();
-            checksums.dedup();
+            let (segments, all_files, checksums) = self.collect_artifact_segments(&org_id, &files);
 
-            let mut manifest = Map::new();
-            manifest.insert("name".into(), json!(name));
-            manifest.insert("identifier".into(), json!(identifier));
-            manifest.insert("version".into(), json!(version));
-            manifest.insert("metadata".into(), Value::Object(metadata.clone()));
-            manifest.insert("all_files".into(), Value::Array(all_files));
-            for segment in SEGMENTS {
-                manifest.insert(
-                    segment.into(),
-                    Value::Array(segments.remove(segment).unwrap_or_default()),
-                );
-            }
-            let manifest_text = serde_json::to_string(&Value::Object(manifest))
-                .map_err(MigrateError::InvalidJson)?;
+            let manifest_text =
+                artifact_manifest(&name, &identifier, &version, &metadata, all_files, segments)?;
             let metadata_text = serde_json::to_string(&Value::Object(metadata))
                 .map_err(MigrateError::InvalidJson)?;
 
@@ -2518,7 +2693,7 @@ impl Builder {
                     id: version_id,
                     cookbook_artifact_id: artifact_id,
                     org_id: org_id.clone(),
-                    identifier: identifier.to_string(),
+                    identifier,
                     metadata: Some(metadata_text),
                     serialized_object: Some(manifest_text),
                     created_at: self.generated_at.clone(),
@@ -2536,6 +2711,116 @@ impl Builder {
             self.summary.cookbook_artifact_versions += 1;
         }
         Ok(())
+    }
+
+    /// Register every artifact file's blob and checksum and group the file
+    /// specs by segment, also keeping the flat `all_files` list.
+    fn collect_artifact_segments(
+        &mut self,
+        org_id: &str,
+        files: &[(String, Vec<u8>)],
+    ) -> (BTreeMap<&'static str, Vec<Value>>, Vec<Value>, Vec<String>) {
+        let mut segments: BTreeMap<&str, Vec<Value>> = BTreeMap::new();
+        let mut all_files = Vec::new();
+        let mut checksums = Vec::new();
+        for (relative, bytes) in files {
+            let checksum = md5_hex(bytes);
+            checksums.push(checksum.clone());
+            if self
+                .seen_checksums
+                .insert((org_id.to_string(), checksum.clone()))
+            {
+                self.data.checksums.push(ChecksumRow {
+                    org_id: org_id.to_string(),
+                    checksum: checksum.clone(),
+                    created_at: self.generated_at.clone(),
+                });
+                self.summary.checksums += 1;
+            }
+            self.blobs
+                .entry((org_id.to_string(), checksum.clone()))
+                .or_insert_with(|| bytes.clone());
+            let segment = cookbook_segment(relative);
+            let filename = relative.rsplit('/').next().unwrap_or(relative);
+            let spec = json!({
+                "name": format!("{segment}/{filename}"),
+                "path": relative,
+                "checksum": checksum,
+                "specificity": cookbook_specificity(relative),
+            });
+            segments.entry(segment).or_default().push(spec.clone());
+            all_files.push(spec);
+        }
+        checksums.sort();
+        checksums.dedup();
+        (segments, all_files, checksums)
+    }
+
+    /// Resolve one artifact directory's name, identifier, version, and metadata.
+    ///
+    /// Returns `None` after warning when the directory name or identifier is
+    /// unusable, so the caller skips it.
+    fn artifact_header(
+        &mut self,
+        artifact_dir: &Path,
+    ) -> Result<Option<ArtifactHeader>, MigrateError> {
+        let dir_name = dir_name(artifact_dir).unwrap_or_default();
+        let Some((prefix, identifier)) = dir_name.rsplit_once('-') else {
+            self.warn(format!(
+                "skipping cookbook artifact {} without a name-identifier directory",
+                artifact_dir.display()
+            ));
+            return Ok(None);
+        };
+        if !valid_artifact_identifier(identifier) {
+            self.warn(format!(
+                "skipping cookbook artifact {} with invalid identifier {identifier:?}",
+                artifact_dir.display()
+            ));
+            return Ok(None);
+        }
+        let metadata_source = self.read_artifact_metadata(artifact_dir, prefix)?;
+        let Some(name) = string_field(&metadata_source, "name")
+            .filter(|name| !name.is_empty())
+            .or_else(|| (!prefix.is_empty()).then(|| prefix.to_string()))
+        else {
+            self.warn(format!(
+                "skipping cookbook artifact {} without a name",
+                artifact_dir.display()
+            ));
+            return Ok(None);
+        };
+        if prefix != name {
+            self.warn(format!(
+                "cookbook artifact directory {prefix:?} contains metadata name {name:?}; using the metadata name"
+            ));
+        }
+        let version = if let Some(version) =
+            string_field(&metadata_source, "version").filter(|version| !version.is_empty())
+        {
+            version
+        } else {
+            self.warn(format!(
+                "cookbook artifact {name} at {} has no metadata version",
+                artifact_dir.display()
+            ));
+            String::new()
+        };
+        let mut metadata = metadata_source.as_object().cloned().unwrap_or_default();
+        metadata.insert("name".into(), json!(name));
+        metadata.insert("version".into(), json!(version));
+        metadata.entry("attributes").or_insert_with(|| json!({}));
+        metadata.entry("dependencies").or_insert_with(|| json!({}));
+        metadata
+            .entry("long_description")
+            .or_insert_with(|| json!(""));
+
+        Ok(Some(ArtifactHeader {
+            name,
+            identifier: identifier.to_string(),
+            version,
+            metadata,
+        }))
     }
 
     fn read_artifact_metadata(
@@ -2643,7 +2928,7 @@ impl Builder {
                     "policy_revision:id:{org_name}:{name}:{revision_id}"
                 )),
                 org_id: org_id.clone(),
-                policy_id: policy_id.clone(),
+                policy_id,
                 revision_id,
                 name,
                 serialized_object: Some(
@@ -2981,11 +3266,16 @@ impl Builder {
                 ));
                 continue;
             };
+            let scope = if is_user_acl {
+                AclScope::User
+            } else {
+                AclScope::Organization
+            };
             self.apply_acl_value(
                 &value,
                 &target_authz,
                 acl.org_name.as_deref(),
-                is_user_acl,
+                scope,
                 &acl.path,
             )?;
             if is_user_acl {
@@ -3068,9 +3358,10 @@ impl Builder {
         value: &Value,
         target_authz: &str,
         org_name: Option<&str>,
-        user_acl: bool,
+        scope: AclScope,
         path: &Path,
     ) -> Result<(), MigrateError> {
+        let user_acl = scope == AclScope::User;
         let Some(permissions) = value.as_object() else {
             return Err(MigrateError::InvalidBackup {
                 path: path.to_path_buf(),
@@ -3669,7 +3960,8 @@ fn synthetic_i64(scope: &str) -> i64 {
     let digest = Sha256::digest(format!("{IMPORTER_SCOPE}/{scope}").as_bytes());
     let mut bytes = [0u8; 8];
     bytes.copy_from_slice(&digest[..8]);
-    (u64::from_be_bytes(bytes) & 0x7fff_ffff_ffff_ffff) as i64
+    i64::try_from(u64::from_be_bytes(bytes) & 0x7fff_ffff_ffff_ffff)
+        .expect("the value is masked to 63 bits")
 }
 
 fn split_cookbook_dir(name: &str) -> (Option<String>, Option<String>) {
@@ -4068,13 +4360,13 @@ mod tests {
         let metadata = directory.path().join("metadata.rb");
         std::fs::write(
             &metadata,
-            r#"name 'demo'
+            r"name 'demo'
 version '2.3.4'
 description %q{A demo cookbook}
 long_description IO.read(File.join(File.dirname(__FILE__), './README.md'))
 depends 'apt', '~> 7.0'
 supports 'ubuntu', '>= 20.04'
-"#,
+",
         )
         .unwrap();
         let value = parse_metadata_rb(&metadata).unwrap();

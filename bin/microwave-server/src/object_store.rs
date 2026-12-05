@@ -115,7 +115,7 @@ impl SharedTarget {
 ///
 /// A `local` backend has no endpoint or credentials to merge: this returns an
 /// empty snapshot and the caller installs the local store as its `default`.
-pub fn build_snapshot(
+pub(crate) fn build_snapshot(
     config: &ObjectStoreConfig,
     org_ids: &BTreeMap<String, String>,
     creds: &BTreeMap<String, OrgCredentials>,
@@ -453,8 +453,7 @@ mod tests {
         config.endpoint = None;
 
         let error = build_snapshot(&config, &BTreeMap::new(), &BTreeMap::new())
-            .err()
-            .expect("an endpoint is required");
+            .expect_err("an endpoint is required");
         assert!(
             error.to_string().contains("object_store.endpoint"),
             "{error}"
@@ -463,15 +462,13 @@ mod tests {
         let mut config = strict_config();
         config.require_org_bucket = false;
         let error = build_snapshot(&config, &BTreeMap::new(), &BTreeMap::new())
-            .err()
-            .expect("a shared bucket is required outside strict mode");
+            .expect_err("a shared bucket is required outside strict mode");
         assert!(error.to_string().contains("object_store.bucket"), "{error}");
 
         let mut config = strict_config();
         config.access_key = None;
         let error = build_snapshot(&config, &BTreeMap::new(), &BTreeMap::new())
-            .err()
-            .expect("an access key is required for the health store");
+            .expect_err("an access key is required for the health store");
         assert!(
             error.to_string().contains("object_store.access_key"),
             "{error}"
@@ -480,8 +477,7 @@ mod tests {
         let mut config = strict_config();
         config.secret_key = Some("   ".into());
         let error = build_snapshot(&config, &BTreeMap::new(), &BTreeMap::new())
-            .err()
-            .expect("a secret key is required for the health store");
+            .expect_err("a secret key is required for the health store");
         assert!(
             error.to_string().contains("object_store.secret_key"),
             "{error}"

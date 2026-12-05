@@ -1,7 +1,11 @@
+//! Client resources: creation, key semantics per api version, self-service
+//! updates, rename/delete, and the admins group sync.
+
 mod support;
 
 use axum::http::StatusCode;
 use microwave_crypto::SignVersion;
+use microwave_store::Admin;
 use tower::ServiceExt;
 
 async fn create_org(app: &axum::Router) {
@@ -15,8 +19,12 @@ async fn create_org(app: &axum::Router) {
             "pivotal",
         ))
         .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::CREATED);
+        .expect("router accepts the signed request");
+    assert_eq!(
+        response.status(),
+        StatusCode::CREATED,
+        "organization should be created"
+    );
 }
 
 #[tokio::test]
@@ -132,7 +140,7 @@ async fn request(
             user,
         ))
         .await
-        .unwrap();
+        .expect("router accepts the signed request");
     let status = response.status();
     let value = support::response_json(response).await;
     (status, value)
@@ -157,7 +165,7 @@ async fn request_with_key(
             key,
         ))
         .await
-        .unwrap();
+        .expect("router accepts the signed request");
     let status = response.status();
     let value = support::response_json(response).await;
     (status, value)
@@ -182,7 +190,7 @@ async fn request_v0(
             "0",
         ))
         .await
-        .unwrap();
+        .expect("router accepts the signed request");
     let status = response.status();
     let value = support::response_json(response).await;
     (status, value)
@@ -197,13 +205,13 @@ fn add_user(state: &microwave_api::AppState, name: &str) -> microwave_store::Use
             "bcrypt",
             "h",
             "s",
-            false,
+            Admin::No,
         )
-        .unwrap();
+        .expect("user is created");
     state
         .sqlite()
         .add_actor_key(&user.id, ActorType::User, "default", support::PUBLIC_KEY)
-        .unwrap();
+        .expect("actor key is added");
     user
 }
 
@@ -213,15 +221,30 @@ fn add_member(
     group: &str,
     user: &microwave_store::User,
 ) {
-    let org = state.sqlite().find_org(org_name).unwrap().unwrap();
-    if !state.sqlite().is_user_in_org(&org.id, &user.id).unwrap() {
-        state.sqlite().add_user_to_org(&org.id, &user.id).unwrap();
+    let org = state
+        .sqlite()
+        .find_org(org_name)
+        .expect("org lookup succeeds")
+        .expect("org exists");
+    if !state
+        .sqlite()
+        .is_user_in_org(&org.id, &user.id)
+        .expect("membership is readable")
+    {
+        state
+            .sqlite()
+            .add_user_to_org(&org.id, &user.id)
+            .expect("user is added to the org");
     }
-    let group = state.sqlite().find_group(&org.id, group).unwrap().unwrap();
+    let group = state
+        .sqlite()
+        .find_group(&org.id, group)
+        .expect("group lookup succeeds")
+        .expect("group exists");
     state
         .sqlite()
         .add_group_member(&group.authz_id, &user.authz_id)
-        .unwrap();
+        .expect("group membership is added");
 }
 
 async fn create_org_with_validator() -> (microwave_api::AppState, axum::Router, String) {
@@ -229,7 +252,7 @@ async fn create_org_with_validator() -> (microwave_api::AppState, axum::Router, 
     let app = support::app(state.clone());
     create_org(&app).await;
     let (status, org) = request(&app, "GET", "/organizations/acme", b"", "pivotal").await;
-    assert_eq!(status, StatusCode::OK);
+    assert_eq!(status, StatusCode::OK, "organization should be readable");
     let _ = org;
     // Recreate from the POST response to get the validator key.
     let response = app
@@ -242,8 +265,12 @@ async fn create_org_with_validator() -> (microwave_api::AppState, axum::Router, 
             "pivotal",
         ))
         .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::OK);
+        .expect("router accepts the signed request");
+    assert_eq!(
+        response.status(),
+        StatusCode::OK,
+        "organization should be deleted"
+    );
     let response = app
         .clone()
         .oneshot(support::signed_request(
@@ -254,10 +281,17 @@ async fn create_org_with_validator() -> (microwave_api::AppState, axum::Router, 
             "pivotal",
         ))
         .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::CREATED);
+        .expect("router accepts the signed request");
+    assert_eq!(
+        response.status(),
+        StatusCode::CREATED,
+        "organization should be recreated"
+    );
     let created = support::response_json(response).await;
-    let private_key = created["private_key"].as_str().unwrap().to_string();
+    let private_key = created["private_key"]
+        .as_str()
+        .expect("validator key is present")
+        .to_string();
     (state, app, private_key)
 }
 
@@ -330,14 +364,7 @@ async fn client_creation_authorization_matches_validator_rules() {
     assert_eq!(acl["create"]["groups"], json!(["admins"]));
     assert_eq!(acl["read"]["groups"], json!(["admins", "users"]));
 
-    let (status, _) = request(
-        &app,
-        "POST",
-        "/organizations/acme/clients",
-        br#"{}"#,
-        "admin",
-    )
-    .await;
+    let (status, _) = request(&app, "POST", "/organizations/acme/clients", br"{}", "admin").await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
     let (status, _) = request(
         &app,
@@ -458,6 +485,166 @@ async fn generated_client_keys_use_the_versioned_response_shape() {
     assert!(created.get("private_key").is_none());
 }
 
+/// API v1+ rejects the legacy embedded key flags on create.
+async fn assert_key_generation_flags_rejected(app: &axum::Router) {
+    // v1+ rejects explicit key generation flags on create.
+    for payload in [
+        json!({"name":"bad-key-flag","private_key": true}),
+        json!({"name":"bad-key-flag","private_key": false}),
+        json!({"name":"bad-key-flag","private_key": null}),
+    ] {
+        let (status, _) = request(
+            app,
+            "POST",
+            "/organizations/acme/clients",
+            payload.to_string().as_bytes(),
+            "pivotal",
+        )
+        .await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "{payload}");
+    }
+    let (status, _) = request(
+        app,
+        "POST",
+        "/organizations/acme/clients",
+        json!({"name":"bad-key-flag","public_key": support::PUBLIC_KEY, "create_key": true})
+            .to_string()
+            .as_bytes(),
+        "pivotal",
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::BAD_REQUEST,
+        "public key plus create_key should be rejected"
+    );
+    let (status, _) = request(
+        app,
+        "GET",
+        "/organizations/acme/clients/bad-key-flag",
+        b"",
+        "pivotal",
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::NOT_FOUND,
+        "the rejected client must not exist"
+    );
+}
+
+/// API v1+ rejects key management through the client resource.
+async fn assert_key_management_rejected(app: &axum::Router) {
+    // API v1+ rejects key management through the client resource; keys are
+    // managed through /keys from v1 onward.
+    for payload in [
+        json!({"name":"client-b","public_key": support::PUBLIC_KEY}),
+        json!({"name":"client-b","private_key": true}),
+        json!({"name":"client-b","private_key": false}),
+        json!({"name":"client-b","private_key": 1}),
+        json!({"name":"client-b","create_key": true}),
+    ] {
+        let (status, _) = request(
+            app,
+            "PUT",
+            "/organizations/acme/clients/client-b",
+            payload.to_string().as_bytes(),
+            "pivotal",
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::BAD_REQUEST,
+            "{payload} should be rejected"
+        );
+    }
+    let bad = json!({"name":"client-b","public_key": 1});
+    let (status, _) = request(
+        app,
+        "PUT",
+        "/organizations/acme/clients/client-b",
+        bad.to_string().as_bytes(),
+        "pivotal",
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::BAD_REQUEST,
+        "wrongly typed key should be rejected"
+    );
+}
+
+/// API v0 keeps embedded key rotation on the client resource.
+async fn assert_v0_key_rotation(app: &axum::Router) {
+    // v0 retains embedded key rotation.
+    let replacement = json!({"name":"client-b","public_key": support::PUBLIC_KEY});
+    let (status, updated) = request_v0(
+        app,
+        "PUT",
+        "/organizations/acme/clients/client-b",
+        replacement.to_string().as_bytes(),
+        "pivotal",
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "v0 key replacement should succeed");
+    assert_eq!(
+        updated["public_key"],
+        support::PUBLIC_KEY,
+        "v0 update should store the new key"
+    );
+    assert_eq!(
+        updated["private_key"], false,
+        "v0 update should not invent a private key"
+    );
+
+    let generated = json!({"name":"client-b","private_key": true});
+    let (status, updated) = request_v0(
+        app,
+        "PUT",
+        "/organizations/acme/clients/client-b",
+        generated.to_string().as_bytes(),
+        "pivotal",
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "v0 key generation should succeed");
+    assert!(
+        updated["private_key"]
+            .as_str()
+            .expect("generated key is a string")
+            .contains("BEGIN PRIVATE KEY"),
+        "generated key should be a private key"
+    );
+}
+
+/// Normal clients delete themselves; validators cannot.
+async fn assert_delete_rules(app: &axum::Router, validator_key: &str) {
+    // Normal clients can delete themselves; validators cannot.
+    let (status, _) = request(
+        app,
+        "DELETE",
+        "/organizations/acme/clients/client-a",
+        b"",
+        "client-a",
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "client should be deleted");
+    let (status, _) = request_with_key(
+        app,
+        "DELETE",
+        "/organizations/acme/clients/acme-validator",
+        b"",
+        "acme-validator",
+        validator_key,
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::FORBIDDEN,
+        "validator should not delete itself"
+    );
+    let _ = validator_key;
+}
+
 #[tokio::test]
 async fn client_creation_key_semantics_are_version_aware() {
     let (_state, app, _validator_key) = create_org_with_validator().await;
@@ -539,42 +726,108 @@ async fn client_creation_key_semantics_are_version_aware() {
     assert_eq!(status, StatusCode::OK);
     assert!(modern.get("public_key").is_none());
 
-    // v1+ rejects explicit key generation flags on create.
-    for payload in [
-        json!({"name":"bad-key-flag","private_key": true}),
-        json!({"name":"bad-key-flag","private_key": false}),
-        json!({"name":"bad-key-flag","private_key": null}),
-    ] {
-        let (status, _) = request(
-            &app,
-            "POST",
-            "/organizations/acme/clients",
-            payload.to_string().as_bytes(),
-            "pivotal",
-        )
-        .await;
-        assert_eq!(status, StatusCode::BAD_REQUEST, "{payload}");
-    }
+    assert_key_generation_flags_rejected(&app).await;
+}
+
+/// Create `client-a` and `client-b` with the shared test public key.
+async fn create_two_clients(app: &axum::Router) {
+    let body = json!({"name":"client-a","public_key": support::PUBLIC_KEY});
     let (status, _) = request(
-        &app,
+        app,
         "POST",
         "/organizations/acme/clients",
-        json!({"name":"bad-key-flag","public_key": support::PUBLIC_KEY, "create_key": true})
-            .to_string()
-            .as_bytes(),
+        body.to_string().as_bytes(),
         "pivotal",
     )
     .await;
-    assert_eq!(status, StatusCode::BAD_REQUEST);
+    assert_eq!(status, StatusCode::CREATED, "client should be created");
+    let body = json!({"name":"client-b","public_key": support::PUBLIC_KEY});
     let (status, _) = request(
-        &app,
-        "GET",
-        "/organizations/acme/clients/bad-key-flag",
-        b"",
+        app,
+        "POST",
+        "/organizations/acme/clients",
+        body.to_string().as_bytes(),
         "pivotal",
     )
     .await;
-    assert_eq!(status, StatusCode::NOT_FOUND);
+    assert_eq!(status, StatusCode::CREATED, "client should be created");
+}
+
+/// Clients may update themselves, not others, and cannot self-promote.
+async fn assert_self_service_rules(app: &axum::Router, validator_key: &str) {
+    // A normal client can update itself but not a different client.
+    let (status, updated) = request(
+        app,
+        "PUT",
+        "/organizations/acme/clients/client-a",
+        br#"{"name":"client-a","validator":false}"#,
+        "client-a",
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "self update should succeed");
+    assert_eq!(
+        updated["private_key"], false,
+        "self update should not expose a private key"
+    );
+    assert!(
+        updated.get("public_key").is_none(),
+        "self update should not echo a public key"
+    );
+
+    let (status, _) = request(
+        app,
+        "PUT",
+        "/organizations/acme/clients/client-b",
+        br#"{"name":"client-b"}"#,
+        "client-a",
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "update should be forbidden");
+
+    // A normal client cannot promote itself to validator.
+    let (status, _) = request(
+        app,
+        "PUT",
+        "/organizations/acme/clients/client-a",
+        br#"{"name":"client-a","validator":true}"#,
+        "client-a",
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "update should be forbidden");
+
+    // Admins may promote and demote clients.
+    let (status, updated) = request(
+        app,
+        "PUT",
+        "/organizations/acme/clients/client-a",
+        br#"{"name":"client-a","validator":true}"#,
+        "pivotal",
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "admin update should succeed");
+    assert_eq!(updated["validator"], true, "admin may promote a client");
+    let (status, updated) = request(
+        app,
+        "PUT",
+        "/organizations/acme/clients/client-a",
+        br#"{"name":"client-a","validator":false}"#,
+        "pivotal",
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "admin update should succeed");
+    assert_eq!(updated["validator"], false, "admin may demote a client");
+
+    // Validators may never update even themselves.
+    let (status, _) = request_with_key(
+        app,
+        "PUT",
+        "/organizations/acme/clients/acme-validator",
+        br#"{"name":"acme-validator"}"#,
+        "acme-validator",
+        validator_key,
+    )
+    .await;
+    assert_eq!(status, StatusCode::FORBIDDEN, "update should be forbidden");
 }
 
 #[tokio::test]
@@ -583,153 +836,12 @@ async fn client_update_key_rotation_and_self_service() {
     let admin = add_user(&state, "admin");
     add_member(&state, "acme", "admins", &admin);
 
-    let body = json!({"name":"client-a","public_key": support::PUBLIC_KEY});
-    let (status, _) = request(
-        &app,
-        "POST",
-        "/organizations/acme/clients",
-        body.to_string().as_bytes(),
-        "pivotal",
-    )
-    .await;
-    assert_eq!(status, StatusCode::CREATED);
-    let body = json!({"name":"client-b","public_key": support::PUBLIC_KEY});
-    let (status, _) = request(
-        &app,
-        "POST",
-        "/organizations/acme/clients",
-        body.to_string().as_bytes(),
-        "pivotal",
-    )
-    .await;
-    assert_eq!(status, StatusCode::CREATED);
+    create_two_clients(&app).await;
 
-    // A normal client can update itself but not a different client.
-    let (status, updated) = request(
-        &app,
-        "PUT",
-        "/organizations/acme/clients/client-a",
-        br#"{"name":"client-a","validator":false}"#,
-        "client-a",
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK);
-    assert_eq!(updated["private_key"], false);
-    assert!(updated.get("public_key").is_none());
+    assert_self_service_rules(&app, &validator_key).await;
 
-    let (status, _) = request(
-        &app,
-        "PUT",
-        "/organizations/acme/clients/client-b",
-        br#"{"name":"client-b"}"#,
-        "client-a",
-    )
-    .await;
-    assert_eq!(status, StatusCode::FORBIDDEN);
-
-    // A normal client cannot promote itself to validator.
-    let (status, _) = request(
-        &app,
-        "PUT",
-        "/organizations/acme/clients/client-a",
-        br#"{"name":"client-a","validator":true}"#,
-        "client-a",
-    )
-    .await;
-    assert_eq!(status, StatusCode::FORBIDDEN);
-
-    // Admins may promote and demote clients.
-    let (status, updated) = request(
-        &app,
-        "PUT",
-        "/organizations/acme/clients/client-a",
-        br#"{"name":"client-a","validator":true}"#,
-        "pivotal",
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK);
-    assert_eq!(updated["validator"], true);
-    let (status, updated) = request(
-        &app,
-        "PUT",
-        "/organizations/acme/clients/client-a",
-        br#"{"name":"client-a","validator":false}"#,
-        "pivotal",
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK);
-    assert_eq!(updated["validator"], false);
-
-    // Validators may never update even themselves.
-    let (status, _) = request_with_key(
-        &app,
-        "PUT",
-        "/organizations/acme/clients/acme-validator",
-        br#"{"name":"acme-validator"}"#,
-        "acme-validator",
-        &validator_key,
-    )
-    .await;
-    assert_eq!(status, StatusCode::FORBIDDEN);
-
-    // API v1+ rejects key management through the client resource; keys are
-    // managed through /keys from v1 onward.
-    for payload in [
-        json!({"name":"client-b","public_key": support::PUBLIC_KEY}),
-        json!({"name":"client-b","private_key": true}),
-        json!({"name":"client-b","private_key": false}),
-        json!({"name":"client-b","private_key": 1}),
-        json!({"name":"client-b","create_key": true}),
-    ] {
-        let (status, _) = request(
-            &app,
-            "PUT",
-            "/organizations/acme/clients/client-b",
-            payload.to_string().as_bytes(),
-            "pivotal",
-        )
-        .await;
-        assert_eq!(status, StatusCode::BAD_REQUEST, "{payload}");
-    }
-    let bad = json!({"name":"client-b","public_key": 1});
-    let (status, _) = request(
-        &app,
-        "PUT",
-        "/organizations/acme/clients/client-b",
-        bad.to_string().as_bytes(),
-        "pivotal",
-    )
-    .await;
-    assert_eq!(status, StatusCode::BAD_REQUEST);
-
-    // v0 retains embedded key rotation.
-    let replacement = json!({"name":"client-b","public_key": support::PUBLIC_KEY});
-    let (status, updated) = request_v0(
-        &app,
-        "PUT",
-        "/organizations/acme/clients/client-b",
-        replacement.to_string().as_bytes(),
-        "pivotal",
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK);
-    assert_eq!(updated["public_key"], support::PUBLIC_KEY);
-    assert_eq!(updated["private_key"], false);
-
-    let generated = json!({"name":"client-b","private_key": true});
-    let (status, updated) = request_v0(
-        &app,
-        "PUT",
-        "/organizations/acme/clients/client-b",
-        generated.to_string().as_bytes(),
-        "pivotal",
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK);
-    assert!(updated["private_key"]
-        .as_str()
-        .unwrap()
-        .contains("BEGIN PRIVATE KEY"));
+    assert_key_management_rejected(&app).await;
+    assert_v0_key_rotation(&app).await;
 
     let (status, renamed) = request(
         &app,
@@ -751,27 +863,7 @@ async fn client_update_key_rotation_and_self_service() {
     .await;
     assert_eq!(status, StatusCode::NOT_FOUND);
 
-    // Normal clients can delete themselves; validators cannot.
-    let (status, _) = request(
-        &app,
-        "DELETE",
-        "/organizations/acme/clients/client-a",
-        b"",
-        "client-a",
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK);
-    let (status, _) = request_with_key(
-        &app,
-        "DELETE",
-        "/organizations/acme/clients/acme-validator",
-        b"",
-        "acme-validator",
-        &validator_key,
-    )
-    .await;
-    assert_eq!(status, StatusCode::FORBIDDEN);
-    let _ = validator_key;
+    assert_delete_rules(&app, &validator_key).await;
 }
 
 #[tokio::test]
@@ -856,26 +948,34 @@ async fn creates_clients_with_the_admins_group_in_sync() {
 }
 
 fn stored_admin(state: &microwave_api::AppState, name: &str) -> bool {
-    let org = state.sqlite().find_org("acme").unwrap().unwrap();
+    let org = state
+        .sqlite()
+        .find_org("acme")
+        .expect("org lookup succeeds")
+        .expect("acme exists");
     state
         .sqlite()
         .find_client(&org.id, name)
-        .unwrap()
-        .unwrap()
+        .expect("client lookup succeeds")
+        .expect("client exists")
         .admin
 }
 
 fn admins_group_members(state: &microwave_api::AppState, name: &str) -> bool {
-    let org = state.sqlite().find_org("acme").unwrap().unwrap();
+    let org = state
+        .sqlite()
+        .find_org("acme")
+        .expect("org lookup succeeds")
+        .expect("acme exists");
     let admins = state
         .sqlite()
         .find_group(&org.id, "admins")
-        .unwrap()
-        .unwrap();
+        .expect("group lookup succeeds")
+        .expect("admins group exists");
     state
         .sqlite()
         .list_group_members(&org.id, &admins.authz_id)
-        .unwrap()
+        .expect("group members are listed")
         .clients
         .contains(&name.to_string())
 }

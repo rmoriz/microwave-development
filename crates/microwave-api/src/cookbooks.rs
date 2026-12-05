@@ -1,3 +1,4 @@
+//! Organization cookbooks: listings, versions and manifest rendering.
 use crate::chef_json::ChefJson;
 use crate::error::object_store_failure;
 use crate::helpers::{
@@ -9,7 +10,7 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::routing::get;
 use axum::{Extension, Json, Router};
 use microwave_objectstore::ObjectStoreError;
-use microwave_store::{Org, Permission, StoredCookbookVersion};
+use microwave_store::{Frozen, Org, Permission, StoredCookbookVersion};
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, HashMap, HashSet};
 
@@ -61,6 +62,7 @@ pub(crate) enum NumVersions {
     Count(usize),
 }
 
+/// Build the router for the organization cookbook endpoints.
 pub fn routes() -> Router<AppState> {
     Router::new()
         .route(
@@ -173,7 +175,11 @@ async fn put_cookbook_version(
     ChefJson(manifest): ChefJson<Value>,
 ) -> Result<(StatusCode, HeaderMap, Json<Value>), ApiError> {
     let org = organization(&auth)?;
-    let force = query.get("force").is_some_and(|value| value != "false");
+    let force = if query.get("force").is_some_and(|value| value != "false") {
+        Overwrite::Allowed
+    } else {
+        Overwrite::Rejected
+    };
     let (status, body) = put_cookbook_version_object(
         &state,
         &auth,
@@ -196,10 +202,22 @@ async fn put_cookbook_version(
     Ok((status, location_headers(&uri)?, Json(body)))
 }
 
+/// Whether a write may replace an already frozen cookbook version.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Overwrite {
+    /// Replace the frozen version, as `?force=true` asks.
+    Allowed,
+    /// Reject a frozen version with `409 Conflict`.
+    Rejected,
+}
+
 /// Create or update a cookbook version through the shared mutation path used by
 /// HTTP and MCP. The returned status is `201` for creates and `200` for
 /// updates; the HTTP handler attaches `Location` on creates.
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the signature mirrors the HTTP and MCP call sites, which all name the version explicitly"
+)]
 pub(crate) async fn put_cookbook_version_object(
     state: &AppState,
     auth: &AuthContext,
@@ -208,7 +226,7 @@ pub(crate) async fn put_cookbook_version_object(
     version: &str,
     manifest: &Value,
     api_version: u8,
-    force: bool,
+    force: Overwrite,
 ) -> Result<(StatusCode, Value), ApiError> {
     validate_cookbook_name(name)?;
     validate_version(version)?;
@@ -222,7 +240,7 @@ pub(crate) async fn put_cookbook_version_object(
 
     if let Some(existing) = existing {
         require_permission(state, auth, &existing.authz_id, Permission::Update).await?;
-        if existing.frozen && !force {
+        if existing.frozen && force == Overwrite::Rejected {
             return Err(ApiError::conflict(frozen_message(name, version)));
         }
         validate_checksums(
@@ -247,7 +265,7 @@ pub(crate) async fn put_cookbook_version_object(
                 version,
                 &serde_json::to_string(&stored).map_err(|_| ApiError::internal())?,
                 &normalized.checksums,
-                frozen,
+                Frozen::from(frozen),
                 &auth.principal.authz_id,
             )
             .await
@@ -273,7 +291,7 @@ pub(crate) async fn put_cookbook_version_object(
                 version,
                 &serde_json::to_string(&normalized.stored).map_err(|_| ApiError::internal())?,
                 &normalized.checksums,
-                normalized.frozen,
+                Frozen::from(normalized.frozen),
                 &auth.principal.authz_id,
             )
             .await
@@ -382,6 +400,42 @@ pub(crate) struct NormalizedCookbook {
     pub(crate) frozen: bool,
 }
 
+/// Validate the optional members of the cookbook metadata document.
+fn validate_metadata_fields(metadata: &Map<String, Value>) -> Result<(), ApiError> {
+    if let Some(value) = metadata.get("name") {
+        match value.as_str() {
+            Some(value) if valid_object_name(value) => {}
+            _ => return Err(field_invalid("metadata.name")),
+        }
+    }
+    for key in [
+        "description",
+        "long_description",
+        "maintainer",
+        "maintainer_email",
+        "license",
+    ] {
+        if let Some(value) = metadata.get(key) {
+            if !value.is_string() {
+                return Err(field_invalid(&format!("metadata.{key}")));
+            }
+        }
+    }
+    for key in [
+        "platforms",
+        "dependencies",
+        "recommendations",
+        "suggestions",
+        "conflicting",
+        "replacing",
+    ] {
+        if let Some(value) = metadata.get(key) {
+            validate_constraint_map(value, &format!("metadata.{key}"))?;
+        }
+    }
+    Ok(())
+}
+
 pub(crate) fn normalize_cookbook_document(
     manifest: &Value,
     url_name: &str,
@@ -432,42 +486,12 @@ pub(crate) fn normalize_cookbook_document(
         .ok_or_else(|| field_missing("metadata.version"))?
         .as_str()
         .ok_or_else(|| field_invalid("metadata.version"))?;
-    parse_version_value(metadata_version).map_err(|_| field_invalid("metadata.version"))?;
+    parse_version_value(metadata_version).map_err(|()| field_invalid("metadata.version"))?;
     if metadata_version != url_version {
         return Err(field_invalid("metadata.version"));
     }
 
-    if let Some(value) = metadata.get("name") {
-        match value.as_str() {
-            Some(value) if valid_object_name(value) => {}
-            _ => return Err(field_invalid("metadata.name")),
-        }
-    }
-    for key in [
-        "description",
-        "long_description",
-        "maintainer",
-        "maintainer_email",
-        "license",
-    ] {
-        if let Some(value) = metadata.get(key) {
-            if !value.is_string() {
-                return Err(field_invalid(&format!("metadata.{key}")));
-            }
-        }
-    }
-    for key in [
-        "platforms",
-        "dependencies",
-        "recommendations",
-        "suggestions",
-        "conflicting",
-        "replacing",
-    ] {
-        if let Some(value) = metadata.get(key) {
-            validate_constraint_map(value, &format!("metadata.{key}"))?;
-        }
-    }
+    validate_metadata_fields(metadata)?;
 
     let mut checksums = Vec::new();
     if api_version >= 2 {
@@ -486,7 +510,7 @@ pub(crate) fn normalize_cookbook_document(
 
     if let Some(value) = document.get("version") {
         let version = value.as_str().ok_or_else(|| field_invalid("version"))?;
-        parse_version_value(version).map_err(|_| field_invalid("version"))?;
+        parse_version_value(version).map_err(|()| field_invalid("version"))?;
         if version != url_version {
             return Err(field_invalid("version"));
         }
@@ -526,7 +550,7 @@ fn validate_string(
     let value = value.as_str().ok_or_else(|| field_invalid(key))?;
     match kind {
         ValueKind::Name if !valid_object_name(value) => Err(field_invalid(key)),
-        _ => Ok(value.to_string()),
+        ValueKind::Name => Ok(value.to_string()),
     }
 }
 
@@ -856,7 +880,7 @@ pub(crate) fn validate_cookbook_name(name: &str) -> Result<(), ApiError> {
 pub(crate) fn validate_version(version: &str) -> Result<(), ApiError> {
     parse_version_value(version)
         .map(|_| ())
-        .map_err(|_| ApiError::bad_request(format!("Invalid cookbook version '{version}'.")))
+        .map_err(|()| ApiError::bad_request(format!("Invalid cookbook version '{version}'.")))
 }
 
 fn parse_version_value(version: &str) -> Result<(i64, i64, i64), ()> {

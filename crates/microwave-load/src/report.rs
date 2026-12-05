@@ -1,6 +1,6 @@
 //! The report: no number without the machine that produced it.
 //!
-//! [`write`] puts the fingerprint and the resolved configuration above the
+//! `write` puts the fingerprint and the resolved configuration above the
 //! first table, because a latency that cannot be paired with the host, the
 //! cgroup limits and the image digests is not comparable to anything. The
 //! Markdown is for a human, the sibling JSON for diffing two runs later.
@@ -21,15 +21,26 @@ use std::path::{Path, PathBuf};
 /// One endpoint row of the report, independent of the metrics internals.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct EndpointResult {
+    /// Endpoint label, e.g. `GET nodes/:node`.
     pub endpoint: String,
+    /// Requests recorded for this endpoint.
     pub count: u64,
+    /// Responses per status class, keyed by the status code as a string; `"0"`
+    /// had no status.
     pub statuses: BTreeMap<String, u64>,
+    /// Retries summed over every request of this endpoint.
     pub retries: u64,
+    /// `503` answers that named the dependency solver.
     pub solver_503: u64,
+    /// `503` answers that came from a request limit.
     pub limit_503: u64,
+    /// Median latency in microseconds.
     pub p50_us: u32,
+    /// 95th-percentile latency in microseconds.
     pub p95_us: u32,
+    /// 99th-percentile latency in microseconds.
     pub p99_us: u32,
+    /// Slowest latency in microseconds.
     pub max_us: u32,
 }
 
@@ -57,11 +68,15 @@ impl EndpointResult {
 /// Everything the run measured, besides the fingerprint and the configuration.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Results {
+    /// Targets the run was asked to converge.
     pub nodes: usize,
+    /// Node runs that reached the data collector.
     pub completed: u64,
+    /// Nodes that did not complete, including those past the listed failures.
     pub failed: u64,
     /// The collected failure lines, at most [`crate::metrics::MAX_FAILURES`].
     pub failures: Vec<String>,
+    /// One row per endpoint label, in label order.
     pub endpoints: Vec<EndpointResult>,
     /// Raw `db_pool` documents of the `/_stats` poller.
     pub pool_samples: Vec<Value>,
@@ -75,6 +90,11 @@ pub struct Results {
 
 impl Results {
     /// Collect the report results from the merged metrics.
+    #[expect(
+        clippy::fn_params_excessive_bools,
+        reason = "public constructor whose one flag is how the whole run signed; \
+                  a two-variant enum would be a breaking change in this phase"
+    )]
     pub fn new(
         nodes: usize,
         completed: u64,
@@ -90,8 +110,8 @@ impl Results {
             failed,
             failures,
             endpoints: summaries
-                .iter()
-                .map(|(endpoint, summary)| EndpointResult::new(endpoint, summary))
+                .into_iter()
+                .map(|(endpoint, summary)| EndpointResult::new(endpoint, &summary))
                 .collect(),
             pool_samples,
             superuser,
@@ -104,10 +124,13 @@ impl Results {
 /// The whole report, serialized into the sibling JSON.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Report {
+    /// RFC 3339 stamp of the run, in UTC.
     pub generated_at: String,
+    /// What the numbers were measured on.
     pub fingerprint: Fingerprint,
     /// Resolved configuration the run actually used.
     pub config: Value,
+    /// Everything the run measured.
     pub results: Results,
 }
 
@@ -116,6 +139,11 @@ pub struct Report {
 ///
 /// The JSON is written first: a run whose Markdown fails leaves the machine
 /// readable document behind rather than only the human one.
+///
+/// # Errors
+///
+/// The io error of creating `out` or writing a file, or the
+/// [`LoadError::Json`] of serializing the report.
 pub fn write(
     out: &Path,
     fingerprint: &Fingerprint,
@@ -159,9 +187,20 @@ fn write_file(path: &Path, contents: &[u8]) -> Result<(), LoadError> {
 /// Render the human report: fingerprint and configuration above every table.
 fn render(report: &Report) -> String {
     let mut out = String::new();
-    let results = &report.results;
-    let fingerprint = &report.fingerprint;
+    header_section(&mut out, report);
+    fingerprint_section(&mut out, &report.fingerprint);
+    config_section(&mut out, &report.config);
+    endpoints_section(&mut out, &report.results.endpoints);
+    pool_section(&mut out, &report.results.pool_samples);
+    canary_section(&mut out, &report.results);
+    outcomes_section(&mut out, &report.results);
+    failures_section(&mut out, &report.results);
+    out
+}
 
+/// Title, generation stamp and the sentence that says why the fingerprint is
+/// first.
+fn header_section(out: &mut String, report: &Report) {
     let _ = writeln!(out, "# Microwave load report");
     let _ = writeln!(out);
     let _ = writeln!(out, "Generated {}.", report.generated_at);
@@ -171,22 +210,29 @@ fn render(report: &Report) -> String {
         "The fingerprint comes first: every number below was measured on the \
          machine it names."
     );
+}
 
+/// The measured host facts, then the wrapper's own keys.
+fn fingerprint_section(out: &mut String, fingerprint: &Fingerprint) {
     let _ = writeln!(out);
     let _ = writeln!(out, "## Fingerprint");
     let _ = writeln!(out);
-    let _ = writeln!(out, "- cpu_model: {}", shown(&fingerprint.cpu_model));
-    let _ = writeln!(out, "- cores: {}", shown(&fingerprint.cores));
+    let _ = writeln!(
+        out,
+        "- cpu_model: {}",
+        shown(fingerprint.cpu_model.as_ref())
+    );
+    let _ = writeln!(out, "- cores: {}", shown(fingerprint.cores.as_ref()));
     let _ = writeln!(
         out,
         "- memory_total_bytes: {}",
         bytes(fingerprint.memory_total_bytes)
     );
-    let _ = writeln!(out, "- kernel: {}", shown(&fingerprint.kernel));
+    let _ = writeln!(out, "- kernel: {}", shown(fingerprint.kernel.as_ref()));
     let _ = writeln!(
         out,
         "- out_filesystem: {}",
-        shown(&fingerprint.out_filesystem)
+        shown(fingerprint.out_filesystem.as_ref())
     );
     let _ = writeln!(
         out,
@@ -196,22 +242,22 @@ fn render(report: &Report) -> String {
     let _ = writeln!(
         out,
         "- cgroup_cpu_max: {}",
-        shown(&fingerprint.cgroup_cpu_max)
+        shown(fingerprint.cgroup_cpu_max.as_ref())
     );
     let _ = writeln!(
         out,
         "- cgroup_memory_max: {}",
-        shown(&fingerprint.cgroup_memory_max)
+        shown(fingerprint.cgroup_memory_max.as_ref())
     );
     let _ = writeln!(
         out,
         "- server_commit: {}",
-        shown(&fingerprint.server_commit)
+        shown(fingerprint.server_commit.as_ref())
     );
     let _ = writeln!(
         out,
         "- pool_size: {} (from the last /_stats db_pool.max sample)",
-        shown(&fingerprint.pool_size)
+        shown(fingerprint.pool_size.as_ref())
     );
     match (
         &fingerprint.postgres_version,
@@ -224,15 +270,18 @@ fn render(report: &Report) -> String {
             let _ = writeln!(
                 out,
                 "- postgres: {version} (max_connections {}, shared_buffers {})",
-                shown(&max),
-                shown(&fingerprint.postgres_shared_buffers)
+                shown(max.as_ref()),
+                shown(fingerprint.postgres_shared_buffers.as_ref())
             );
         }
     }
     for (key, value) in &fingerprint.wrapper {
         let _ = writeln!(out, "- {key}: {value}");
     }
+}
 
+/// The resolved configuration, verbatim as pretty JSON.
+fn config_section(out: &mut String, config: &Value) {
     let _ = writeln!(out);
     let _ = writeln!(out, "## Resolved configuration");
     let _ = writeln!(out);
@@ -240,10 +289,13 @@ fn render(report: &Report) -> String {
     let _ = writeln!(
         out,
         "{}",
-        serde_json::to_string_pretty(&report.config).unwrap_or_default()
+        serde_json::to_string_pretty(config).unwrap_or_default()
     );
     let _ = writeln!(out, "```");
+}
 
+/// The endpoint table plus the note that explains status class `0`.
+fn endpoints_section(out: &mut String, endpoints: &[EndpointResult]) {
     let _ = writeln!(out);
     let _ = writeln!(out, "## Endpoints");
     let _ = writeln!(out);
@@ -252,7 +304,7 @@ fn render(report: &Report) -> String {
         "| Endpoint | n | statuses | p50 µs | p95 µs | p99 µs | max µs | retries | solver 503s | limits 503s |"
     );
     let _ = writeln!(out, "|---|---|---|---|---|---|---|---|---|---|");
-    for endpoint in &results.endpoints {
+    for endpoint in endpoints {
         let statuses: Vec<String> = endpoint
             .statuses
             .iter()
@@ -279,30 +331,35 @@ fn render(report: &Report) -> String {
         "Status class `0` is a request that produced no status (transport \
          exhausted or unparseable response)."
     );
+}
 
+/// The pool gauges as `min`/median/`max`, or a note that nothing was polled.
+fn pool_section(out: &mut String, samples: &[Value]) {
     let _ = writeln!(out);
     let _ = writeln!(out, "## Pool occupancy");
     let _ = writeln!(out);
-    if results.pool_samples.is_empty() {
+    if samples.is_empty() {
         let _ = writeln!(out, "No samples (no pool, or no /_stats credentials).");
-    } else {
-        let field = |name: &str| -> Vec<u64> {
-            results
-                .pool_samples
-                .iter()
-                .filter_map(|sample| sample.get(name).and_then(Value::as_u64))
-                .collect()
-        };
-        let idle = field("idle");
-        let in_use = field("in_use");
-        let max = field("max");
-        let _ = writeln!(out, "{} samples.", results.pool_samples.len());
-        let _ = writeln!(out);
-        let _ = writeln!(out, "- idle: {}", spread(&idle));
-        let _ = writeln!(out, "- in_use: {}", spread(&in_use));
-        let _ = writeln!(out, "- max: {}", spread(&max));
+        return;
     }
+    let field = |name: &str| -> Vec<u64> {
+        samples
+            .iter()
+            .filter_map(|sample| sample.get(name).and_then(Value::as_u64))
+            .collect()
+    };
+    let idle = field("idle");
+    let in_use = field("in_use");
+    let max = field("max");
+    let _ = writeln!(out, "{} samples.", samples.len());
+    let _ = writeln!(out);
+    let _ = writeln!(out, "- idle: {}", spread(&idle));
+    let _ = writeln!(out, "- in_use: {}", spread(&in_use));
+    let _ = writeln!(out, "- max: {}", spread(&max));
+}
 
+/// The canary lines, or the note that says why no canary ran.
+fn canary_section(out: &mut String, results: &Results) {
     let _ = writeln!(out);
     let _ = writeln!(out, "## Canary");
     let _ = writeln!(out);
@@ -318,7 +375,10 @@ fn render(report: &Report) -> String {
             let _ = writeln!(out, "- {line}");
         }
     }
+}
 
+/// The node outcome counts and the superuser caveat.
+fn outcomes_section(out: &mut String, results: &Results) {
     let _ = writeln!(out);
     let _ = writeln!(out, "## Node outcomes");
     let _ = writeln!(out);
@@ -336,26 +396,30 @@ fn render(report: &Report) -> String {
         let _ = writeln!(out);
         let _ = writeln!(out, "{} nodes did not complete.", results.failed);
     }
+}
 
+/// The collected failure lines and the count of the ones not listed.
+fn failures_section(out: &mut String, results: &Results) {
     let _ = writeln!(out);
     let _ = writeln!(out, "## Failures");
     let _ = writeln!(out);
     if results.failures.is_empty() {
         let _ = writeln!(out, "None.");
-    } else {
-        for failure in &results.failures {
-            let _ = writeln!(out, "- `{failure}`");
-        }
-        let unlisted = results.failed as usize - results.failures.len();
-        if unlisted > 0 {
-            let _ = writeln!(out, "- … {unlisted} more failures not listed");
-        }
+        return;
     }
-    out
+    for failure in &results.failures {
+        let _ = writeln!(out, "- `{failure}`");
+    }
+    let unlisted = results
+        .failed
+        .saturating_sub(u64::try_from(results.failures.len()).expect("a length fits u64"));
+    if unlisted > 0 {
+        let _ = writeln!(out, "- … {unlisted} more failures not listed");
+    }
 }
 
 /// An optional value, or `unknown`.
-fn shown<T: ToString>(value: &Option<T>) -> String {
+fn shown<T: ToString>(value: Option<&T>) -> String {
     match value {
         Some(value) => value.to_string(),
         None => "unknown".to_string(),
@@ -364,9 +428,17 @@ fn shown<T: ToString>(value: &Option<T>) -> String {
 
 /// A byte count with a human suffix, or `unknown`.
 fn bytes(value: Option<u64>) -> String {
+    const GIB: u64 = 1 << 30;
     match value {
-        Some(value) if value >= 1 << 30 => {
-            format!("{value} ({:.1} GiB)", value as f64 / (1u64 << 30) as f64)
+        Some(value) if value >= GIB => {
+            #[expect(
+                clippy::as_conversions,
+                clippy::cast_precision_loss,
+                reason = "a GiB figure above 2^52 loses mantissa bits; the report prints \
+                          one decimal of a byte count, so that precision is irrelevant"
+            )]
+            let gib = value as f64 / GIB as f64;
+            format!("{value} ({gib:.1} GiB)")
         }
         Some(value) => format!("{value}"),
         None => "unknown".to_string(),

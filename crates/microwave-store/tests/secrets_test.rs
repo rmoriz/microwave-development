@@ -1,4 +1,6 @@
-use microwave_store::{secret_kv_key, SqliteStore, StoreError};
+//! Key-value and secret storage round-trips, including concurrent bootstrap.
+
+use microwave_store::{secret_kv_key, MaintenanceMode, SqliteStore, StoreError};
 
 #[test]
 fn kv_values_round_trip_and_overwrite() {
@@ -120,8 +122,12 @@ fn maintenance_defaults_to_disabled_and_persists() {
     let store = SqliteStore::open_in_memory().unwrap();
 
     assert!(!store.maintenance_enabled().unwrap());
-    store.set_maintenance_enabled(true).unwrap();
+    store
+        .set_maintenance_enabled(MaintenanceMode::Enabled)
+        .unwrap();
     assert!(store.maintenance_enabled().unwrap());
-    store.set_maintenance_enabled(false).unwrap();
+    store
+        .set_maintenance_enabled(MaintenanceMode::Disabled)
+        .unwrap();
     assert!(!store.maintenance_enabled().unwrap());
 }

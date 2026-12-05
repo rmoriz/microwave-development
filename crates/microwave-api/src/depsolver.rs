@@ -1,3 +1,4 @@
+//! Cookbook dependency solver endpoint.
 use crate::cookbooks::render_manifest;
 use crate::helpers::{container_authz, is_superuser, organization, require_permission};
 use crate::{ApiError, ApiVersion, AppState, AuthContext};
@@ -11,6 +12,7 @@ use microwave_store::{Org, Permission, StoredCookbookVersion, StoredObject};
 use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
 
+/// Build the router for the cookbook dependency solver endpoint.
 pub fn routes() -> Router<AppState> {
     Router::new().route(
         "/organizations/{organization}/environments/{environment}/cookbook_versions",
@@ -288,7 +290,10 @@ async fn resolve_run_list(
         .collect())
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the walk needs the request state, the org, the environment and the constraint context"
+)]
 async fn collect_run_list_item(
     state: &AppState,
     auth: &AuthContext,
@@ -305,9 +310,7 @@ async fn collect_run_list_item(
 
     match parse_run_list_item(item)? {
         RunListItem::Recipe { name, version } => {
-            let constraint = version
-                .map(Constraint::exact)
-                .unwrap_or_else(Constraint::any);
+            let constraint = version.map_or_else(Constraint::any, Constraint::exact);
             targets.push((name, constraint));
         }
         RunListItem::Role(name) => {

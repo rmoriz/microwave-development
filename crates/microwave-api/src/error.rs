@@ -1,12 +1,16 @@
+//! The API error type and its rendering as the Chef JSON error document.
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use microwave_objectstore::ObjectStoreError;
 use microwave_store::StoreError;
 use serde_json::json;
 
+/// A failed request, rendered as the Chef JSON error document.
 #[derive(Debug)]
 pub struct ApiError {
+    /// HTTP status code of the response.
     pub status: StatusCode,
+    /// Error text placed in the `error` member of the response body.
     pub message: String,
     /// When set, the response body is the upstream object form
     /// `{"error": message, "not_found": kind}` instead of `{"error": [message]}`.
@@ -20,6 +24,7 @@ pub struct ApiError {
 }
 
 impl ApiError {
+    /// A `400 Bad Request` carrying `message`.
     pub fn bad_request(message: impl Into<String>) -> Self {
         Self {
             status: StatusCode::BAD_REQUEST,
@@ -30,6 +35,7 @@ impl ApiError {
         }
     }
 
+    /// A `401 Unauthorized` with the generic signature failure message.
     pub fn unauthorized() -> Self {
         Self {
             status: StatusCode::UNAUTHORIZED,
@@ -40,6 +46,7 @@ impl ApiError {
         }
     }
 
+    /// A `401 Unauthorized` carrying `message`.
     pub fn unauthorized_with(message: impl Into<String>) -> Self {
         Self {
             status: StatusCode::UNAUTHORIZED,
@@ -50,6 +57,7 @@ impl ApiError {
         }
     }
 
+    /// A `403 Forbidden` with the generic missing-permission message.
     pub fn forbidden() -> Self {
         Self {
             status: StatusCode::FORBIDDEN,
@@ -60,6 +68,7 @@ impl ApiError {
         }
     }
 
+    /// A `403 Forbidden` carrying `message`.
     pub fn forbidden_with(message: impl Into<String>) -> Self {
         Self {
             status: StatusCode::FORBIDDEN,
@@ -81,6 +90,7 @@ impl ApiError {
         }
     }
 
+    /// A `404 Not Found` carrying `message`.
     pub fn not_found(message: impl Into<String>) -> Self {
         Self {
             status: StatusCode::NOT_FOUND,
@@ -103,6 +113,7 @@ impl ApiError {
         }
     }
 
+    /// A `406 Not Acceptable` for a `format` value `/_stats` cannot serve.
     pub fn not_acceptable() -> Self {
         Self {
             status: StatusCode::NOT_ACCEPTABLE,
@@ -113,6 +124,7 @@ impl ApiError {
         }
     }
 
+    /// A `409 Conflict` carrying `message`.
     pub fn conflict(message: impl Into<String>) -> Self {
         Self {
             status: StatusCode::CONFLICT,
@@ -123,6 +135,7 @@ impl ApiError {
         }
     }
 
+    /// A `422 Unprocessable Entity` carrying `message`.
     pub fn unprocessable(message: impl Into<String>) -> Self {
         Self {
             status: StatusCode::UNPROCESSABLE_ENTITY,
@@ -133,6 +146,7 @@ impl ApiError {
         }
     }
 
+    /// A `405 Method Not Allowed` carrying `message`.
     pub fn method_not_allowed(message: impl Into<String>) -> Self {
         Self {
             status: StatusCode::METHOD_NOT_ALLOWED,
@@ -155,6 +169,7 @@ impl ApiError {
         }
     }
 
+    /// A `413 Payload Too Large` carrying `message`.
     pub fn payload_too_large(message: impl Into<String>) -> Self {
         Self {
             status: StatusCode::PAYLOAD_TOO_LARGE,
@@ -165,6 +180,7 @@ impl ApiError {
         }
     }
 
+    /// A `503 Service Unavailable` carrying `message`.
     pub fn service_unavailable(message: impl Into<String>) -> Self {
         Self {
             status: StatusCode::SERVICE_UNAVAILABLE,
@@ -175,6 +191,7 @@ impl ApiError {
         }
     }
 
+    /// A `502 Bad Gateway` carrying `message`.
     pub fn bad_gateway(message: impl Into<String>) -> Self {
         Self {
             status: StatusCode::BAD_GATEWAY,
@@ -185,6 +202,7 @@ impl ApiError {
         }
     }
 
+    /// A `504 Gateway Timeout` carrying `message`.
     pub fn gateway_timeout(message: impl Into<String>) -> Self {
         Self {
             status: StatusCode::GATEWAY_TIMEOUT,
@@ -195,6 +213,7 @@ impl ApiError {
         }
     }
 
+    /// A `412 Precondition Failed` carrying `message`.
     pub fn precondition_failed(message: impl Into<String>) -> Self {
         Self {
             status: StatusCode::PRECONDITION_FAILED,
@@ -205,6 +224,7 @@ impl ApiError {
         }
     }
 
+    /// A `500 Internal Server Error` with the generic internal message.
     pub fn internal() -> Self {
         Self {
             status: StatusCode::INTERNAL_SERVER_ERROR,
@@ -303,7 +323,7 @@ mod tests {
         type Writer = Capture;
 
         fn make_writer(&'a self) -> Self::Writer {
-            Capture(self.0.clone())
+            Capture(Arc::clone(&self.0))
         }
     }
 
@@ -314,7 +334,7 @@ mod tests {
         let buffer = Arc::new(Mutex::new(Vec::new()));
         let subscriber = tracing_subscriber::fmt()
             .with_ansi(false)
-            .with_writer(Capture(buffer.clone()))
+            .with_writer(Capture(Arc::clone(&buffer)))
             .finish();
 
         tracing::subscriber::with_default(subscriber, || {

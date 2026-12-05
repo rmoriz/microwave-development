@@ -6,22 +6,24 @@
 //! on-disk database.
 
 use microwave_ctl::{Cli, Command, CtlError};
-use microwave_store::{NewNode, Permission, SqliteStore};
+use microwave_store::{Admin, NewNode, Permission, SqliteStore, Validator};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 struct Seeded {
-    user_authz_id: String,
-    client_authz_id: String,
-    group_authz_id: String,
-    node_authz_id: String,
-    orphan_authz_id: String,
+    user: String,
+    client: String,
+    group: String,
+    node: String,
+    orphan: String,
 }
 
 /// Create one live actor of each kind, a stored object, and one authz entity
 /// that nothing references.
 fn seed(store: &SqliteStore) -> Seeded {
-    let org = store.create_org("acme", "Acme Corp").unwrap();
+    let org = store
+        .create_org("acme", "Acme Corp")
+        .expect("create organization");
     let user = store
         .create_user(
             "alice",
@@ -29,14 +31,20 @@ fn seed(store: &SqliteStore) -> Seeded {
             "bcrypt",
             "hash",
             "salt",
-            false,
+            Admin::No,
         )
-        .unwrap();
-    let client = store.create_client(&org.id, "robot", false, false).unwrap();
-    let group = store.create_group_for_org(&org.id, "admins").unwrap();
+        .expect("create user");
+    let client = store
+        .create_client(&org.id, "robot", Validator::No, Admin::No)
+        .expect("create client");
+    let group = store
+        .create_group_for_org(&org.id, "admins")
+        .expect("create group");
     // Nodes hang off the organization's `nodes` container, which must exist
     // before the object can be created.
-    store.create_container_for_org(&org.id, "nodes").unwrap();
+    store
+        .create_container_for_org(&org.id, "nodes")
+        .expect("create nodes container");
     let node = store
         .create_node(
             &org.id,
@@ -49,27 +57,22 @@ fn seed(store: &SqliteStore) -> Seeded {
                 creator_authz_id: &user.authz_id,
             },
         )
-        .unwrap();
+        .expect("create node");
     // `create_actor` inserts only an `authz_entities` row, so this entity has
     // no corresponding users/clients row and is the orphan cleanup must find.
-    let orphan_authz_id = store.create_actor().unwrap();
+    let orphan = store.create_actor().expect("create orphan actor");
 
     Seeded {
-        user_authz_id: user.authz_id,
-        client_authz_id: client.authz_id,
-        group_authz_id: group.authz_id,
-        node_authz_id: node.authz_id,
-        orphan_authz_id,
+        user: user.authz_id,
+        client: client.authz_id,
+        group: group.authz_id,
+        node: node.authz_id,
+        orphan,
     }
 }
 
 fn referenced_ids(seeded: &Seeded) -> [&str; 4] {
-    [
-        &seeded.user_authz_id,
-        &seeded.client_authz_id,
-        &seeded.group_authz_id,
-        &seeded.node_authz_id,
-    ]
+    [&seeded.user, &seeded.client, &seeded.group, &seeded.node]
 }
 
 fn assert_referenced_entities_exist(store: &SqliteStore, seeded: &Seeded) {
@@ -92,18 +95,13 @@ fn repository_counts_and_deletes_only_orphans() {
     // also proves the delete path cleans up ACL rows before removing the
     // entity, even though the entity itself is no longer referenced.
     store
-        .set_acl(
-            &seeded.orphan_authz_id,
-            Permission::Read,
-            Some(&seeded.user_authz_id),
-            None,
-        )
+        .set_acl(&seeded.orphan, Permission::Read, Some(&seeded.user), None)
         .unwrap();
 
     assert_eq!(store.count_orphan_authz_entities().unwrap(), 1);
     assert_eq!(store.delete_orphan_authz_entities().unwrap(), 1);
     assert_eq!(store.count_orphan_authz_entities().unwrap(), 0);
-    assert!(store.get_acl_entries(&seeded.orphan_authz_id).is_err());
+    assert!(store.get_acl_entries(&seeded.orphan).is_err());
     assert_referenced_entities_exist(&store, &seeded);
 
     // A second cleanup run finds nothing and leaves live entities alone.
@@ -127,16 +125,27 @@ fn write_config(dir: &Path, data_dir: &Path, db_path: &Path) -> PathBuf {
             db_path.display()
         ),
     )
-    .unwrap();
+    .expect("write microwave.toml");
     path
 }
 
-fn run_cleanup(
-    config: &Path,
-    estimate_only: bool,
-    wait_time: u64,
-    force_cleanup: bool,
-) -> Result<(), CtlError> {
+/// Which `cleanup-bifrost` invocation the helper should run.
+#[derive(Clone, Copy)]
+enum CleanupMode {
+    /// Delete orphaned authz entities.
+    Delete,
+    /// Only report how many orphans exist.
+    Estimate,
+    /// Delete and also accept the legacy `--force-cleanup` flag.
+    Forced,
+}
+
+fn run_cleanup(config: &Path, mode: CleanupMode, wait_time: u64) -> Result<(), CtlError> {
+    let (estimate_only, force_cleanup) = match mode {
+        CleanupMode::Delete => (false, false),
+        CleanupMode::Estimate => (true, false),
+        CleanupMode::Forced => (false, true),
+    };
     microwave_ctl::dispatch(Cli {
         config: Some(config.to_path_buf()),
         command: Command::CleanupBifrost {
@@ -162,30 +171,30 @@ fn cli_estimate_only_and_delete_against_sqlite() {
     };
 
     // --estimate-only reports the count and deletes nothing.
-    run_cleanup(&config, true, 0, false).unwrap();
+    run_cleanup(&config, CleanupMode::Estimate, 0).unwrap();
     let store = SqliteStore::open(&db_path).unwrap();
     assert_eq!(store.count_orphan_authz_entities().unwrap(), 1);
-    assert!(store.get_acl_entries(&seeded.orphan_authz_id).is_ok());
+    assert!(store.get_acl_entries(&seeded.orphan).is_ok());
     assert_referenced_entities_exist(&store, &seeded);
     drop(store);
 
     // The default removes the orphan and leaves every referenced entity.
-    run_cleanup(&config, false, 0, false).unwrap();
+    run_cleanup(&config, CleanupMode::Delete, 0).unwrap();
     let store = SqliteStore::open(&db_path).unwrap();
     assert_eq!(store.count_orphan_authz_entities().unwrap(), 0);
-    assert!(store.get_acl_entries(&seeded.orphan_authz_id).is_err());
+    assert!(store.get_acl_entries(&seeded.orphan).is_err());
     assert_referenced_entities_exist(&store, &seeded);
     drop(store);
 
     // A second run is idempotent.
-    run_cleanup(&config, false, 0, false).unwrap();
+    run_cleanup(&config, CleanupMode::Delete, 0).unwrap();
 
     // --force-cleanup is accepted even though Microwave has no legacy
     // cleanup tracking tables.
-    run_cleanup(&config, false, 0, true).unwrap();
+    run_cleanup(&config, CleanupMode::Forced, 0).unwrap();
 
     // --wait-time delays the count before touching the database.
     let started = Instant::now();
-    run_cleanup(&config, true, 1, false).unwrap();
+    run_cleanup(&config, CleanupMode::Estimate, 1).unwrap();
     assert!(started.elapsed() >= Duration::from_secs(1));
 }

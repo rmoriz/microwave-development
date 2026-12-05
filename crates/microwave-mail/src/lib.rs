@@ -17,17 +17,25 @@ use microwave_config::MailConfig;
 /// subjects, bodies, reset tokens, and credentials cannot leak through logs or
 /// error messages.
 #[derive(thiserror::Error)]
+#[non_exhaustive]
 pub enum MailError {
+    /// The configuration is incomplete or contradictory, for example a
+    /// username without a password.
     #[error("mail configuration error: {0}")]
     Configuration(String),
+    /// A `From`, `To` or `Reply-To` value is not a valid mailbox.
     #[error("invalid mail address")]
     Address(String),
+    /// The SMTP relay refused or failed the delivery.
     #[error("smtp transport error")]
     Transport(String),
+    /// The bounded queue has no free slot, so the message was dropped.
     #[error("mail queue full")]
     QueueFull,
+    /// The dispatcher worker is gone and accepts no further messages.
     #[error("mail queue closed")]
     QueueClosed,
+    /// Mail is disabled in the configuration.
     #[error("mail disabled")]
     Disabled,
 }
@@ -55,21 +63,52 @@ impl std::fmt::Debug for MailError {
 /// Mail message to be sent
 #[derive(Clone)]
 pub struct MailMessage {
+    /// Envelope and header sender, a mailbox string such as `Chef <chef@example.com>`.
     pub from: String,
+    /// Recipient mailbox.
     pub to: String,
+    /// Optional `Reply-To` mailbox.
     pub reply_to: Option<String>,
+    /// Subject line of the message.
     pub subject: String,
+    /// Plain-text body, sent as `text/plain`.
     pub text_body: String,
+}
+
+impl std::fmt::Debug for MailMessage {
+    /// Names both addresses but only the length of the subject and body, so a
+    /// reset token in either cannot leak through a debug log.
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("MailMessage")
+            .field("from", &self.from)
+            .field("to", &self.to)
+            .field("reply_to", &self.reply_to)
+            .field("subject_len", &self.subject.len())
+            .field("text_body_len", &self.text_body.len())
+            .finish()
+    }
 }
 
 /// Trait for mailers
 #[async_trait::async_trait]
 pub trait Mailer: Send + Sync {
+    /// Whether this mailer accepts messages at all.
     fn is_enabled(&self) -> bool;
+
+    /// Hand `message` to the transport.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`MailError::Address`] for an unparseable address,
+    /// [`MailError::Transport`] when the relay refuses the message, and
+    /// [`MailError::QueueFull`] or [`MailError::QueueClosed`] when a bounded
+    /// dispatcher cannot accept it.
     async fn send(&self, message: &MailMessage) -> Result<(), MailError>;
 }
 
-/// Disabled mailer that always returns MailError::Disabled
+/// Disabled mailer that always returns `MailError::Disabled`
+#[derive(Debug)]
 pub struct DisabledMailer;
 
 #[async_trait::async_trait]
@@ -84,14 +123,21 @@ impl Mailer for DisabledMailer {
 }
 
 /// Build a mailer from configuration.
-/// Returns a DisabledMailer when config.is_enabled() is false,
-/// otherwise returns a MailDispatcher wrapping an SmtpMailer.
+/// Returns a `DisabledMailer` when `config.is_enabled()` is false,
+/// otherwise returns a `MailDispatcher` wrapping an `SmtpMailer`.
+///
+/// # Errors
+///
+/// Returns [`MailError::Configuration`] when the SMTP settings are invalid or
+/// the dispatcher cannot be created, for example on zero capacity or outside a
+/// Tokio runtime.
 pub fn build_mailer(config: &MailConfig) -> Result<Arc<dyn Mailer>, MailError> {
     if !config.is_enabled() {
         return Ok(Arc::new(DisabledMailer));
     }
 
     let smtp_mailer = SmtpMailer::from_config(config)?;
-    MailDispatcher::new(Arc::new(smtp_mailer), MAIL_QUEUE_CAPACITY)
-        .map(|dispatcher| dispatcher as Arc<dyn Mailer>)
+    let dispatcher: Arc<dyn Mailer> =
+        MailDispatcher::new(Arc::new(smtp_mailer), MAIL_QUEUE_CAPACITY)?;
+    Ok(dispatcher)
 }

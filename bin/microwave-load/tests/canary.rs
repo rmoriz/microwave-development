@@ -7,6 +7,7 @@ use axum::http::{Method, StatusCode, Uri};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::Router;
+use std::fmt::Write as _;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -60,25 +61,35 @@ const KEY: &str = include_str!("../../../crates/microwave-crypto/tests/fixtures/
 /// rebuilds the path instead of reading the manifest fails the client-key
 /// assertion.
 fn manifest(directory: &Path) -> PathBuf {
-    manifest_with(directory, true)
+    manifest_with(directory, Canaries::Include)
+}
+
+/// Whether the manifest lists canary clients.
+#[derive(Clone, Copy)]
+enum Canaries {
+    /// Write one `canary` line per canary client.
+    Include,
+    /// Write no canary lines at all.
+    Omit,
 }
 
 /// Like [`manifest`], optionally without canary entries.
-fn manifest_with(directory: &Path, canaries: bool) -> PathBuf {
+fn manifest_with(directory: &Path, canaries: Canaries) -> PathBuf {
     let keys = directory.join("load.keys");
     let key_directory = directory.join("load.keys.d");
     std::fs::create_dir(&key_directory).expect("key directory");
     let key = key_directory.join("shared.pem");
     std::fs::write(&key, KEY).expect("key writes");
     let mut lines = format!("superuser load-superuser {}\n", key.display());
-    lines.push_str(&format!("client load-client-00000 {}\n", key.display()));
-    if canaries {
+    writeln!(lines, "client load-client-00000 {}", key.display()).expect("manifest line writes");
+    if matches!(canaries, Canaries::Include) {
         let elsewhere = directory.join("elsewhere");
         std::fs::create_dir(&elsewhere).expect("elsewhere directory");
         for canary in 0..2 {
             let path = elsewhere.join(format!("canary-{canary}.pem"));
             std::fs::write(&path, KEY).expect("canary key writes");
-            lines.push_str(&format!("canary canary-{canary} {}\n", path.display()));
+            writeln!(lines, "canary canary-{canary} {}", path.display())
+                .expect("manifest line writes");
         }
     }
     std::fs::write(&keys, lines).expect("manifest writes");
@@ -313,7 +324,7 @@ async fn a_manifest_without_canary_entries_says_so() {
     let (url, server) = serve().await;
     let directory = tempfile::tempdir().expect("tempdir");
     let bin = stub(directory.path());
-    let keys = manifest_with(directory.path(), false);
+    let keys = manifest_with(directory.path(), Canaries::Omit);
     let out = directory.path().join("out");
     let mut args = args(&url, &keys, &out);
     args.extend(["--canary".to_string(), "2".to_string()]);

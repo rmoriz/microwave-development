@@ -12,6 +12,7 @@ use axum::Json;
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
 use microwave_store::OAuthApplication;
+use microwave_store::RefreshToken;
 use serde_json::{json, Value};
 use std::collections::HashMap;
 
@@ -22,7 +23,7 @@ struct AuthorizationRequest {
     state: Option<String>,
 }
 
-pub async fn authorize(
+pub(crate) async fn authorize(
     State(state): State<OAuthState>,
     headers: HeaderMap,
     uri: Uri,
@@ -41,8 +42,7 @@ pub async fn authorize(
     if crate::util::current_user(&state, &headers).await?.is_none() {
         let return_to = uri
             .path_and_query()
-            .map(|value| value.as_str())
-            .unwrap_or("/id/oauth/authorize");
+            .map_or("/id/oauth/authorize", axum::http::uri::PathAndQuery::as_str);
         return Ok(redirect(&format!(
             "/id/signin?return_to={}",
             percent_encode(return_to)
@@ -80,7 +80,7 @@ pub async fn authorize(
     Ok(page("Authorization Required", &body).into_response())
 }
 
-pub async fn authorize_approve(
+pub(crate) async fn authorize_approve(
     State(state): State<OAuthState>,
     headers: HeaderMap,
     request: Request,
@@ -136,7 +136,7 @@ pub async fn authorize_approve(
     Ok(redirect(&location))
 }
 
-pub async fn authorize_deny(
+pub(crate) async fn authorize_deny(
     State(state): State<OAuthState>,
     headers: HeaderMap,
     request: Request,
@@ -164,7 +164,7 @@ pub async fn authorize_deny(
     )))
 }
 
-pub async fn token(
+pub(crate) async fn token(
     State(state): State<OAuthState>,
     headers: HeaderMap,
     request: Request,
@@ -233,7 +233,7 @@ pub async fn token(
                     application.id,
                     &grant.scopes,
                     Some(ACCESS_TOKEN_TTL_SECONDS),
-                    true,
+                    RefreshToken::Include,
                 )
                 .await?;
             Ok(token_response(&token))
@@ -271,7 +271,7 @@ pub async fn token(
     }
 }
 
-pub async fn token_info(
+pub(crate) async fn token_info(
     State(state): State<OAuthState>,
     headers: HeaderMap,
 ) -> Result<Response, OAuthError> {
@@ -302,9 +302,10 @@ pub async fn token_info(
         "created_at": unix_timestamp(&access.created_at)
     }))
     .into_response();
-    response
-        .headers_mut()
-        .insert(header::CACHE_CONTROL, "no-store".parse().unwrap());
+    response.headers_mut().insert(
+        header::CACHE_CONTROL,
+        header::HeaderValue::from_static("no-store"),
+    );
     Ok(response)
 }
 
@@ -316,7 +317,7 @@ fn invalid_token_error() -> OAuthError {
     )
 }
 
-pub async fn revoke(
+pub(crate) async fn revoke(
     State(state): State<OAuthState>,
     headers: HeaderMap,
     request: Request,
@@ -500,11 +501,12 @@ fn token_response(token: &microwave_store::OAuthAccessToken) -> Response {
         body["refresh_token"] = Value::String(refresh_token.clone());
     }
     let mut response = Json(body).into_response();
+    response.headers_mut().insert(
+        header::CACHE_CONTROL,
+        header::HeaderValue::from_static("no-store"),
+    );
     response
         .headers_mut()
-        .insert(header::CACHE_CONTROL, "no-store".parse().unwrap());
-    response
-        .headers_mut()
-        .insert(header::PRAGMA, "no-cache".parse().unwrap());
+        .insert(header::PRAGMA, header::HeaderValue::from_static("no-cache"));
     response
 }

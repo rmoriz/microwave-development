@@ -18,11 +18,21 @@ use std::collections::BTreeMap;
 
 /// The five object kinds a quota can cover.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "the quota dimensions are a closed set; every dimension must count against exactly one table"
+)]
 pub enum QuotaKind {
+    /// Chef nodes (`nodes` rows).
     Node,
+    /// Cookbook versions, artifact versions included, since both are uploads of
+    /// the same kind.
     CookbookVersion,
+    /// Environments other than the auto-created `_default`.
     Environment,
+    /// Roles.
     Role,
+    /// Revisions of a policy, not policies.
     PolicyRevision,
 }
 
@@ -58,13 +68,48 @@ impl std::fmt::Display for QuotaKind {
 
 /// The row a guarded creation is about to write.
 #[derive(Debug, Clone, Copy)]
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "the quota targets are a closed set that must always resolve to a counted row"
+)]
 pub enum QuotaTarget<'a> {
-    Node { name: &'a str },
-    CookbookVersion { name: &'a str, version: &'a str },
-    Environment { name: &'a str },
-    Role { name: &'a str },
-    PolicyRevision { name: &'a str, revision_id: &'a str },
-    CookbookArtifactVersion { name: &'a str, identifier: &'a str },
+    /// A node about to be created under `name`.
+    Node {
+        /// Node name within the organization.
+        name: &'a str,
+    },
+    /// A cookbook version about to be uploaded.
+    CookbookVersion {
+        /// Cookbook name.
+        name: &'a str,
+        /// Cookbook version as written by the client, for example `1.2.3`.
+        version: &'a str,
+    },
+    /// An environment about to be created.
+    Environment {
+        /// Environment name.
+        name: &'a str,
+    },
+    /// A role about to be created.
+    Role {
+        /// Role name.
+        name: &'a str,
+    },
+    /// A policy revision about to be created.
+    PolicyRevision {
+        /// Policy name.
+        name: &'a str,
+        /// Revision identifier within the policy.
+        revision_id: &'a str,
+    },
+    /// A cookbook artifact version about to be uploaded; it shares
+    /// [`QuotaKind::CookbookVersion`] with cookbook versions.
+    CookbookArtifactVersion {
+        /// Cookbook artifact name.
+        name: &'a str,
+        /// Artifact identifier within the artifact.
+        identifier: &'a str,
+    },
 }
 
 impl<'a> QuotaTarget<'a> {
@@ -79,6 +124,7 @@ impl<'a> QuotaTarget<'a> {
 }
 
 impl QuotaTarget<'_> {
+    /// The quota kind this row counts against.
     pub fn kind(self) -> QuotaKind {
         match self {
             QuotaTarget::Node { .. } => QuotaKind::Node,
@@ -105,12 +151,16 @@ pub struct QuotaPolicy {
 }
 
 impl QuotaPolicy {
+    /// The ceiling installed for `org_id` and `kind`, or `None` when the
+    /// organization has no entry or leaves that kind unlimited.
     pub fn limit(&self, org_id: &str, kind: QuotaKind) -> Option<u64> {
         self.quotas
             .get(org_id)
             .and_then(|quotas| kind.limit(quotas))
     }
 
+    /// Install the limits for one organization, or remove them entirely when
+    /// `quotas` is `None`, which makes the organization unlimited again.
     pub fn set_org(&mut self, org_id: &str, quotas: Option<OrgQuotas>) {
         match quotas {
             Some(quotas) => {
@@ -122,6 +172,8 @@ impl QuotaPolicy {
         }
     }
 
+    /// Replace every organization's limits with `other`'s, as a configuration
+    /// reload does.
     pub fn replace(&mut self, other: QuotaPolicy) {
         self.quotas = other.quotas;
     }
@@ -147,6 +199,15 @@ pub fn count_sql(kind: QuotaKind) -> &'static str {
 }
 
 /// Reject when `count` already reached `limit`, otherwise allow.
+///
+/// A rejection logs at `warn`, records the `rejected` outcome on the
+/// `quota:<kind>` limit metric when a registry is given, and returns
+/// [`StoreError::Quota`]. The metric is the only side effect of the `Ok` case.
+///
+/// # Errors
+///
+/// Returns [`StoreError::Quota`] with `kind` and `limit` when `count >= limit`,
+/// which is the point where creating one more row would exceed the ceiling.
 pub fn reject_if_full(
     metrics: Option<&Metrics>,
     org_id: &str,
@@ -223,5 +284,7 @@ pub(crate) fn count_quota(
     kind: QuotaKind,
 ) -> Result<u64, StoreError> {
     let count: i64 = tx.query_row(count_sql(kind), params![org_id], |row| row.get(0))?;
-    Ok(count as u64)
+    // `COUNT(*)` is never negative; `cast_unsigned` keeps the value identical
+    // without an unchecked `as`.
+    Ok(count.max(0).cast_unsigned())
 }

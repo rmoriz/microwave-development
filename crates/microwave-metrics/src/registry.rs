@@ -28,9 +28,15 @@ macro_rules! histogram_series {
         $(#[$meta])*
         #[derive(Debug, Clone)]
         pub struct $name {
-            $(pub $field: $ty,)+
+            $(
+                #[doc = "One label value of the series."]
+                pub $field: $ty,
+            )+
+            /// Number of observations in this series.
             pub count: u64,
+            /// Sum of all observed durations, in seconds.
             pub sum: f64,
+            /// Cumulative bucket counts with the `+Inf` slot last.
             pub buckets: Vec<u64>,
         }
 
@@ -87,7 +93,11 @@ macro_rules! counter_series {
         $(#[$meta])*
         #[derive(Debug, Clone)]
         pub struct $name {
-            $(pub $field: $ty,)+
+            $(
+                #[doc = "One label value of the series."]
+                pub $field: $ty,
+            )+
+            /// Number of events counted in this series.
             pub count: u64,
         }
 
@@ -183,12 +193,19 @@ counter_series! {
 /// Keygen cache gauges, mirroring `microwave_crypto::KeygenStatus`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct KeygenGauges {
+    /// Keypairs currently waiting in the cache.
     pub cached: usize,
+    /// Configured maximum number of cached keypairs.
     pub capacity: usize,
+    /// Background worker threads that started successfully.
     pub workers: usize,
+    /// Cumulative background generation failures since start.
     pub worker_failures: u64,
+    /// Number of failed synchronous warm-ups.
     pub warm_up_failures: u64,
+    /// Number of keypairs generated inline because the cache was empty.
     pub generated_on_demand: u64,
+    /// Whether the most recent generation succeeded.
     pub worker_healthy: bool,
 }
 
@@ -209,15 +226,20 @@ impl Default for KeygenGauges {
 /// Database pool gauges.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub struct PoolGauges {
+    /// Connections currently idle in the pool.
     pub idle: u32,
+    /// Connections currently checked out.
     pub in_use: u32,
+    /// Configured pool ceiling.
     pub max: u32,
 }
 
 /// One dependency probe result.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DependencyState {
+    /// Backend name shown on the status page, for example `postgres`.
     pub name: &'static str,
+    /// Whether the last probe of that backend succeeded.
     pub up: bool,
 }
 
@@ -261,18 +283,24 @@ impl fmt::Debug for Metrics {
                 "authentication_failures",
                 &self.authentication_failures.load(Ordering::Relaxed),
             )
-            .finish()
+            .finish_non_exhaustive()
     }
 }
 
 /// A point-in-time copy of [`Metrics`], suitable for rendering.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MetricsSnapshot {
+    /// Seconds since the registry was created.
     pub uptime_seconds: u64,
+    /// Requests that entered the middleware.
     pub total_requests: u64,
+    /// Responses in the 2xx range.
     pub responses_2xx: u64,
+    /// Responses in the 4xx range.
     pub responses_4xx: u64,
+    /// Responses in the 5xx range.
     pub responses_5xx: u64,
+    /// Responses that were rejected with `401 Unauthorized`.
     pub authentication_failures: u64,
 }
 
@@ -295,6 +323,7 @@ fn converge_status(status: &str) -> &str {
 }
 
 impl Metrics {
+    /// An empty registry with the clock started now and no recorder attached.
     pub fn new() -> Self {
         Self {
             started: Instant::now(),
@@ -440,6 +469,7 @@ impl Metrics {
             .collect()
     }
 
+    /// Every limit-decision series, sorted by scope, org and outcome.
     pub fn limit_series(&self) -> Vec<LimitSeries> {
         let mut series: Vec<_> = self
             .limits
@@ -518,6 +548,7 @@ impl Metrics {
         }
     }
 
+    /// Every HTTP request series, sorted by its label values.
     pub fn http_series(&self) -> Vec<HttpSeries> {
         crate::histogram::sorted(
             self.http
@@ -533,6 +564,7 @@ impl Metrics {
         )
     }
 
+    /// Every MCP tool-call series, sorted by its label values.
     pub fn mcp_series(&self) -> Vec<McpSeries> {
         crate::histogram::sorted(
             self.mcp
@@ -548,6 +580,7 @@ impl Metrics {
         )
     }
 
+    /// Every metadata-store series, sorted by its label values.
     pub fn store_series(&self) -> Vec<StoreSeries> {
         crate::histogram::sorted(
             self.store
@@ -563,6 +596,7 @@ impl Metrics {
         )
     }
 
+    /// Every search-backend series, sorted by its label values.
     pub fn search_series(&self) -> Vec<SearchSeries> {
         crate::histogram::sorted(
             self.search
@@ -578,6 +612,7 @@ impl Metrics {
         )
     }
 
+    /// Every object-store series, sorted by its label values.
     pub fn object_store_series(&self) -> Vec<ObjectStoreSeries> {
         crate::histogram::sorted(
             self.object_store
@@ -593,6 +628,7 @@ impl Metrics {
         )
     }
 
+    /// Every converge counter series, sorted by org and status.
     pub fn converge_series(&self) -> Vec<ConvergeSeries> {
         let mut series: Vec<_> = self
             .converge
@@ -604,6 +640,7 @@ impl Metrics {
         series
     }
 
+    /// Copy out the scalar counters for rendering.
     pub fn snapshot(&self) -> MetricsSnapshot {
         MetricsSnapshot {
             uptime_seconds: self.uptime_seconds(),
@@ -615,58 +652,76 @@ impl Metrics {
         }
     }
 
+    /// Whole seconds since the registry was created.
     pub fn uptime_seconds(&self) -> u64 {
         self.started.elapsed().as_secs()
     }
 
+    /// Remember the most recent OpenTelemetry export error for `/_stats`.
     pub fn set_export_error(&self, message: String) {
         *lock(&self.export_error) = Some(message);
     }
 
+    /// The most recent export error, if one is still recorded.
     pub fn export_error(&self) -> Option<String> {
         lock(&self.export_error).clone()
     }
 
+    /// Forget a previously recorded export error.
     pub fn clear_export_error(&self) {
         *lock(&self.export_error) = None;
     }
 
+    /// Replace the keygen gauges snapshot.
     pub fn set_keygen(&self, gauges: KeygenGauges) {
         *lock(&self.keygen) = gauges;
     }
 
+    /// The most recent keygen gauges snapshot.
     pub fn keygen(&self) -> KeygenGauges {
         *lock(&self.keygen)
     }
 
+    /// Replace the dependency probe results.
     pub fn set_dependencies(&self, dependencies: Vec<DependencyState>) {
         *lock(&self.dependencies) = dependencies;
     }
 
+    /// The most recent dependency probe results.
     pub fn dependencies(&self) -> Vec<DependencyState> {
         lock(&self.dependencies).clone()
     }
 
+    /// Turn maintenance mode on or off.
+    #[expect(
+        clippy::fn_params_excessive_bools,
+        reason = "a maintenance-mode setter takes the flag itself; a wrapper enum would only obscure the public API"
+    )]
     pub fn set_maintenance(&self, maintenance: bool) {
         self.maintenance.store(maintenance, Ordering::Relaxed);
     }
 
+    /// Whether maintenance mode is on.
     pub fn maintenance(&self) -> bool {
         self.maintenance.load(Ordering::Relaxed)
     }
 
+    /// Record the number of known nodes.
     pub fn set_nodes(&self, nodes: u64) {
         self.nodes.store(nodes, Ordering::Relaxed);
     }
 
+    /// Number of known nodes, as last recorded.
     pub fn nodes(&self) -> u64 {
         self.nodes.load(Ordering::Relaxed)
     }
 
+    /// Replace the database pool gauges; `None` means no pool is configured.
     pub fn set_pool(&self, pool: Option<PoolGauges>) {
         *lock(&self.pool) = pool;
     }
 
+    /// Database pool gauges, or `None` when no pool is configured.
     pub fn pool(&self) -> Option<PoolGauges> {
         *lock(&self.pool)
     }
@@ -676,10 +731,11 @@ impl Metrics {
 mod tests {
     use super::*;
     use crate::LATENCY_BUCKETS_SECONDS;
+    use std::sync::atomic::AtomicUsize;
     use std::sync::Arc;
     use std::time::Duration;
 
-    struct Counting(std::sync::atomic::AtomicUsize);
+    struct Counting(AtomicUsize);
 
     impl Recorder for Counting {
         fn http_request(&self, _r: &str, _m: &str, _o: &str, _s: u16, _d: Duration) {
@@ -696,9 +752,9 @@ mod tests {
     #[test]
     fn attach_happens_once_and_fans_out() {
         let metrics = Metrics::new();
-        let recorder = Arc::new(Counting(Default::default()));
-        assert!(metrics.attach(recorder.clone()));
-        assert!(!metrics.attach(Arc::new(Counting(Default::default()))));
+        let recorder = Arc::new(Counting(AtomicUsize::new(0)));
+        assert!(metrics.attach(Arc::<Counting>::clone(&recorder)));
+        assert!(!metrics.attach(Arc::new(Counting(AtomicUsize::new(0)))));
         metrics.record_http("/_status", "GET", "_default", 200, Duration::from_millis(3));
         assert_eq!(recorder.0.load(Ordering::Relaxed), 1);
     }
@@ -822,7 +878,9 @@ mod tests {
                     index == LATENCY_BUCKETS_SECONDS.len()
                         || **seconds <= LATENCY_BUCKETS_SECONDS[index]
                 })
-                .count() as u64;
+                .count()
+                .try_into()
+                .expect("bucket count fits in u64");
             assert_eq!(*count, expected, "bucket {index}");
         }
         assert_eq!(*entry.buckets.last().unwrap(), 2);

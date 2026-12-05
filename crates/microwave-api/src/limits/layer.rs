@@ -14,7 +14,7 @@ use serde_json::json;
 
 /// Marker that keeps the gate from running twice when the router re-enters
 /// itself for the default organization or a trailing slash.
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 pub struct AdmissionApplied;
 
 /// Paths that stay reachable when every permit is taken.
@@ -34,6 +34,7 @@ fn is_exempt(request: &Request) -> bool {
         || (path == "/" && serves_landing_page(path, request.headers()))
 }
 
+/// The `503` answer for a rejected request, with a `Retry-After` header.
 pub fn overloaded(retry_after: u64) -> Response {
     let mut response = (
         StatusCode::SERVICE_UNAVAILABLE,
@@ -56,20 +57,24 @@ pub fn rejected(rejection: Rejection, metrics: &Metrics, org: &str) -> Response 
 
 /// The request coordinates a rejection log line carries. Owned pieces of the
 /// request, so a `&Request` is not held across the await (it is not `Sync`).
+#[derive(Debug)]
 pub struct RejectionLog<'a> {
+    /// Request id shared with the access log line, empty when absent.
     pub request_id: &'a str,
+    /// HTTP method of the rejected request.
     pub method: &'a axum::http::Method,
+    /// Request path, without any query string.
     pub path: &'a str,
 }
 
 impl<'a> RejectionLog<'a> {
+    /// Capture the coordinates of `request` for a rejection log line.
     pub fn of(request: &'a Request) -> Self {
         Self {
             request_id: request
                 .extensions()
                 .get::<crate::middleware::RequestId>()
-                .map(|id| id.0.as_str())
-                .unwrap_or(""),
+                .map_or("", |id| id.0.as_str()),
             method: request.method(),
             path: request.uri().path(),
         }
@@ -93,7 +98,15 @@ fn log_rejection(log: &RejectionLog<'_>, org: &str, principal: &str, rejection: 
 
 /// Org and principal limits, applied after authentication. Both permits live
 /// until the request is done.
-#[allow(clippy::result_large_err)]
+///
+/// # Errors
+///
+/// Returns the rendered `503` response when either bucket rejects the request;
+/// the latter permit is released before returning.
+#[expect(
+    clippy::result_large_err,
+    reason = "the error is a ready-made HTTP response that the caller returns directly"
+)]
 pub async fn check_org_principal(
     state: &AppState,
     log: &RejectionLog<'_>,

@@ -1,3 +1,4 @@
+//! Policy revisions, policy groups and their associations.
 use crate::chef_json::ChefJson;
 use crate::helpers::{
     base_url, container_authz, location_headers, organization, require_permission,
@@ -10,6 +11,8 @@ use axum::{Extension, Json, Router};
 use microwave_store::{Permission, StoredPolicyGroupAssociation, StoredPolicyRevision};
 use serde_json::{json, Map, Value};
 
+/// Build the router for the policy, policy group and policy revision
+/// endpoints.
 pub fn routes() -> Router<AppState> {
     Router::new()
         .route(
@@ -414,33 +417,27 @@ async fn put_policy_group_association(
     let org = organization(&auth)?;
     let (name, revision_id) = validate_policy_revision(&body, Some(&policy))?;
 
-    match state
+    if let Some(existing) = state
         .store
         .find_policy(&org.id, &name)
         .await
         .map_err(ApiError::from)?
     {
-        Some(existing) => {
-            require_permission(&state, &auth, &existing.authz_id, Permission::Update).await?
-        }
-        None => {
-            let container = container_authz(&state, org, "policies").await?;
-            require_permission(&state, &auth, &container, Permission::Create).await?;
-        }
+        require_permission(&state, &auth, &existing.authz_id, Permission::Update).await?;
+    } else {
+        let container = container_authz(&state, org, "policies").await?;
+        require_permission(&state, &auth, &container, Permission::Create).await?;
     }
-    match state
+    if let Some(existing) = state
         .store
         .find_policy_group(&org.id, &group)
         .await
         .map_err(ApiError::from)?
     {
-        Some(existing) => {
-            require_permission(&state, &auth, &existing.authz_id, Permission::Update).await?
-        }
-        None => {
-            let container = container_authz(&state, org, "policy_groups").await?;
-            require_permission(&state, &auth, &container, Permission::Create).await?;
-        }
+        require_permission(&state, &auth, &existing.authz_id, Permission::Update).await?;
+    } else {
+        let container = container_authz(&state, org, "policy_groups").await?;
+        require_permission(&state, &auth, &container, Permission::Create).await?;
     }
 
     let serialized = serde_json::to_string(&body).map_err(|_| ApiError::internal())?;
@@ -510,19 +507,16 @@ async fn require_create_revision_permission(
     org: &microwave_store::Org,
     name: &str,
 ) -> Result<(), ApiError> {
-    match state
+    if let Some(existing) = state
         .store
         .find_policy(&org.id, name)
         .await
         .map_err(ApiError::from)?
     {
-        Some(existing) => {
-            require_permission(state, auth, &existing.authz_id, Permission::Create).await
-        }
-        None => {
-            let container = container_authz(state, org, "policies").await?;
-            require_permission(state, auth, &container, Permission::Create).await
-        }
+        require_permission(state, auth, &existing.authz_id, Permission::Create).await
+    } else {
+        let container = container_authz(state, org, "policies").await?;
+        require_permission(state, auth, &container, Permission::Create).await
     }
 }
 

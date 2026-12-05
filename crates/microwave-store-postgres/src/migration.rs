@@ -36,6 +36,10 @@ type PgTransaction<'a> = Transaction<'a, Postgres>;
 impl PostgresStore {
     /// Count the org and user rows that decide whether an import target is
     /// still empty.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Postgres`] when the count query fails.
     pub async fn import_target_counts(&self) -> Result<ImportTargetCounts, StoreError> {
         let row = sqlx::query("SELECT (SELECT COUNT(*) FROM orgs), (SELECT COUNT(*) FROM users)")
             .fetch_one(self.pool())
@@ -53,11 +57,31 @@ impl PostgresStore {
     /// and token rows, and OAuth application secrets. The `microwave-migrate`
     /// command applies [`StoreSnapshot::redact_secrets`] unless the operator
     /// passes `--include-secrets`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Postgres`] when the export transaction or one of
+    /// its table reads fails, and [`StoreError::Compression`] when a stored
+    /// serialized object cannot be decoded.
     pub async fn export_snapshot(&self) -> Result<StoreSnapshot, StoreError> {
         self.export_snapshot_with_options(true).await
     }
 
     /// Read every migration-relevant table, optionally excluding secrets.
+    ///
+    /// `include_secrets = false` clears password hashes, actor keys, OAuth
+    /// secrets and token rows before the snapshot is returned.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Postgres`] when the transaction cannot be opened,
+    /// the isolation level cannot be set, or a table read fails, and
+    /// [`StoreError::Compression`] when a stored serialized object cannot be
+    /// decoded.
+    #[expect(
+        clippy::fn_params_excessive_bools,
+        reason = "public store API and its SQLite counterpart share this flag signature; the mode selects one of two export variants"
+    )]
     pub async fn export_snapshot_with_options(
         &self,
         include_secrets: bool,
@@ -128,6 +152,16 @@ impl PostgresStore {
     }
 
     /// Import a snapshot into this store in one transaction.
+    ///
+    /// Rows keep the ids, authz ids, timestamps, password hashes and keys from
+    /// the snapshot, and importing the same snapshot twice is safe. Any
+    /// failure rolls the whole import back.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Postgres`] when a statement fails or the
+    /// transaction cannot be committed, and [`StoreError::Invalid`] or
+    /// [`StoreError::Compression`] when a snapshot value cannot be encoded.
     pub async fn import_snapshot(&self, snapshot: &StoreSnapshot) -> Result<(), StoreError> {
         let mut transaction = self.pool().begin().await.map_err(db)?;
 

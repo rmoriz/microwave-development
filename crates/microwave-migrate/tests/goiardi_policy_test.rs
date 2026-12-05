@@ -1,12 +1,14 @@
+//! The synthesized goiardi policy must match `create_organization`.
+
 use microwave_authz::create_organization;
-use microwave_migrate::apply_default_policy;
-use microwave_store::{OrgRow, SqliteStore, StoreSnapshot};
+use microwave_migrate::{apply_default_policy, ClientDataBagWrites};
+use microwave_store::{Admin, OrgRow, SqliteStore, StoreSnapshot, Validator};
 use std::collections::{BTreeSet, HashMap};
 
 const NOW: &str = "2026-11-02T00:00:00Z";
 
 fn tempdir() -> tempfile::TempDir {
-    tempfile::tempdir().unwrap()
+    tempfile::tempdir().expect("tempdir failed")
 }
 
 /// Map every authz id in a snapshot to the name of the row that owns it, so
@@ -119,11 +121,11 @@ fn created_org() -> (
     microwave_store::Org,
 ) {
     let dir = tempdir();
-    let store = SqliteStore::open(&dir.path().join("policy.db")).unwrap();
+    let store = SqliteStore::open(&dir.path().join("policy.db")).expect("open failed");
     let creator = store
-        .create_user("admin", "ops@example.com", "bcrypt", "", "", true)
-        .unwrap();
-    let runtime = tokio::runtime::Runtime::new().unwrap();
+        .create_user("admin", "ops@example.com", "bcrypt", "", "", Admin::Yes)
+        .expect("create_user failed");
+    let runtime = tokio::runtime::Runtime::new().expect("new failed");
     let org = runtime
         .block_on(create_organization(
             &store,
@@ -133,7 +135,7 @@ fn created_org() -> (
             &creator.authz_id,
             None,
         ))
-        .unwrap();
+        .expect("create_organization failed");
     (dir, store, creator, org)
 }
 
@@ -157,20 +159,36 @@ fn empty_org(name: &str, full_name: &str) -> OrgRow {
 }
 
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "a single ordered end-to-end scenario; the step order is part of the behaviour under test"
+)]
 fn builder_matches_create_organization() {
     let (_dir, store, creator, org) = created_org();
     // A second, non-admin user and a client, created the way the server API
     // creates them, so both `create_user` and `create_client_with_acl` branches
     // are pinned, not only the creator.
     let dev = store
-        .create_user("dev", "dev@example.com", "bcrypt", "", "", false)
+        .create_user("dev", "dev@example.com", "bcrypt", "", "", Admin::No)
         .unwrap();
     let client = store
-        .create_client_with_acl(&org.id, "web1", false, false, Some(&creator.authz_id))
+        .create_client_with_acl(
+            &org.id,
+            "web1",
+            Validator::No,
+            Admin::No,
+            Some(&creator.authz_id),
+        )
         .unwrap();
     // Validators get the creator grant but no self-service ACL.
     let validator = store
-        .create_client_with_acl(&org.id, "validator1", true, false, Some(&creator.authz_id))
+        .create_client_with_acl(
+            &org.id,
+            "validator1",
+            Validator::Yes,
+            Admin::No,
+            Some(&creator.authz_id),
+        )
         .unwrap();
     let clients_group = store.find_group(&org.id, "clients").unwrap().unwrap();
     for client in [&client, &validator] {
@@ -233,7 +251,7 @@ fn builder_matches_create_organization() {
         &client_authz,
         &[],
         NOW,
-        true,
+        ClientDataBagWrites::Allowed,
     );
 
     assert_eq!(canonical_grants(&built, &[]), reference);
@@ -341,14 +359,11 @@ fn builder_matches_create_organization() {
         .iter()
         .map(|row| (row.org_id.clone(), row.user_id.clone()))
         .collect();
-    assert_eq!(
-        associations,
-        BTreeSet::from([(org.id.clone(), creator.id.clone())])
-    );
+    assert_eq!(associations, BTreeSet::from([(org.id, creator.id.clone())]));
     assert_eq!(built.containers.len(), 12);
     assert_eq!(built.groups.len(), 5);
     assert_eq!(built.environments.len(), 1);
-    assert!(built.environments[0].name == "_default");
+    assert_eq!(built.environments[0].name, "_default");
     // No object rows in this fixture, so no creator object grants yet.
     assert!(built.authz_acl_actor.iter().all(|row| {
         !built
@@ -408,6 +423,10 @@ fn builder_matches_create_organization() {
 }
 
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "a single ordered end-to-end scenario; the step order is part of the behaviour under test"
+)]
 fn object_acls_copy_the_container_acl_and_add_the_creator() {
     let mut built = StoreSnapshot::default();
     let org = empty_org("acme", "Acme");
@@ -461,7 +480,7 @@ fn object_acls_copy_the_container_acl_and_add_the_creator() {
         ],
         &object_authz,
         NOW,
-        true,
+        ClientDataBagWrites::Allowed,
     );
 
     let nodes = built
@@ -491,7 +510,7 @@ fn object_acls_copy_the_container_acl_and_add_the_creator() {
 
     // The node carries a copy of every `nodes` container ACE.
     let container_actors = rows_for(&nodes);
-    assert!(!container_actors.is_empty());
+    assert_ne!(container_actors.len(), 0);
     for (permission, actor) in &container_actors {
         assert!(
             rows_for(node).contains(&(permission.clone(), actor.clone())),
@@ -605,7 +624,7 @@ fn object_acls_copy_the_container_acl_and_add_the_creator() {
         ],
         &object_authz,
         NOW,
-        true,
+        ClientDataBagWrites::Allowed,
     );
     assert_eq!(canonical_grants(&again, &[]), canonical_grants(&built, &[]));
 }
@@ -617,7 +636,7 @@ fn data_container_matches_create_organization() {
     let dir = tempdir();
     let store = SqliteStore::open(&dir.path().join("read-only.db")).unwrap();
     let creator = store
-        .create_user("admin", "ops@example.com", "bcrypt", "", "", true)
+        .create_user("admin", "ops@example.com", "bcrypt", "", "", Admin::Yes)
         .unwrap();
     let runtime = tokio::runtime::Runtime::new().unwrap();
     let org = runtime
@@ -631,7 +650,13 @@ fn data_container_matches_create_organization() {
         ))
         .unwrap();
     let client = store
-        .create_client_with_acl(&org.id, "web1", false, false, Some(&creator.authz_id))
+        .create_client_with_acl(
+            &org.id,
+            "web1",
+            Validator::No,
+            Admin::No,
+            Some(&creator.authz_id),
+        )
         .unwrap();
     let clients_group = store.find_group(&org.id, "clients").unwrap().unwrap();
     store
@@ -671,7 +696,7 @@ fn data_container_matches_create_organization() {
         &[(client.authz_id.clone(), false)],
         &[],
         NOW,
-        false,
+        ClientDataBagWrites::Denied,
     );
 
     assert_eq!(canonical_grants(&built, &[]), reference);
@@ -709,7 +734,7 @@ fn data_container_matches_create_organization() {
 /// to keep the upstream shape.
 #[test]
 fn client_data_bag_writes_grant_each_bag_object() {
-    let build = |writes: bool| {
+    let policy_with = |writes: bool| {
         let mut built = StoreSnapshot::default();
         let org = empty_org("acme", "Acme");
         built.orgs.push(org.clone());
@@ -732,7 +757,7 @@ fn client_data_bag_writes_grant_each_bag_object() {
             ],
             &object_authz,
             NOW,
-            writes,
+            ClientDataBagWrites::from(writes),
         );
         built
     };
@@ -746,7 +771,7 @@ fn client_data_bag_writes_grant_each_bag_object() {
             .collect()
     };
 
-    let built = build(true);
+    let built = policy_with(true);
     for client in ["client-a", "client-b"] {
         for permission in ["create", "update", "delete"] {
             assert!(
@@ -763,7 +788,7 @@ fn client_data_bag_writes_grant_each_bag_object() {
 
     // Without the flag the clients keep read-only access, which the bag
     // inherits from the container.
-    let built = build(false);
+    let built = policy_with(false);
     for client in ["client-a", "client-b"] {
         assert!(!grants(&built, "bag-authz")
             .iter()
@@ -772,7 +797,7 @@ fn client_data_bag_writes_grant_each_bag_object() {
 
     // Deterministic either way.
     assert_eq!(
-        canonical_grants(&build(true), &[]),
-        canonical_grants(&build(true), &[])
+        canonical_grants(&policy_with(true), &[]),
+        canonical_grants(&policy_with(true), &[])
     );
 }

@@ -1,7 +1,7 @@
 use crate::{context::Context, CtlError};
 use microwave_crypto::public_key_pem_from_private;
 use microwave_store::{
-    SecretsRepository, StoreError, WEBUI_PRIVATE_KEY_NAME, WEBUI_PUBLIC_KEY_NAME,
+    MaintenanceMode, SecretsRepository, StoreError, WEBUI_PRIVATE_KEY_NAME, WEBUI_PUBLIC_KEY_NAME,
     WEBUI_SECRET_GROUP,
 };
 
@@ -82,7 +82,16 @@ pub(crate) fn dynamic_credential_names(group: &str, organizations: &[String]) ->
 }
 
 /// Store a secret. The value is never echoed back to the terminal.
-pub fn set_secret(context: &Context, group: &str, name: &str, value: &str) -> Result<(), CtlError> {
+#[expect(
+    clippy::print_stdout,
+    reason = "the updated credential name is the command's output"
+)]
+pub(crate) fn set_secret(
+    context: &Context,
+    group: &str,
+    name: &str,
+    value: &str,
+) -> Result<(), CtlError> {
     validate_credential(group, name)?;
     if group == WEBUI_SECRET_GROUP {
         return set_webui_secret(context, name, value);
@@ -93,7 +102,11 @@ pub fn set_secret(context: &Context, group: &str, name: &str, value: &str) -> Re
     Ok(())
 }
 
-/// Store the WebUI private key and derive the public half from it.
+/// Store the `WebUI` private key and derive the public half from it.
+#[expect(
+    clippy::print_stdout,
+    reason = "the updated credential names are the command's output"
+)]
 fn set_webui_secret(context: &Context, name: &str, value: &str) -> Result<(), CtlError> {
     if name == WEBUI_PUBLIC_KEY_NAME {
         return Err(CtlError::message(
@@ -112,7 +125,7 @@ fn set_webui_secret(context: &Context, name: &str, value: &str) -> Result<(), Ct
     Ok(())
 }
 
-/// Write both halves of the WebUI keypair, keeping the store consistent on a
+/// Write both halves of the `WebUI` keypair, keeping the store consistent on a
 /// best-effort basis.
 ///
 /// The secret repository has no multi-write transaction. If the public write
@@ -164,7 +177,11 @@ pub(crate) async fn set_webui_pair(
 }
 
 /// Print a secret to stdout. This is the only command that reveals values.
-pub fn show_secret(context: &Context, group: &str, name: &str) -> Result<(), CtlError> {
+#[expect(
+    clippy::print_stdout,
+    reason = "revealing the requested secret is the command's purpose"
+)]
+pub(crate) fn show_secret(context: &Context, group: &str, name: &str) -> Result<(), CtlError> {
     validate_credential(group, name)?;
     let store = context.open_metadata_store()?;
     let value = store
@@ -174,7 +191,11 @@ pub fn show_secret(context: &Context, group: &str, name: &str) -> Result<(), Ctl
     Ok(())
 }
 
-pub fn remove_secret(context: &Context, group: &str, name: &str) -> Result<(), CtlError> {
+#[expect(
+    clippy::print_stdout,
+    reason = "the removed credential name is the command's output"
+)]
+pub(crate) fn remove_secret(context: &Context, group: &str, name: &str) -> Result<(), CtlError> {
     validate_credential(group, name)?;
     let store = context.open_metadata_store()?;
     store.run(store.store().remove_secret(group, name))?;
@@ -182,17 +203,32 @@ pub fn remove_secret(context: &Context, group: &str, name: &str) -> Result<(), C
     Ok(())
 }
 
-pub fn maintenance(context: &Context, action: crate::MaintenanceAction) -> Result<(), CtlError> {
+#[expect(
+    clippy::print_stdout,
+    reason = "the maintenance state report is the command's output"
+)]
+pub(crate) fn maintenance(
+    context: &Context,
+    action: crate::MaintenanceAction,
+) -> Result<(), CtlError> {
     use crate::MaintenanceAction;
 
     let store = context.open_metadata_store()?;
     match action {
         MaintenanceAction::On => {
-            store.run(store.store().set_maintenance_enabled(true))?;
+            store.run(
+                store
+                    .store()
+                    .set_maintenance_enabled(MaintenanceMode::Enabled),
+            )?;
             println!("Maintenance mode enabled.");
         }
         MaintenanceAction::Off => {
-            store.run(store.store().set_maintenance_enabled(false))?;
+            store.run(
+                store
+                    .store()
+                    .set_maintenance_enabled(MaintenanceMode::Disabled),
+            )?;
             println!("Maintenance mode disabled.");
         }
         MaintenanceAction::Status => {
@@ -301,12 +337,16 @@ mod tests {
                 "beta.secret_key"
             ]
         );
-        assert!(super::dynamic_credential_names("otel", &organizations).is_empty());
+        assert_eq!(
+            super::dynamic_credential_names("otel", &organizations),
+            Vec::<String>::new(),
+            "the otel group has no per-organization credentials"
+        );
     }
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     /// Delegates to a real store but fails the second `set_secret` call, which
-    /// is the public half of a WebUI pair write.
+    /// is the public half of a `WebUI` pair write.
     struct FailSecondWrite<'a> {
         inner: &'a SqliteStore,
         writes: AtomicUsize,

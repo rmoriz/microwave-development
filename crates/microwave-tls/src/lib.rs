@@ -15,8 +15,12 @@ use thiserror::Error;
 /// A validated certificate/key pair plus the rustls server configuration
 /// derived from it.
 pub struct LoadedTls {
+    /// Path the certificate chain was read from.
     pub cert_path: PathBuf,
+    /// Path the private key was read from.
     pub key_path: PathBuf,
+    /// rustls configuration built from the pair, with `h2` and `http/1.1`
+    /// advertised over ALPN.
     pub config: Arc<rustls::ServerConfig>,
 }
 
@@ -36,6 +40,15 @@ impl std::fmt::Debug for LoadedTls {
 /// regular files, that they contain PEM certificates and a PEM private key,
 /// and that the key belongs to the certificate. It never returns or logs the
 /// key bytes.
+///
+/// # Errors
+///
+/// Returns [`TlsError::MissingSetting`] when either path is unset or blank,
+/// [`TlsError::Read`]/[`TlsError::NotAFile`] when a path cannot be read as a
+/// regular file, [`TlsError::Parse`]/[`TlsError::NoCertificates`]/
+/// [`TlsError::NoPrivateKey`] when the PEM does not hold the expected material,
+/// and [`TlsError::MismatchedKeyPair`]/[`TlsError::Invalid`] when rustls
+/// rejects the pair.
 pub fn load(tls: &TlsConfig) -> Result<LoadedTls, TlsError> {
     let cert_path = required_path(tls.cert_path.as_deref(), Setting::CertPath)?;
     let key_path = required_path(tls.key_path.as_deref(), Setting::KeyPath)?;
@@ -46,6 +59,12 @@ pub fn load(tls: &TlsConfig) -> Result<LoadedTls, TlsError> {
 ///
 /// Reloading reuses this function so a rotated pair passes exactly the same
 /// checks as the pair loaded at startup.
+///
+/// # Errors
+///
+/// Same conditions as [`load`], minus [`TlsError::MissingSetting`]: both paths
+/// are given, so only read, parse and key/certificate mismatch failures are
+/// possible.
 pub fn load_paths(cert_path: &Path, key_path: &Path) -> Result<LoadedTls, TlsError> {
     let cert_path = cert_path.to_path_buf();
     let key_path = key_path.to_path_buf();
@@ -100,6 +119,11 @@ pub fn load_paths(cert_path: &Path, key_path: &Path) -> Result<LoadedTls, TlsErr
 
 /// Validate the pair without producing a server configuration. Used by
 /// `check-config` to report a concise line.
+///
+/// # Errors
+///
+/// Every condition [`load`] can fail on, since this is a full load whose
+/// result is discarded.
 pub fn validate(tls: &TlsConfig) -> Result<(), TlsError> {
     load(tls).map(|_loaded| ())
 }
@@ -154,33 +178,70 @@ fn map_pair_error(error: rustls::Error) -> TlsError {
     }
 }
 
+/// Why the configured certificate/key pair could not be loaded.
+///
+/// Every variant names the offending setting or path, but never the file
+/// contents, so the value is safe to print from `check-config` and the server
+/// log.
 #[derive(Debug, Error)]
+#[non_exhaustive]
 pub enum TlsError {
+    /// TLS is enabled but one of the two settings is unset or blank.
     #[error("{key} must be set when TLS is enabled")]
-    MissingSetting { key: &'static str },
+    MissingSetting {
+        /// Dotted configuration key, such as `server.tls.cert_path`.
+        key: &'static str,
+    },
+    /// The file's metadata or contents could not be read.
     #[error("failed to read TLS {kind} file {path}: {source}")]
     Read {
+        /// What was being read, `certificate` or `private key`.
         kind: &'static str,
+        /// Path that failed to read.
         path: String,
+        /// Underlying I/O error.
         #[source]
         source: std::io::Error,
     },
+    /// The path exists but is not a regular file, e.g. a directory.
     #[error("TLS {kind} path {path} is not a regular file")]
-    NotAFile { kind: &'static str, path: String },
+    NotAFile {
+        /// What was being read, `certificate` or `private key`.
+        kind: &'static str,
+        /// Path that was not a regular file.
+        path: String,
+    },
+    /// The PEM data could not be parsed at all.
     #[error("failed to parse TLS {kind} file {path}: {reason}")]
     Parse {
+        /// What was being parsed, `certificate` or `private key`.
         kind: &'static str,
+        /// Path that held the unparsable data.
         path: String,
+        /// Parser error text; never contains key material.
         reason: String,
     },
+    /// The certificate file parsed but contained no certificate.
     #[error("no PEM certificates found in TLS certificate file {path}")]
-    NoCertificates { path: String },
+    NoCertificates {
+        /// Path of the certificate file.
+        path: String,
+    },
+    /// The key file parsed but contained no private key.
     #[error("no PEM private key found in TLS key file {path}")]
-    NoPrivateKey { path: String },
+    NoPrivateKey {
+        /// Path of the key file.
+        path: String,
+    },
+    /// rustls found that the private key does not belong to the certificate.
     #[error("the TLS certificate and private key do not form a matching pair")]
     MismatchedKeyPair,
+    /// rustls rejected the pair for any other reason.
     #[error("invalid TLS configuration: {reason}")]
-    Invalid { reason: String },
+    Invalid {
+        /// rustls error text; never contains key material.
+        reason: String,
+    },
 }
 
 #[cfg(test)]

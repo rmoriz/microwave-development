@@ -5,22 +5,86 @@ use crate::sqlite::{SqliteStore, StoreError};
 use rusqlite::{params, OptionalExtension, Transaction};
 use std::collections::{BTreeSet, HashMap};
 
+/// One cookbook version as stored, with its manifest already decompressed.
+///
+/// Checksums are the files the version references, sorted, so a client can
+/// compare them against what the bookshelf currently holds.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StoredCookbookVersion {
+    /// Version row identifier.
     pub id: String,
+    /// Cookbook name; the version is identified by name plus [`Self::version`].
     pub name: String,
+    /// Normalized `major.minor.patch` version, whatever form the client sent.
     pub version: String,
+    /// The cookbook's `metadata.json` as plain JSON text.
     pub manifest: String,
+    /// Cached dependency list derived from the manifest, as serialized JSON.
+    /// `None` for rows written before the column was populated; the solver then
+    /// parses [`Self::manifest`] instead.
     pub meta_deps: Option<String>,
+    /// Checksums of the files in this version, sorted ascending.
     pub checksums: Vec<String>,
+    /// Whether the version was frozen, which makes later updates reject unless
+    /// the flag is cleared first.
     pub frozen: bool,
+    /// Authorization entity that carries this cookbook's ACL.
     pub authz_id: String,
+    /// RFC 3339 creation timestamp.
     pub created_at: String,
+    /// RFC 3339 timestamp of the last update.
     pub updated_at: String,
 }
 
+/// Whether a cookbook version is frozen.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "a cookbook version is either frozen or not; the store switches on it exhaustively"
+)]
+pub enum Frozen {
+    /// The version is frozen; later updates reject unless it is cleared first.
+    Yes,
+    /// The version accepts updates.
+    No,
+}
+
+impl Frozen {
+    /// The flag as the `bool` the stored row and the Chef JSON document use.
+    pub fn as_bool(self) -> bool {
+        matches!(self, Self::Yes)
+    }
+}
+
+impl From<bool> for Frozen {
+    fn from(value: bool) -> Self {
+        if value {
+            Self::Yes
+        } else {
+            Self::No
+        }
+    }
+}
+
 impl SqliteStore {
-    #[allow(clippy::too_many_arguments)]
+    /// Upload a cookbook version, creating the cookbook and its ACL entry when
+    /// this is the cookbook's first version.
+    ///
+    /// Checks `frozen` is stored as given; a later update keeps it monotonic.
+    /// Everything happens in one transaction, including the quota check.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Invalid`] when `version` is not a valid version,
+    /// [`StoreError::Quota`] when the organization's cookbook-version ceiling is
+    /// reached, [`StoreError::Conflict`] when the cookbook or the version
+    /// already exists, [`StoreError::NotFound`] when the organization has no
+    /// `cookbooks` container, and [`StoreError::Sqlite`] when the transaction
+    /// fails.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "one call writes the whole cookbook version row; a parameter struct would only move the same seven values elsewhere"
+    )]
     pub fn create_cookbook_version(
         &self,
         org_id: &str,
@@ -28,7 +92,7 @@ impl SqliteStore {
         version: &str,
         manifest: &str,
         checksums: &[String],
-        frozen: bool,
+        frozen: Frozen,
         creator_authz_id: &str,
     ) -> Result<StoredCookbookVersion, StoreError> {
         let (major, minor, patch) = parse_version(version)?;
@@ -48,17 +112,16 @@ impl SqliteStore {
             )
             .optional()?;
 
-        let (cookbook_id, authz_id) = match existing {
-            Some((id, authz_id)) => (id, authz_id),
-            None => {
-                let authz_id = create_cookbook_authz(&tx, org_id, creator_authz_id)?;
-                tx.execute(
-                    "INSERT INTO cookbooks (org_id, name, authz_id) VALUES (?1, ?2, ?3)",
-                    params![org_id, name, authz_id],
-                )
-                .map_err(|error| conflict(error, format!("cookbook {name} already exists")))?;
-                (tx.last_insert_rowid(), authz_id)
-            }
+        let (cookbook_id, authz_id) = if let Some((id, authz_id)) = existing {
+            (id, authz_id)
+        } else {
+            let authz_id = create_cookbook_authz(&tx, org_id, creator_authz_id)?;
+            tx.execute(
+                "INSERT INTO cookbooks (org_id, name, authz_id) VALUES (?1, ?2, ?3)",
+                params![org_id, name, authz_id],
+            )
+            .map_err(|error| conflict(error, format!("cookbook {name} already exists")))?;
+            (tx.last_insert_rowid(), authz_id)
         };
 
         tx.execute(
@@ -75,7 +138,7 @@ impl SqliteStore {
                 major,
                 minor,
                 patch,
-                i64::from(frozen),
+                i64::from(frozen.as_bool()),
                 meta_deps,
                 serialized_object,
                 creator_authz_id,
@@ -99,7 +162,7 @@ impl SqliteStore {
             manifest: manifest.into(),
             meta_deps,
             checksums: checksums.to_vec(),
-            frozen,
+            frozen: frozen.as_bool(),
             authz_id,
             created_at: timestamp.clone(),
             updated_at: timestamp,
@@ -111,7 +174,20 @@ impl SqliteStore {
     /// Returns the updated record plus every checksum that is no longer
     /// referenced by any cookbook or cookbook artifact and should therefore be
     /// removed from object storage.
-    #[allow(clippy::too_many_arguments)]
+    ///
+    /// The frozen flag is monotonic here: a version that is already frozen stays
+    /// frozen even when the caller passes `false`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Invalid`] when `version` is not a valid version,
+    /// [`StoreError::NotFound`] when the version does not exist,
+    /// [`StoreError::Compression`] when the new manifest cannot be compressed,
+    /// and [`StoreError::Sqlite`] when the transaction fails.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "matches the create path: the caller hands over the complete replacement row in one call"
+    )]
     pub fn update_cookbook_version(
         &self,
         org_id: &str,
@@ -119,7 +195,7 @@ impl SqliteStore {
         version: &str,
         manifest: &str,
         checksums: &[String],
-        frozen: bool,
+        frozen: Frozen,
         updater_authz_id: &str,
     ) -> Result<(StoredCookbookVersion, Vec<String>), StoreError> {
         let (major, minor, patch) = parse_version(version)?;
@@ -159,7 +235,7 @@ impl SqliteStore {
             params![
                 version_id,
                 serialized_object,
-                i64::from(frozen),
+                i64::from(frozen.as_bool()),
                 timestamp,
                 updater_authz_id,
                 meta_deps
@@ -186,7 +262,7 @@ impl SqliteStore {
                 manifest: manifest.into(),
                 meta_deps,
                 checksums: checksums.to_vec(),
-                frozen,
+                frozen: frozen.as_bool(),
                 authz_id,
                 created_at,
                 updated_at: timestamp,
@@ -195,6 +271,15 @@ impl SqliteStore {
         ))
     }
 
+    /// Load one cookbook version with its decompressed manifest and checksums.
+    ///
+    /// Returns `Ok(None)` when the version does not exist in the organization.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Invalid`] when `version` is not a valid version,
+    /// [`StoreError::Compression`] when the stored manifest cannot be decoded,
+    /// and [`StoreError::Sqlite`] when the query fails.
     pub fn find_cookbook_version(
         &self,
         org_id: &str,
@@ -262,6 +347,16 @@ impl SqliteStore {
         }))
     }
 
+    /// Every cookbook version of an organization, ordered by name and then by
+    /// version.
+    ///
+    /// Checksums for all versions are loaded in one extra query rather than one
+    /// per version.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Compression`] when a stored manifest cannot be
+    /// decoded, and [`StoreError::Sqlite`] when a query fails.
     pub fn list_cookbook_versions(
         &self,
         org_id: &str,
@@ -329,15 +424,22 @@ impl SqliteStore {
     ///
     /// Returns the deleted document along with the checksums that are no longer
     /// referenced and should be removed from object storage.
+    ///
+    /// The last version of a cookbook also deletes the cookbook row and its ACL
+    /// entity.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Invalid`] when `version` is not a valid version,
+    /// [`StoreError::NotFound`] when the version does not exist,
+    /// [`StoreError::Compression`] when the stored manifest cannot be decoded,
+    /// and [`StoreError::Sqlite`] when the transaction fails.
     pub fn delete_cookbook_version(
         &self,
         org_id: &str,
         name: &str,
         version: &str,
     ) -> Result<(StoredCookbookVersion, Vec<String>), StoreError> {
-        let (major, minor, patch) = parse_version(version)?;
-        let mut connection = self.connection();
-        let tx = connection.transaction()?;
         struct DeletedVersion {
             id: String,
             cookbook_id: i64,
@@ -347,6 +449,10 @@ impl SqliteStore {
             frozen: bool,
             meta_deps: Option<String>,
         }
+
+        let (major, minor, patch) = parse_version(version)?;
+        let mut connection = self.connection();
+        let tx = connection.transaction()?;
         let row: Option<DeletedVersion> = tx
             .query_row(
                 "SELECT cv.id, cv.cookbook_id, c.authz_id, cv.serialized_object,
@@ -504,7 +610,7 @@ pub(crate) fn cleanup_unreferenced_checksums(
                 params![org_id, checksum],
             )?;
             if changed > 0 {
-                deleted.push(checksum.clone());
+                deleted.push(checksum);
             }
         }
     }
@@ -551,27 +657,34 @@ fn create_cookbook_authz(
     Ok(authz_id)
 }
 
+/// Parse a cookbook version into `(major, minor, patch)`.
+///
+/// Accepts one to three dot-separated decimal numbers, so `1` becomes `1.0.0`
+/// and `1.2` becomes `1.2.0`. Missing segments default to zero; leading zeros
+/// and a leading `+` are accepted because Rust's integer parser accepts them.
+///
+/// # Errors
+///
+/// Returns [`StoreError::Invalid`] when the text has more than three segments,
+/// has an empty segment, or a segment does not parse as a non-negative `i64`.
 pub fn parse_version(version: &str) -> Result<(i64, i64, i64), StoreError> {
     let parts: Vec<&str> = version.split('.').collect();
     if parts.is_empty() || parts.len() > 3 {
         return Err(StoreError::Invalid(format!("invalid version {version}")));
     }
     let parse = |index: usize| -> Result<i64, StoreError> {
-        parts
-            .get(index)
-            .map(|part| {
-                if part.is_empty() {
-                    return Err(StoreError::Invalid(format!("invalid version {version}")));
-                }
-                let value: i64 = part
-                    .parse()
-                    .map_err(|_| StoreError::Invalid(format!("invalid version {version}")))?;
-                if value < 0 {
-                    return Err(StoreError::Invalid(format!("invalid version {version}")));
-                }
-                Ok(value)
-            })
-            .unwrap_or(Ok(0))
+        parts.get(index).map_or(Ok(0), |part| {
+            if part.is_empty() {
+                return Err(StoreError::Invalid(format!("invalid version {version}")));
+            }
+            let value: i64 = part
+                .parse()
+                .map_err(|_| StoreError::Invalid(format!("invalid version {version}")))?;
+            if value < 0 {
+                return Err(StoreError::Invalid(format!("invalid version {version}")));
+            }
+            Ok(value)
+        })
     };
     Ok((parse(0)?, parse(1)?, parse(2)?))
 }
@@ -599,7 +712,7 @@ mod tests {
         let manifest =
             r#"{"name":"app","version":"1.0.0","metadata":{"dependencies":{"nginx":">= 0.0.0"}}}"#;
         store
-            .create_cookbook_version(&org.id, "app", "1.0.0", manifest, &[], false, &creator)
+            .create_cookbook_version(&org.id, "app", "1.0.0", manifest, &[], Frozen::No, &creator)
             .expect("create version");
         store
             .connection()

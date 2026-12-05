@@ -69,7 +69,7 @@ pub use from_api::{
 };
 pub use goiardi::{
     apply_default_policy, crawl_from_goiardi, from_goiardi_with_options, validate_snapshot,
-    Crawler, GoiardiOptions, GoiardiSummary,
+    ClientDataBagWrites, Crawler, GoiardiOptions, GoiardiSummary,
 };
 pub use knife_backup::{
     apply_knife_backup_plan_postgres, apply_knife_backup_plan_postgres_with_options,
@@ -93,9 +93,13 @@ pub const DATABASE_FILE: &str = "microwave.db";
 /// A versioned, full-fidelity migration snapshot.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Snapshot {
+    /// Envelope marker; must equal [`SNAPSHOT_FORMAT`].
     pub format: String,
+    /// Envelope schema version; must equal [`SNAPSHOT_VERSION`].
     pub version: u32,
+    /// RFC 3339 UTC timestamp of when the snapshot was written.
     pub generated_at: String,
+    /// Where the snapshot came from.
     pub source: SnapshotSource,
     /// Whether this document includes `kvpair`, OAuth grants/tokens, and OAuth
     /// application secrets. Default exports set this to `false` and redact the
@@ -103,6 +107,7 @@ pub struct Snapshot {
     /// data still imports unchanged.
     #[serde(default)]
     pub secrets_included: bool,
+    /// The store tables carried by this snapshot.
     pub data: StoreSnapshot,
 }
 
@@ -110,8 +115,11 @@ pub struct Snapshot {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct SnapshotSource {
+    /// Which kind of source produced the snapshot.
     pub kind: SnapshotSourceKind,
+    /// Legacy API base URL, for crawls. `None` for local exports.
     pub url: Option<String>,
+    /// Data directory the export read, for local exports.
     pub data_dir: Option<String>,
     /// Layout of the source data, e.g. `goiardi`. Snapshots written before the
     /// field existed omit it and are imported with merge semantics.
@@ -130,82 +138,186 @@ impl Default for SnapshotSource {
     }
 }
 
+/// Whether an export carries secret material.
+///
+/// Secrets are private keys, password hashes and OAuth tokens. An export that
+/// omits them can still be imported, but every credential must be reissued
+/// afterwards.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum SecretExport {
+    /// Include private keys, password hashes and tokens.
+    Include,
+    /// Redact every secret-bearing column.
+    Omit,
+}
+
+impl From<bool> for SecretExport {
+    fn from(include: bool) -> Self {
+        if include {
+            Self::Include
+        } else {
+            Self::Omit
+        }
+    }
+}
+
+impl SecretExport {
+    /// Whether secrets are part of this export.
+    pub fn includes(self) -> bool {
+        matches!(self, Self::Include)
+    }
+}
+
+/// Which kind of source produced a snapshot.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "the snapshot sources are a closed set parsed from the manifest"
+)]
 pub enum SnapshotSourceKind {
+    /// A local `microwave-store` database.
     #[default]
     LocalStore,
+    /// A live legacy Chef Infra Server or goiardi API.
     LegacyApi,
 }
 
+/// Every way a migration step can fail.
 #[derive(Debug, Error)]
+#[non_exhaustive]
 pub enum MigrateError {
+    /// An input file could not be opened or read.
     #[error("failed to read {path}: {source}")]
     Read {
+        /// File that could not be read.
         path: PathBuf,
+        /// Underlying I/O failure.
         #[source]
         source: std::io::Error,
     },
+    /// An output file could not be created or written.
     #[error("failed to write {path}: {source}")]
     Write {
+        /// File that could not be written.
         path: PathBuf,
+        /// Underlying I/O failure.
         #[source]
         source: std::io::Error,
     },
+    /// The SQLite database to export does not exist.
     #[error("database {} does not exist", .0.display())]
     MissingDatabase(PathBuf),
+    /// The snapshot file is not valid JSON for the envelope.
     #[error("invalid snapshot JSON: {0}")]
     InvalidJson(#[from] serde_json::Error),
+    /// The envelope's `format` field is not [`SNAPSHOT_FORMAT`].
     #[error("unsupported snapshot format {0:?}; expected {SNAPSHOT_FORMAT:?}")]
     UnsupportedFormat(String),
+    /// The envelope's `version` field is not [`SNAPSHOT_VERSION`].
     #[error("unsupported snapshot version {found}; this build supports {supported}")]
-    UnsupportedVersion { found: u32, supported: u32 },
+    UnsupportedVersion {
+        /// Version found in the snapshot.
+        found: u32,
+        /// Version this build writes and reads.
+        supported: u32,
+    },
+    /// A store backend call failed.
     #[error("storage error: {0}")]
     Store(#[from] StoreError),
+    /// The server configuration could not be loaded.
     #[error("configuration error: {0}")]
     Config(String),
+    /// A legacy API URL is not an absolute `http`/`https` URL.
     #[error("invalid legacy API URL {0:?}; expected an http:// or https:// URL")]
     InvalidUrl(String),
+    /// The legacy API answered with a non-success status.
     #[error("legacy API request to {url} failed with HTTP {status}: {message}")]
     Api {
+        /// Requested URL.
         url: String,
+        /// HTTP status code returned.
         status: u16,
+        /// Server-supplied error message, when any.
         message: String,
     },
+    /// The legacy API request never produced a response.
     #[error("legacy API request to {url} failed: {message}")]
-    Transport { url: String, message: String },
+    Transport {
+        /// Requested URL.
+        url: String,
+        /// Transport-level failure description.
+        message: String,
+    },
+    /// The legacy API returned a body that could not be interpreted.
     #[error("invalid response from {url}: {message}")]
-    InvalidApiResponse { url: String, message: String },
+    InvalidApiResponse {
+        /// Requested URL.
+        url: String,
+        /// What was wrong with the body.
+        message: String,
+    },
+    /// A knife-ec-backup directory is missing files or has an unexpected layout.
     #[error("invalid knife-ec-backup directory {path}: {message}")]
-    InvalidBackup { path: PathBuf, message: String },
+    InvalidBackup {
+        /// Directory that was inspected.
+        path: PathBuf,
+        /// What is missing or malformed.
+        message: String,
+    },
+    /// An object store (bookshelf) call failed.
     #[error("object store error: {0}")]
     ObjectStore(#[from] microwave_objectstore::ObjectStoreError),
+    /// Server secret or certificate import failed.
     #[error("server secrets import: {0}")]
     ServerSecrets(String),
+    /// ACL grants were written but the compensating rollback also failed.
     #[error("ACL rollback failed: {0}")]
     AclRollback(String),
+    /// `server-admins` membership was written but the compensating rollback also failed.
     #[error("server-admins membership rollback failed: {0}")]
     AdminRollback(String),
+    /// The target already has the snapshot user under a different id.
     #[error(
         "target store already has user {username:?} with a different id; re-run with --merge-users to reuse it"
     )]
-    ExistingUser { username: String },
+    ExistingUser {
+        /// Conflicting username.
+        username: String,
+    },
+    /// A goiardi snapshot was imported into a target that is not empty.
     #[error(
         "target already contains data (orgs: {orgs}, users: {users}); goiardi imports do not merge, use a fresh data directory or database"
     )]
-    TargetNotEmpty { orgs: i64, users: i64 },
+    TargetNotEmpty {
+        /// Organizations already in the target.
+        orgs: i64,
+        /// Users already in the target.
+        users: i64,
+    },
+    /// The target's bootstrap superuser is also a user in the snapshot.
     #[error("target superuser {user:?} is also a user in the snapshot; import with the default superuser name and set auth.superuser_name afterwards")]
-    SuperuserCollision { user: String },
+    SuperuserCollision {
+        /// Username shared by the superuser and the snapshot.
+        user: String,
+    },
+    /// Signing, key parsing, or symmetric crypto failed.
     #[error("crypto error: {0}")]
     Crypto(#[from] microwave_crypto::CryptoError),
+    /// The current-thread Tokio runtime could not be built.
     #[error("failed to build tokio runtime: {0}")]
     Runtime(String),
+    /// A destructive operation did not receive the confirmation it requires.
     #[error("{0}")]
     Confirmation(String),
+    /// The database URL is not a parseable PostgreSQL URL.
     #[error("invalid PostgreSQL database URL")]
     InvalidDatabaseUrl,
+    /// The archive is unreadable, lacks a required entry, or has an unsafe path.
     #[error("invalid migration archive: {0}")]
     Archive(String),
+    /// The snapshot's data failed semantic validation.
     #[error("snapshot validation failed: {0}")]
     Validation(String),
 }
@@ -213,40 +325,64 @@ pub enum MigrateError {
 /// Export the store under `data_dir` to a JSON snapshot at `output`.
 ///
 /// This default form omits secret-bearing values. Use
-/// [`export_with_options`] with `include_secrets = true` only when the output
+/// [`export_with_options`] with [`SecretExport::Include`] only when the output
 /// will be handled as a credential.
+///
+/// # Errors
+///
+/// Returns [`MigrateError::MissingDatabase`] when the database file is absent,
+/// [`MigrateError::Store`] on a store read failure, and
+/// [`MigrateError::Write`] when the snapshot cannot be written.
 pub fn export(data_dir: &Path, output: &Path) -> Result<(), MigrateError> {
-    export_with_options(data_dir, output, false)
+    export_with_options(data_dir, output, SecretExport::Omit)
 }
 
 /// Export the store under `data_dir`, optionally including secrets.
+///
+/// # Errors
+///
+/// Returns [`MigrateError::MissingDatabase`] when the database file is absent,
+/// [`MigrateError::Store`] on a store read failure, and
+/// [`MigrateError::Write`] when the snapshot cannot be written.
 pub fn export_with_options(
     data_dir: &Path,
     output: &Path,
-    include_secrets: bool,
+    secrets: SecretExport,
 ) -> Result<(), MigrateError> {
-    export_database_with_options(&data_dir.join(DATABASE_FILE), output, include_secrets)
+    export_database_with_options(&data_dir.join(DATABASE_FILE), output, secrets)
 }
 
 /// Export a specific SQLite database to a JSON snapshot.
 ///
 /// This default form omits secret-bearing values.
+///
+/// # Errors
+///
+/// Returns [`MigrateError::MissingDatabase`] when the database file is absent,
+/// [`MigrateError::Store`] on a store read failure, and
+/// [`MigrateError::Write`] when the snapshot cannot be written.
 pub fn export_database(database: &Path, output: &Path) -> Result<(), MigrateError> {
-    export_database_with_options(database, output, false)
+    export_database_with_options(database, output, SecretExport::Omit)
 }
 
 /// Export a specific SQLite database, optionally including secrets.
+///
+/// # Errors
+///
+/// Returns [`MigrateError::MissingDatabase`] when the database file is absent,
+/// [`MigrateError::Store`] on a store read failure, and
+/// [`MigrateError::Write`] when the snapshot cannot be written.
 pub fn export_database_with_options(
     database: &Path,
     output: &Path,
-    include_secrets: bool,
+    secrets: SecretExport,
 ) -> Result<(), MigrateError> {
     if !database.is_file() {
         return Err(MigrateError::MissingDatabase(database.to_path_buf()));
     }
 
     let store = SqliteStore::open_read_only(database)?;
-    let data = store.export_snapshot_with_options(include_secrets)?;
+    let data = store.export_snapshot_with_options(secrets.includes())?;
     let snapshot = Snapshot {
         format: SNAPSHOT_FORMAT.to_string(),
         version: SNAPSHOT_VERSION,
@@ -257,7 +393,7 @@ pub fn export_database_with_options(
             data_dir: Some(data_dir_of(database)),
             layout: None,
         },
-        secrets_included: include_secrets,
+        secrets_included: secrets.includes(),
         data,
     };
     write_snapshot(&snapshot, output)
@@ -265,12 +401,25 @@ pub fn export_database_with_options(
 
 /// Import a JSON snapshot into the store under `data_dir`, creating the
 /// database when needed.
+///
+/// # Errors
+///
+/// Returns [`MigrateError::Read`] when the snapshot cannot be opened,
+/// [`MigrateError::InvalidJson`] or [`MigrateError::Validation`] for a
+/// malformed envelope, [`MigrateError::TargetNotEmpty`] when a goiardi
+/// snapshot meets a populated target, and [`MigrateError::Store`] on a write
+/// failure.
 pub fn import(data_dir: &Path, input: &Path) -> Result<(), MigrateError> {
     import_with_compression(data_dir, input, Compression::default())
 }
 
 /// Import a JSON snapshot into the store under `data_dir` with an explicit
 /// serialized-object compression mode.
+///
+/// # Errors
+///
+/// Returns the same variants as [`import`], plus [`MigrateError::Write`] when
+/// the data directory cannot be created.
 pub fn import_with_compression(
     data_dir: &Path,
     input: &Path,
@@ -280,6 +429,14 @@ pub fn import_with_compression(
 }
 
 /// Import a JSON snapshot into a specific SQLite database.
+///
+/// # Errors
+///
+/// Returns [`MigrateError::Read`] when the snapshot cannot be opened,
+/// [`MigrateError::InvalidJson`] or [`MigrateError::Validation`] for a
+/// malformed envelope, [`MigrateError::TargetNotEmpty`] when a goiardi
+/// snapshot meets a populated target, and [`MigrateError::Store`] on a write
+/// failure.
 pub fn import_database(database: &Path, input: &Path) -> Result<(), MigrateError> {
     import_database_with_compression(database, input, Compression::default())
 }
@@ -290,6 +447,15 @@ pub fn import_database(database: &Path, input: &Path) -> Result<(), MigrateError
 /// Global groups whose name already exists in the target are reused, with the
 /// snapshot's authz references rewritten to the existing ids. This keeps the
 /// bootstrap `server-admins` row from colliding on its unique name.
+///
+/// # Errors
+///
+/// Returns [`MigrateError::Read`] when the snapshot cannot be opened,
+/// [`MigrateError::InvalidJson`] or [`MigrateError::Validation`] for a
+/// malformed envelope, [`MigrateError::Write`] when the database directory
+/// cannot be created, [`MigrateError::TargetNotEmpty`] and
+/// [`MigrateError::SuperuserCollision`] for a goiardi snapshot that does not
+/// fit the target, and [`MigrateError::Store`] on a write failure.
 pub fn import_database_with_compression(
     database: &Path,
     input: &Path,
@@ -357,20 +523,34 @@ pub fn import_database_with_compression(
 /// The function is synchronous and owns a current-thread Tokio runtime. Do not
 /// call it from inside an existing Tokio runtime; use the async
 /// [`PostgresStore`] methods directly in that case.
+///
+/// # Errors
+///
+/// Returns [`MigrateError::InvalidDatabaseUrl`] for a non-PostgreSQL URL,
+/// [`MigrateError::Runtime`] when the Tokio runtime cannot be built, and
+/// [`MigrateError::Store`], [`MigrateError::Crypto`] or
+/// [`MigrateError::Write`] when the export or the file write fails.
 pub fn export_postgres(database_url: &str, output: &Path) -> Result<(), MigrateError> {
-    export_postgres_with_options(database_url, output, false)
+    export_postgres_with_options(database_url, output, SecretExport::Omit)
 }
 
 /// Export a PostgreSQL metadata store, optionally including secrets.
+///
+/// # Errors
+///
+/// Returns [`MigrateError::InvalidDatabaseUrl`] for a non-PostgreSQL URL,
+/// [`MigrateError::Runtime`] when the Tokio runtime cannot be built, and
+/// [`MigrateError::Store`], [`MigrateError::Crypto`] or
+/// [`MigrateError::Write`] when the export or the file write fails.
 pub fn export_postgres_with_options(
     database_url: &str,
     output: &Path,
-    include_secrets: bool,
+    secrets: SecretExport,
 ) -> Result<(), MigrateError> {
     validate_postgres_url(database_url)?;
     let runtime = runtime()?;
     let store = runtime.block_on(PostgresStore::connect_existing(database_url))?;
-    let data = runtime.block_on(store.export_snapshot_with_options(include_secrets))?;
+    let data = runtime.block_on(store.export_snapshot_with_options(secrets.includes()))?;
     let snapshot = Snapshot {
         format: SNAPSHOT_FORMAT.to_string(),
         version: SNAPSHOT_VERSION,
@@ -381,7 +561,7 @@ pub fn export_postgres_with_options(
             data_dir: None,
             layout: None,
         },
-        secrets_included: include_secrets,
+        secrets_included: secrets.includes(),
         data,
     };
     write_snapshot(&snapshot, output)
@@ -401,12 +581,30 @@ pub fn export_postgres_with_options(
 /// The function is synchronous and owns a current-thread Tokio runtime. Do not
 /// call it from inside an existing Tokio runtime; use the async
 /// [`PostgresStore`] methods directly in that case.
+///
+/// # Errors
+///
+/// Returns [`MigrateError::InvalidDatabaseUrl`] for a non-PostgreSQL URL,
+/// [`MigrateError::Read`], [`MigrateError::InvalidJson`] or
+/// [`MigrateError::Validation`] for an unreadable or malformed snapshot,
+/// [`MigrateError::Runtime`] when the Tokio runtime cannot be built, and
+/// [`MigrateError::Store`] or [`MigrateError::TargetNotEmpty`] when the import
+/// is refused or fails.
 pub fn import_postgres(database_url: &str, input: &Path) -> Result<(), MigrateError> {
     import_postgres_with_compression(database_url, input, Compression::default())
 }
 
 /// Import a JSON snapshot into PostgreSQL, writing serialized objects with the
 /// configured compression mode.
+///
+/// # Errors
+///
+/// Returns [`MigrateError::InvalidDatabaseUrl`] for a non-PostgreSQL URL,
+/// [`MigrateError::Read`], [`MigrateError::InvalidJson`] or
+/// [`MigrateError::Validation`] for an unreadable or malformed snapshot,
+/// [`MigrateError::Runtime`] when the Tokio runtime cannot be built, and
+/// [`MigrateError::Store`] or [`MigrateError::TargetNotEmpty`] when the import
+/// is refused or fails.
 pub fn import_postgres_with_compression(
     database_url: &str,
     input: &Path,
@@ -613,6 +811,12 @@ pub(crate) fn reconcile_global_containers_in_snapshot(
 }
 
 /// Reject a malformed or non-PostgreSQL database URL without echoing it.
+///
+/// # Errors
+///
+/// Returns [`MigrateError::InvalidDatabaseUrl`] when the URL has neither the
+/// `postgres`/`postgresql` scheme nor a parseable authority; the error never
+/// repeats the URL.
 pub fn validate_postgres_url(database_url: &str) -> Result<(), MigrateError> {
     if !(database_url.starts_with("postgres://") || database_url.starts_with("postgresql://")) {
         return Err(MigrateError::InvalidDatabaseUrl);
@@ -670,8 +874,7 @@ fn strip_query_secrets(raw_query: &str) -> String {
             let decoded = percent_decode_query(pair);
             let key = decoded
                 .split_once('=')
-                .map(|(key, _)| key)
-                .unwrap_or(&decoded)
+                .map_or(decoded.as_str(), |(key, _)| key)
                 .trim()
                 .to_ascii_lowercase();
             if matches!(key.as_str(), "password" | "sslpassword" | "passwd" | "pwd") {
@@ -726,6 +929,13 @@ fn runtime() -> Result<tokio::runtime::Runtime, MigrateError> {
 /// This is the compatibility entry point for callers that do not need an
 /// organization filter or a non-default API version. Use
 /// [`from_api_with_options`] for `--org` and `--api-version`.
+///
+/// # Errors
+///
+/// Returns [`MigrateError::Read`] when the signing key cannot be read,
+/// [`MigrateError::InvalidUrl`] for a non-HTTP URL, the API/transport variants
+/// when a request fails, and [`MigrateError::Write`] when the snapshot cannot
+/// be written.
 pub fn from_api(
     url: &str,
     client_name: &str,
@@ -736,6 +946,13 @@ pub fn from_api(
 }
 
 /// Read and validate a snapshot file.
+///
+/// # Errors
+///
+/// Returns [`MigrateError::Read`] when the file cannot be opened,
+/// [`MigrateError::InvalidJson`] when it is not a snapshot envelope, and
+/// [`MigrateError::UnsupportedFormat`] / [`MigrateError::UnsupportedVersion`]
+/// when the envelope marker or version does not match this build.
 pub fn read_snapshot(input: &Path) -> Result<Snapshot, MigrateError> {
     let file = std::fs::File::open(input).map_err(|source| MigrateError::Read {
         path: input.to_path_buf(),
@@ -748,6 +965,12 @@ pub fn read_snapshot(input: &Path) -> Result<Snapshot, MigrateError> {
 }
 
 /// Validate the envelope format and version.
+///
+/// # Errors
+///
+/// Returns [`MigrateError::UnsupportedFormat`] when `format` is not
+/// [`SNAPSHOT_FORMAT`], and [`MigrateError::UnsupportedVersion`] when `version`
+/// is not [`SNAPSHOT_VERSION`].
 pub fn validate(snapshot: &Snapshot) -> Result<(), MigrateError> {
     if snapshot.format != SNAPSHOT_FORMAT {
         return Err(MigrateError::UnsupportedFormat(snapshot.format.clone()));
@@ -762,6 +985,12 @@ pub fn validate(snapshot: &Snapshot) -> Result<(), MigrateError> {
 }
 
 /// Write a snapshot atomically with owner-only permissions.
+///
+/// # Errors
+///
+/// Returns [`MigrateError::Write`] when the parent directory, the temporary
+/// file, the serialization, or the final rename fails, and
+/// [`MigrateError::InvalidJson`] when the snapshot cannot be serialized.
 pub fn write_snapshot(snapshot: &Snapshot, output: &Path) -> Result<(), MigrateError> {
     if let Some(parent) = output.parent() {
         if !parent.as_os_str().is_empty() {
@@ -827,14 +1056,13 @@ pub fn write_snapshot(snapshot: &Snapshot, output: &Path) -> Result<(), MigrateE
 }
 
 pub(crate) fn temporary_path(output: &Path) -> PathBuf {
-    let name = output
-        .file_name()
-        .map(|name| name.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "snapshot.json".into());
+    let name = output.file_name().map_or_else(
+        || "snapshot.json".into(),
+        |name| name.to_string_lossy().into_owned(),
+    );
     let suffix = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
-        .map(|duration| duration.as_nanos())
-        .unwrap_or(0);
+        .map_or(0, |duration| duration.as_nanos());
     output.with_file_name(format!(".{name}.tmp-{}-{suffix}", std::process::id()))
 }
 

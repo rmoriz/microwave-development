@@ -1,3 +1,6 @@
+//! Organization membership payloads keep the upstream field names and
+//! envelopes.
+
 mod support;
 
 use axum::http::StatusCode;
@@ -23,14 +26,18 @@ async fn request(
             user,
         ))
         .await
-        .unwrap();
+        .expect("the router handles the signed request");
     let status = response.status();
     let value = support::response_json(response).await;
     (status, value)
 }
 
 async fn create_org(state: &AppState) -> microwave_store::Org {
-    let creator = state.sqlite().find_user("pivotal").unwrap().unwrap();
+    let creator = state
+        .sqlite()
+        .find_user("pivotal")
+        .expect("the user lookup runs")
+        .expect("the pivotal fixture user exists");
     microwave_authz::create_organization(
         state.sqlite(),
         "acme",
@@ -40,7 +47,7 @@ async fn create_org(state: &AppState) -> microwave_store::Org {
         None,
     )
     .await
-    .unwrap()
+    .expect("creating the acme fixture organization succeeds")
 }
 
 async fn create_invitation(app: &axum::Router, username: &str) -> (Value, String) {
@@ -53,7 +60,11 @@ async fn create_invitation(app: &axum::Router, username: &str) -> (Value, String
         "pivotal",
     )
     .await;
-    assert_eq!(status, StatusCode::CREATED);
+    assert_eq!(
+        status,
+        StatusCode::CREATED,
+        "creating the invitation for {username} must succeed"
+    );
     let id = response["uri"]
         .as_str()
         .expect("invitation uri")

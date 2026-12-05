@@ -27,6 +27,10 @@ const EDITABLE_FIELDS: &[&str] = &[
 /// The outer `Option` means the field was present; for optional strings the
 /// inner `Option` is the value (`None` clears it). `username` cannot be
 /// cleared, so a present value is always a string.
+#[expect(
+    clippy::option_option,
+    reason = "the outer Option records whether the field was present, the inner one distinguishes a value from an explicit clear"
+)]
 #[derive(Debug, Default)]
 struct UserEditDocument {
     username: Option<String>,
@@ -41,16 +45,23 @@ struct UserEditDocument {
     last_name: Option<Option<String>>,
 }
 
-pub fn user_edit(context: &Context, username: &str, input: Option<&Path>) -> Result<(), CtlError> {
+#[expect(
+    clippy::print_stdout,
+    reason = "the updated user and changed fields are the command's output"
+)]
+pub(crate) fn user_edit(
+    context: &Context,
+    username: &str,
+    input: Option<&Path>,
+) -> Result<(), CtlError> {
     let store = context.open_metadata_store()?;
     let user = find_user(&store, username)?;
 
-    let document = match input {
-        Some(path) => read_document_file(path)?,
-        None => {
-            let edited = edit_document(&user)?;
-            parse_document(&edited, "the edited user document")?
-        }
+    let document = if let Some(path) = input {
+        read_document_file(path)?
+    } else {
+        let edited = edit_document(&user)?;
+        parse_document(&edited, "the edited user document")?
     };
 
     if username.eq_ignore_ascii_case(context.superuser_name()) && document.admin == Some(false) {
@@ -72,7 +83,11 @@ pub fn user_edit(context: &Context, username: &str, input: Option<&Path>) -> Res
     Ok(())
 }
 
-pub fn oc_id_show_app(context: &Context, app: &str) -> Result<(), CtlError> {
+#[expect(
+    clippy::print_stdout,
+    reason = "the application document is the command's output"
+)]
+pub(crate) fn oc_id_show_app(context: &Context, app: &str) -> Result<(), CtlError> {
     let store = context.open_metadata_store()?;
     let application = store
         .run(store.store().list_oauth_applications())?
@@ -96,7 +111,7 @@ pub fn oc_id_show_app(context: &Context, app: &str) -> Result<(), CtlError> {
             output.push_str(",\n");
         }
         output.push_str("  ");
-        output.push_str(&serde_json::to_string(name).map_err(json_error)?);
+        output.push_str(&serde_json::to_string(name).map_err(|error| json_error(&error))?);
         output.push_str(": ");
         output.push_str(&to_json(value)?);
     }
@@ -106,10 +121,10 @@ pub fn oc_id_show_app(context: &Context, app: &str) -> Result<(), CtlError> {
 }
 
 fn to_json(value: &Value) -> Result<String, CtlError> {
-    serde_json::to_string(value).map_err(json_error)
+    serde_json::to_string(value).map_err(|error| json_error(&error))
 }
 
-fn json_error(error: serde_json::Error) -> CtlError {
+fn json_error(error: &serde_json::Error) -> CtlError {
     CtlError::message(format!("failed to serialize the application: {error}"))
 }
 
@@ -152,7 +167,7 @@ fn edit_document(user: &User) -> Result<String, CtlError> {
         })?;
     restrict_permissions(&file)?;
     file.write_all(contents.as_bytes())
-        .and_then(|_| file.flush())
+        .and_then(|()| file.flush())
         .map_err(|error| {
             CtlError::message(format!(
                 "failed to write the temporary user document: {error}"
@@ -183,8 +198,7 @@ fn edit_document(user: &User) -> Result<String, CtlError> {
             "editor {editor:?} exited with {}; the user was not changed",
             status
                 .code()
-                .map(|code| format!("status {code}"))
-                .unwrap_or_else(|| "a signal".into())
+                .map_or_else(|| "a signal".into(), |code| format!("status {code}"))
         )));
     }
 
@@ -237,7 +251,6 @@ fn split_editor_command(value: &str) -> Vec<String> {
     while let Some(character) = chars.next() {
         match quote {
             Some(active) if character == active => quote = None,
-            Some(_) => current.push(character),
             None if character == '\'' || character == '"' => quote = Some(character),
             None if character == '\\' => {
                 if let Some(escaped) = chars.next() {
@@ -249,7 +262,7 @@ fn split_editor_command(value: &str) -> Vec<String> {
                     words.push(std::mem::take(&mut current));
                 }
             }
-            None => current.push(character),
+            Some(_) | None => current.push(character),
         }
     }
     if !current.is_empty() {
@@ -313,6 +326,10 @@ fn optional_name(value: Option<&Value>, description: &str) -> Result<Option<Stri
     }
 }
 
+#[expect(
+    clippy::option_option,
+    reason = "the outer Option records whether the field was present, the inner one distinguishes a value from an explicit clear"
+)]
 fn optional_patch_string(
     value: Option<&Value>,
     field: &str,
@@ -458,6 +475,10 @@ mod editor_tests {
 
     #[test]
     fn an_empty_value_has_no_words() {
-        assert!(split_editor_command("   ").is_empty());
+        assert_eq!(
+            split_editor_command("   "),
+            Vec::<String>::new(),
+            "a whitespace-only editor command has no words"
+        );
     }
 }

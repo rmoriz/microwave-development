@@ -6,42 +6,75 @@ use rusqlite::{params, OptionalExtension, Row};
 /// An OAuth application registered with the identity service.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OAuthApplication {
+    /// Row identifier; tokens and grants point at it.
     pub id: i64,
+    /// Human-readable application name, shown on the consent page.
     pub name: String,
+    /// Public client identifier sent in the authorization request.
     pub uid: String,
+    /// Client secret, checked for confidential applications only.
     pub secret: String,
+    /// Space-separated list of allowed redirect URIs.
     pub redirect_uri: String,
+    /// Space-separated scopes the application may request.
     pub scopes: String,
+    /// Whether the application can keep a secret, which decides whether the
+    /// token endpoint requires client authentication.
     pub confidential: bool,
+    /// RFC 3339 creation timestamp.
     pub created_at: String,
+    /// RFC 3339 timestamp of the last update.
     pub updated_at: String,
 }
 
 /// A pending authorization-code grant.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OAuthAccessGrant {
+    /// Row identifier.
     pub id: i64,
+    /// User who authorized the application.
     pub resource_owner_id: String,
+    /// Application the grant was issued to.
     pub application_id: i64,
+    /// Opaque authorization code; exchanging it once yields an access token.
     pub token: String,
+    /// Lifetime of the code in seconds.
     pub expires_in: i64,
+    /// Redirect URI the code was issued for, which the token request must
+    /// repeat.
     pub redirect_uri: String,
+    /// Space-separated scopes the grant covers.
     pub scopes: String,
+    /// RFC 3339 creation timestamp.
     pub created_at: String,
+    /// RFC 3339 timestamp when the grant was consumed or revoked; `None` while
+    /// it is still usable.
     pub revoked_at: Option<String>,
 }
 
 /// An OAuth bearer token and, optionally, its refresh token.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OAuthAccessToken {
+    /// Row identifier.
     pub id: i64,
+    /// User the token acts for; `None` for client-credentials tokens.
     pub resource_owner_id: Option<String>,
+    /// Application the token was issued to; `None` for tokens the server issues
+    /// outside the OAuth flow.
     pub application_id: Option<i64>,
+    /// Opaque bearer token.
     pub token: String,
+    /// Refresh token, `None` when the grant did not ask for one or the token was
+    /// revoked.
     pub refresh_token: Option<String>,
+    /// Lifetime in seconds, `None` when the token does not expire.
     pub expires_in: Option<i64>,
+    /// Space-separated scopes the token covers.
     pub scopes: String,
+    /// RFC 3339 creation timestamp.
     pub created_at: String,
+    /// RFC 3339 timestamp when the token was revoked; `None` while it is still
+    /// valid.
     pub revoked_at: Option<String>,
 }
 
@@ -54,13 +87,83 @@ const GRANT_COLUMNS: &str = "id, resource_owner_id, application_id, token, expir
 const TOKEN_COLUMNS: &str = "id, resource_owner_id, application_id, token, refresh_token,
      expires_in, scopes, created_at, revoked_at";
 
+/// Whether an OAuth application can keep a secret.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "an OAuth application is either confidential or public; the store switches on it exhaustively"
+)]
+pub enum Confidential {
+    /// The application can keep a secret; the token endpoint authenticates it.
+    Yes,
+    /// The application is public and cannot keep a secret.
+    No,
+}
+
+impl Confidential {
+    /// The flag as the `bool` the stored row and the Chef JSON document use.
+    pub fn as_bool(self) -> bool {
+        matches!(self, Self::Yes)
+    }
+}
+
+impl From<bool> for Confidential {
+    fn from(value: bool) -> Self {
+        if value {
+            Self::Yes
+        } else {
+            Self::No
+        }
+    }
+}
+
+/// Whether issuing an access token also issues a refresh token.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "a token response either carries a refresh token or does not; the store switches on it exhaustively"
+)]
+pub enum RefreshToken {
+    /// Issue a refresh token alongside the access token.
+    Include,
+    /// Issue only the access token.
+    Omit,
+}
+
+impl RefreshToken {
+    /// Whether a refresh token is issued, as the `bool` the caller expressed.
+    pub fn as_bool(self) -> bool {
+        matches!(self, Self::Include)
+    }
+}
+
+impl From<bool> for RefreshToken {
+    fn from(value: bool) -> Self {
+        if value {
+            Self::Include
+        } else {
+            Self::Omit
+        }
+    }
+}
+
 impl SqliteStore {
+    /// Register an OAuth application and generate its uid and secret.
+    ///
+    /// `name` and `redirect_uri` are trimmed; `redirect_uri` may hold several
+    /// space-separated URIs.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Invalid`] when the name is empty or a redirect URI
+    /// is not an absolute `http(s)` URL without a fragment, and
+    /// [`StoreError::Sqlite`] when the insert or the read-back fails.
     pub fn create_oauth_application(
         &self,
         name: &str,
         redirect_uri: &str,
         scopes: &str,
-        confidential: bool,
+        confidential: Confidential,
     ) -> Result<OAuthApplication, StoreError> {
         if name.trim().is_empty() {
             return Err(StoreError::Invalid("name must not be empty".into()));
@@ -81,7 +184,7 @@ impl SqliteStore {
                 secret,
                 redirect_uri.trim(),
                 scopes,
-                confidential as i64,
+                i64::from(confidential.as_bool()),
                 timestamp
             ],
         )?;
@@ -91,6 +194,11 @@ impl SqliteStore {
             .ok_or_else(|| StoreError::NotFound(format!("oauth application {id}")))
     }
 
+    /// Load an application by row id, or `None` when it does not exist.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Sqlite`] when the query fails.
     pub fn find_oauth_application(&self, id: i64) -> Result<Option<OAuthApplication>, StoreError> {
         let connection = self.connection();
         Ok(connection
@@ -102,6 +210,12 @@ impl SqliteStore {
             .optional()?)
     }
 
+    /// Load an application by the public uid the client sends, or `None` when
+    /// no application has it.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Sqlite`] when the query fails.
     pub fn find_oauth_application_by_uid(
         &self,
         uid: &str,
@@ -116,6 +230,11 @@ impl SqliteStore {
             .optional()?)
     }
 
+    /// Every registered application, ordered by name.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Sqlite`] when the query fails.
     pub fn list_oauth_applications(&self) -> Result<Vec<OAuthApplication>, StoreError> {
         let connection = self.connection();
         let mut statement = connection.prepare(&format!(
@@ -129,6 +248,14 @@ impl SqliteStore {
         Ok(applications)
     }
 
+    /// Change an application's name or redirect URIs, leaving the other field
+    /// untouched when it is `None`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Invalid`] when a provided value is blank,
+    /// [`StoreError::NotFound`] when the application does not exist, and
+    /// [`StoreError::Sqlite`] when the update or the read-back fails.
     pub fn update_oauth_application(
         &self,
         id: i64,
@@ -159,6 +286,13 @@ impl SqliteStore {
             .ok_or_else(|| StoreError::NotFound(format!("oauth application {id}")))
     }
 
+    /// Delete an application. Its grants and access tokens are removed by the
+    /// schema's `ON DELETE CASCADE`, so no token of it survives.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::NotFound`] when the application does not exist, and
+    /// [`StoreError::Sqlite`] when the delete fails.
     pub fn delete_oauth_application(&self, id: i64) -> Result<(), StoreError> {
         let connection = self.connection();
         let changed = connection.execute("DELETE FROM oauth_applications WHERE id = ?1", [id])?;
@@ -168,6 +302,14 @@ impl SqliteStore {
         Ok(())
     }
 
+    /// Create a pending authorization-code grant for one application.
+    ///
+    /// The code is random; `expires_in` is stored, not enforced here, so the
+    /// token endpoint decides when a code is stale.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Sqlite`] when the insert or the read-back fails.
     pub fn create_oauth_access_grant(
         &self,
         resource_owner_id: &str,
@@ -198,6 +340,12 @@ impl SqliteStore {
             .ok_or_else(|| StoreError::NotFound("oauth access grant".into()))
     }
 
+    /// Load a grant by its code, revoked or not, or `None` when no such code
+    /// exists.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Sqlite`] when the query fails.
     pub fn find_oauth_access_grant(
         &self,
         token: &str,
@@ -212,6 +360,14 @@ impl SqliteStore {
             .optional()?)
     }
 
+    /// Revoke a grant by its code.
+    ///
+    /// Revoking is idempotent and keeps the first revocation timestamp; an
+    /// unknown code is not an error.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Sqlite`] when the update fails.
     pub fn revoke_oauth_access_grant(&self, token: &str) -> Result<(), StoreError> {
         let connection = self.connection();
         connection.execute(
@@ -228,6 +384,10 @@ impl SqliteStore {
     /// can move the row from "not revoked" to "revoked", and `RETURNING`
     /// gives that caller the row. A missing row or an already-revoked code
     /// yields `None`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Sqlite`] when the conditional update fails.
     pub fn consume_oauth_access_grant(
         &self,
         token: &str,
@@ -251,6 +411,11 @@ impl SqliteStore {
     /// One transaction revokes the old row and inserts its successor, so a
     /// concurrent or crashed rotation can never consume a refresh token
     /// without issuing the replacement.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Sqlite`] when the transaction, either statement or
+    /// the commit fails.
     pub fn rotate_oauth_access_token(
         &self,
         refresh_token: &str,
@@ -302,16 +467,22 @@ impl SqliteStore {
         }))
     }
 
+    /// Issue an access token, and a refresh token when `include_refresh_token`
+    /// is set.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Sqlite`] when the insert or the read-back fails.
     pub fn create_oauth_access_token(
         &self,
         resource_owner_id: &str,
         application_id: i64,
         scopes: &str,
         expires_in: Option<i64>,
-        include_refresh_token: bool,
+        include_refresh_token: RefreshToken,
     ) -> Result<OAuthAccessToken, StoreError> {
         let token = random_token();
-        let refresh_token = include_refresh_token.then(random_token);
+        let refresh_token = include_refresh_token.as_bool().then(random_token);
         let timestamp = now();
         let connection = self.connection();
         connection.execute(
@@ -333,6 +504,13 @@ impl SqliteStore {
             .ok_or_else(|| StoreError::NotFound("oauth access token".into()))
     }
 
+    /// Load a token by its bearer value, or `None` when no such token exists.
+    ///
+    /// Revocation is not filtered here; the caller compares `revoked_at`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Sqlite`] when the query fails.
     pub fn find_oauth_access_token(
         &self,
         token: &str,
@@ -347,6 +525,12 @@ impl SqliteStore {
             .optional()?)
     }
 
+    /// Load the token that owns a refresh token, or `None` when the refresh
+    /// token is unknown or was already rotated away.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Sqlite`] when the query fails.
     pub fn find_oauth_access_token_by_refresh(
         &self,
         refresh_token: &str,
@@ -364,6 +548,10 @@ impl SqliteStore {
     }
 
     /// Active (not revoked) access tokens for a resource owner, newest first.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Sqlite`] when the query fails.
     pub fn list_oauth_access_tokens_for_owner(
         &self,
         resource_owner_id: &str,
@@ -384,6 +572,13 @@ impl SqliteStore {
 
     /// Revoke every access token and pending grant for an application owned by
     /// one resource owner.
+    ///
+    /// Revoking keeps the earlier timestamp of tokens that were already
+    /// revoked, so the historical value does not move.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Sqlite`] when either update fails.
     pub fn revoke_oauth_tokens_and_grants_for(
         &self,
         application_id: i64,
@@ -404,6 +599,13 @@ impl SqliteStore {
         Ok(())
     }
 
+    /// Revoke an access token and clear the refresh token issued with it.
+    ///
+    /// Idempotent; an unknown token is not an error.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Sqlite`] when the update fails.
     pub fn revoke_oauth_access_token(&self, token: &str) -> Result<(), StoreError> {
         let connection = self.connection();
         // The refresh token issued by the same grant dies with the access
@@ -417,6 +619,12 @@ impl SqliteStore {
         Ok(())
     }
 
+    /// Revoke the token that owns a refresh token. Idempotent; an unknown
+    /// refresh token is not an error.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Sqlite`] when the update fails.
     pub fn revoke_oauth_access_token_by_refresh(
         &self,
         refresh_token: &str,
@@ -431,6 +639,13 @@ impl SqliteStore {
     }
 
     /// Create an opaque browser session token for a user.
+    ///
+    /// Expired sessions are purged first, so the table cannot grow without
+    /// bound even if no other cleanup runs.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Sqlite`] when the purge or the insert fails.
     pub fn create_id_session(&self, username: &str) -> Result<String, StoreError> {
         let token = random_token();
         let connection = self.connection();
@@ -445,6 +660,15 @@ impl SqliteStore {
         Ok(token)
     }
 
+    /// Resolve a browser session token to its username, or `None` when the token
+    /// is unknown or expired.
+    ///
+    /// An expired session is deleted while it is looked up.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Sqlite`] when the lookup or the cleanup delete
+    /// fails.
     pub fn find_id_session(&self, token: &str) -> Result<Option<String>, StoreError> {
         let connection = self.connection();
         let row: Option<(String, String)> = connection
@@ -464,6 +688,12 @@ impl SqliteStore {
         Ok(Some(username))
     }
 
+    /// Delete one browser session, as logging out does. Deleting an unknown
+    /// token is not an error.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Sqlite`] when the delete fails.
     pub fn delete_id_session(&self, token: &str) -> Result<(), StoreError> {
         let connection = self.connection();
         connection.execute("DELETE FROM kvpair WHERE key = ?1", [session_key(token)])?;
@@ -474,6 +704,13 @@ impl SqliteStore {
     ///
     /// Sessions established with the old password must not outlive a password
     /// change or reset.
+    ///
+    /// Only keys with the `id_session:` prefix are touched, so password reset
+    /// tokens of the same user survive.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Sqlite`] when the delete fails.
     pub fn delete_id_sessions_for(&self, username: &str) -> Result<u64, StoreError> {
         let connection = self.connection();
         let removed = connection.execute(
@@ -481,10 +718,17 @@ impl SqliteStore {
              WHERE substr(key, 1, length('id_session:')) = 'id_session:' AND value = ?1",
             [username],
         )?;
-        Ok(removed as u64)
+        Ok(u64::try_from(removed).unwrap_or(u64::MAX))
     }
 
     /// Create a single-use password reset token for a user.
+    ///
+    /// The token lives in the key-value table until it is consumed or expires;
+    /// creating a new one does not invalidate older tokens.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Sqlite`] when the insert fails.
     pub fn create_password_reset_token(&self, username: &str) -> Result<String, StoreError> {
         let token = random_token();
         let connection = self.connection();
@@ -495,6 +739,15 @@ impl SqliteStore {
         Ok(token)
     }
 
+    /// Resolve a password reset token to its username without consuming it, or
+    /// `None` when the token is unknown or older than `max_age_seconds`.
+    ///
+    /// A stale token is deleted while it is looked up.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Sqlite`] when the lookup or the cleanup delete
+    /// fails.
     pub fn find_password_reset_token(
         &self,
         token: &str,
@@ -522,6 +775,15 @@ impl SqliteStore {
     }
 
     /// Consume a password reset token, returning the username it belongs to.
+    ///
+    /// The token is deleted whether or not it is still fresh, so a second
+    /// attempt with the same token can never succeed. Consuming in one
+    /// transaction makes two concurrent resets race on the same row.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Sqlite`] when the transaction, a statement or the
+    /// commit fails.
     pub fn consume_password_reset_token(
         &self,
         token: &str,
@@ -551,6 +813,9 @@ impl SqliteStore {
     }
 }
 
+/// Lifetime of a browser session token, in seconds (24 hours).
+///
+/// `find_id_session` treats anything older as missing.
 pub const ID_SESSION_TTL_SECONDS: i64 = 86_400;
 
 fn session_cutoff() -> String {
@@ -622,6 +887,12 @@ fn token_from_row(row: &Row<'_>) -> rusqlite::Result<OAuthAccessToken> {
 /// The value is echoed back to the client in redirects, so it must be an
 /// absolute http(s) URL without a fragment; a relative value or
 /// `javascript:` scheme would otherwise be accepted as-is.
+///
+/// # Errors
+///
+/// Returns [`StoreError::Invalid`] when the value is empty, when a candidate is
+/// not an absolute URL, or when a candidate is not `http(s)` or carries a
+/// fragment.
 pub fn validate_redirect_uri(redirect_uri: &str) -> Result<(), StoreError> {
     let mut any = false;
     for candidate in redirect_uri.split_whitespace() {

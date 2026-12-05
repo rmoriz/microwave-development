@@ -23,18 +23,24 @@ use std::time::Duration;
 /// One measured request.
 #[derive(Debug, Clone)]
 pub struct Sample {
+    /// Endpoint label of the report table, e.g. `GET nodes/:node`.
     pub endpoint: &'static str,
     /// `None` is the status class `0`: no status was produced.
     pub status: Option<u16>,
+    /// Retries this request needed before it produced a status.
     pub retries: u32,
+    /// `503` answers that named the dependency solver.
     pub solver_503: u32,
+    /// `503` answers that came from a request limit.
     pub limit_503: u32,
+    /// Time from sending the first attempt to receiving the last answer.
     pub latency: Duration,
 }
 
 /// Everything one node's sequence measured.
 #[derive(Debug, Default)]
 pub struct NodeRun {
+    /// One entry per request the sequence sent, in request order.
     pub samples: Vec<Sample>,
     /// True when the sequence reached the data collector without a failure.
     pub completed: bool,
@@ -56,11 +62,17 @@ impl NodeRun {
 /// Counters and raw latencies of one endpoint.
 #[derive(Debug, Default)]
 pub struct Endpoint {
+    /// Requests recorded for this endpoint.
     pub count: u64,
+    /// Responses per status class; class `0` had no status.
     pub statuses: BTreeMap<u16, u64>,
+    /// Retries summed over every request of this endpoint.
     pub retries: u64,
+    /// `503` answers that named the dependency solver.
     pub solver_503: u64,
+    /// `503` answers that came from a request limit.
     pub limit_503: u64,
+    /// Every latency in microseconds, unsorted; `u32::MAX` caps a longer one.
     pub latencies_us: Vec<u32>,
 }
 
@@ -98,14 +110,23 @@ impl Endpoint {
 /// One endpoint of the report: counters plus the percentile band.
 #[derive(Debug, Clone)]
 pub struct Summary {
+    /// Requests recorded for this endpoint.
     pub count: u64,
+    /// Responses per status class; class `0` had no status.
     pub statuses: BTreeMap<u16, u64>,
+    /// Retries summed over every request of this endpoint.
     pub retries: u64,
+    /// `503` answers that named the dependency solver.
     pub solver_503: u64,
+    /// `503` answers that came from a request limit.
     pub limit_503: u64,
+    /// Median latency in microseconds.
     pub p50: u32,
+    /// 95th-percentile latency in microseconds.
     pub p95: u32,
+    /// 99th-percentile latency in microseconds.
     pub p99: u32,
+    /// Slowest latency in microseconds.
     pub max: u32,
 }
 
@@ -129,17 +150,26 @@ pub const MAX_FAILURES: usize = 20;
 /// A whole run: one [`Endpoint`] per request kind plus the node outcome counts.
 #[derive(Debug)]
 pub struct Metrics {
+    /// One entry per endpoint label, in label order.
     pub endpoints: BTreeMap<&'static str, Endpoint>,
+    /// Node runs that reached the data collector.
     pub completed: u64,
     /// Every failed node, including the ones past [`MAX_FAILURES`].
     pub failed: u64,
     failures: Vec<String>,
+    /// Raw `db_pool` documents of the `/_stats` poller, oldest first.
     pub pool_samples: Vec<Value>,
     /// Whether every driver request signed as the superuser.
     pub superuser: bool,
 }
 
 impl Metrics {
+    /// Empty counters; `superuser` records how the driver signed.
+    #[expect(
+        clippy::fn_params_excessive_bools,
+        reason = "public constructor whose one flag is the run's own signing mode; \
+                  a two-variant enum would be a breaking change in this phase"
+    )]
     pub fn new(superuser: bool) -> Self {
         Self {
             endpoints: BTreeMap::new(),
@@ -194,6 +224,7 @@ impl Metrics {
 }
 
 /// Background `/_stats` poller for the pool occupancy range.
+#[derive(Debug)]
 pub struct StatsPoller {
     samples: Arc<Mutex<Vec<Value>>>,
     running: Arc<AtomicBool>,
@@ -205,6 +236,10 @@ impl StatsPoller {
     ///
     /// A `401` (or any other non-`200`) is skipped: the credentials are a
     /// convenience, and losing the pool range must not fail the run.
+    ///
+    /// # Panics
+    ///
+    /// When called outside a Tokio runtime: the poller is a spawned task.
     pub fn start(
         http: reqwest::Client,
         stats_url: String,
@@ -233,6 +268,11 @@ impl StatsPoller {
     }
 
     /// Stop polling and return the recorded `db_pool` documents.
+    ///
+    /// # Panics
+    ///
+    /// When the samples mutex is poisoned, i.e. a poller task panicked while
+    /// holding it.
     pub fn finish(self) -> Vec<Value> {
         self.running.store(false, Ordering::Relaxed);
         self.task.abort();

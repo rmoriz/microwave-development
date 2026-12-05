@@ -1,3 +1,6 @@
+//! Integration tests for the TOML schema, defaults, validation and `MW_*`
+//! environment overrides.
+
 use microwave_config::{
     valid_bucket_name, Config, DataCollectorStore, DatabaseDriver, MailAuth, MailConfig,
     MailSecurity, McpConfig, McpOrgConfig, ObjectStoreBackend, ObjectStoreOrgConfig, SearchBackend,
@@ -68,12 +71,12 @@ fn toml_overrides_defaults() {
 #[test]
 fn keygen_settings_can_be_overridden_from_toml_and_env() {
     let c = Config::from_toml_str(
-        r#"
+        r"
         [keygen]
         size = 5
         workers = 2
         warm_up = true
-    "#,
+    ",
     )
     .unwrap();
     assert_eq!(c.keygen.size, 5);
@@ -115,37 +118,37 @@ fn keygen_settings_can_be_overridden_from_toml_and_env() {
 #[test]
 fn keygen_rejects_invalid_toml_combinations() {
     assert!(Config::from_toml_str(
-        r#"
+        r"
         [keygen]
         size = 2048
-    "#
+    "
     )
     .is_err());
 
     assert!(Config::from_toml_str(
-        r#"
+        r"
         [keygen]
         size = 2
         workers = 3
-    "#
+    "
     )
     .is_err());
 
     assert!(Config::from_toml_str(
-        r#"
+        r"
         [keygen]
         size = 0
         warm_up = true
-    "#
+    "
     )
     .is_err());
 
     assert!(Config::from_toml_str(
-        r#"
+        r"
         [keygen]
         size = 4
         workers = 9
-    "#
+    "
     )
     .is_err());
 }
@@ -326,10 +329,10 @@ fn tls_reload_interval_is_validated_in_toml_and_env() {
     );
 
     let error = Config::from_toml_str(
-        r#"
+        r"
         [server.tls]
         reload_interval_seconds = 30
-    "#,
+    ",
     )
     .unwrap_err();
     assert!(
@@ -370,10 +373,10 @@ fn database_pool_size_defaults_to_ten() {
 #[test]
 fn database_pool_size_can_be_set_from_toml_and_env() {
     let c = Config::from_toml_str(
-        r#"
+        r"
         [database]
         pool_size = 32
-    "#,
+    ",
     )
     .unwrap();
     assert_eq!(c.database.pool_size, 32);
@@ -381,10 +384,10 @@ fn database_pool_size_can_be_set_from_toml_and_env() {
     let _guard = ENV_LOCK.lock().unwrap();
     std::env::set_var("MW_DATABASE__POOL_SIZE", "7");
     let mut c = Config::from_toml_str(
-        r#"
+        r"
         [database]
         pool_size = 32
-    "#,
+    ",
     )
     .unwrap();
     c.apply_env().unwrap();
@@ -400,10 +403,10 @@ fn database_pool_size_can_be_set_from_toml_and_env() {
 #[test]
 fn database_pool_size_must_be_greater_than_zero() {
     assert!(Config::from_toml_str(
-        r#"
+        r"
         [database]
         pool_size = 0
-    "#
+    "
     )
     .is_err());
 
@@ -1105,10 +1108,10 @@ fn env_overrides_compliance_proxy_and_action_notifications() {
 #[test]
 fn rejects_zero_forwarding_timeouts() {
     assert!(Config::from_toml_str(
-        r#"
+        r"
         [data_collector]
         timeout = 0
-    "#
+    "
     )
     .is_err());
     assert!(Config::from_toml_str(
@@ -1473,10 +1476,10 @@ fn public_url_is_validated_even_when_mail_is_disabled() {
 fn password_reset_ttl_is_bounded() {
     for ttl in ["0", "604801"] {
         let input = format!(
-            r#"
+            r"
             [auth]
             password_reset_ttl_seconds = {ttl}
-        "#
+        "
         );
         assert!(
             Config::from_toml_str(&input).is_err(),
@@ -1486,10 +1489,10 @@ fn password_reset_ttl_is_bounded() {
 
     for ttl in ["1", "604800"] {
         let input = format!(
-            r#"
+            r"
             [auth]
             password_reset_ttl_seconds = {ttl}
-        "#
+        "
         );
         assert!(
             Config::from_toml_str(&input).is_ok(),
@@ -1660,10 +1663,10 @@ fn data_collector_rejects_unknown_modes_and_negative_retention() {
     )
     .is_err());
     assert!(Config::from_toml_str(
-        r#"
+        r"
         [data_collector]
         keep_runs = -1
-    "#
+    "
     )
     .is_err());
 }
@@ -1709,8 +1712,8 @@ fn mcp_defaults_are_disabled_with_bounded_limits() {
     assert_eq!(c.mcp.max_results, 100);
     assert_eq!(c.mcp.max_result_bytes, 1_048_576);
     assert_eq!(c.mcp.max_upload_bytes, 10_485_760);
-    assert!(c.mcp.allowed_hosts.is_empty());
-    assert!(c.mcp.allowed_origins.is_empty());
+    assert_eq!(c.mcp.allowed_hosts, Vec::<String>::new());
+    assert_eq!(c.mcp.allowed_origins, Vec::<String>::new());
     assert!(c.mcp.organizations.is_empty());
 }
 
@@ -1739,12 +1742,12 @@ fn mcp_parses_per_org_tokens_principals_and_writes() {
 #[test]
 fn mcp_clamps_limits() {
     let c = Config::from_toml_str(
-        r#"
+        r"
         [mcp]
         max_results = 5000
         max_result_bytes = 1
         max_upload_bytes = 999999999999
-    "#,
+    ",
     )
     .unwrap();
     assert_eq!(c.mcp.max_results, 1000);
@@ -1889,7 +1892,7 @@ fn shipped_example_config_parses_with_safe_defaults() {
     assert!(c.quotas.organizations.is_empty());
     assert!(!c.otel.enabled);
     assert_eq!(c.otel.protocol, "http/protobuf");
-    assert!(c.otel.headers.is_empty());
+    assert_eq!(c.otel.headers, Vec::<String>::new());
     assert_eq!(c.data_collector.store, DataCollectorStore::Forward);
     assert_eq!(c.data_collector.keep_runs, 50);
 }
@@ -1901,7 +1904,7 @@ fn otel_is_disabled_by_default() {
     assert_eq!(config.otel.protocol, "http/protobuf");
     assert_eq!(config.otel.interval_seconds, 60);
     assert_eq!(config.otel.shutdown_timeout_ms, 5_000);
-    assert!(config.otel.headers.is_empty());
+    assert_eq!(config.otel.headers, Vec::<String>::new());
 }
 
 #[test]

@@ -1,3 +1,6 @@
+//! The key-generation cache: status counters, cold-cache fallback to the
+//! blocking pool, and reuse for user, client and organization keys.
+
 mod support;
 
 use axum::body::Body;
@@ -5,6 +8,7 @@ use axum::http::{Request, StatusCode};
 use microwave_config::Config;
 use microwave_crypto::SignVersion;
 use serde_json::Value;
+use std::sync::Arc;
 use tower::ServiceExt;
 
 async fn send(
@@ -32,10 +36,14 @@ async fn send(
 async fn create_user_with_public_key(app: &axum::Router, username: &str) {
     let body = format!(
         r#"{{"username":"{username}","email":"{username}@example.com","display_name":"{username}","password":"secret","public_key":{}}}"#,
-        serde_json::to_string(support::PUBLIC_KEY).unwrap()
+        serde_json::to_string(support::PUBLIC_KEY).expect("the fixture public key serializes")
     );
     let (status, _) = send(app, "POST", "/users", body.as_bytes(), "pivotal").await;
-    assert_eq!(status, StatusCode::CREATED);
+    assert_eq!(
+        status,
+        StatusCode::CREATED,
+        "creating user {username} with a public key must succeed"
+    );
 }
 
 #[tokio::test]
@@ -76,7 +84,7 @@ async fn key_creation_falls_back_to_the_blocking_pool_when_the_cache_is_empty() 
     config.keygen.size = 0;
     config.keygen.workers = 0;
     let state = support::state_with_keygen(config);
-    let keygen = state.keygen.clone();
+    let keygen = Arc::clone(&state.keygen);
     let app = support::app(state);
 
     create_user_with_public_key(&app, "alice").await;
@@ -89,7 +97,7 @@ async fn key_creation_falls_back_to_the_blocking_pool_when_the_cache_is_empty() 
     )
     .await;
     assert_eq!(status, StatusCode::CREATED);
-    assert!(!created["private_key"].as_str().unwrap().is_empty());
+    assert_ne!(created["private_key"].as_str().unwrap(), "");
     assert_eq!(keygen.status().generated_on_demand, 1);
 }
 
@@ -100,7 +108,7 @@ async fn organization_and_client_key_creation_take_from_the_cache() {
     config.keygen.workers = 0;
     config.keygen.warm_up = true;
     let state = support::state_with_keygen(config);
-    let keygen = state.keygen.clone();
+    let keygen = Arc::clone(&state.keygen);
     let app = support::app(state);
     assert_eq!(keygen.status().cached, 2);
 
@@ -141,7 +149,7 @@ async fn key_creation_takes_a_keypair_from_the_cache() {
     config.keygen.workers = 0;
     config.keygen.warm_up = true;
     let state = support::state_with_keygen(config);
-    let keygen = state.keygen.clone();
+    let keygen = Arc::clone(&state.keygen);
     let app = support::app(state);
     assert_eq!(keygen.status().cached, 1);
 

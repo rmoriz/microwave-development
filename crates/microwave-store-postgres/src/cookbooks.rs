@@ -1,6 +1,6 @@
 use async_trait::async_trait;
 use microwave_store::{
-    decode_serialized, encode_serialized, parse_version, CookbookRepository, Permission,
+    decode_serialized, encode_serialized, parse_version, CookbookRepository, Frozen, Permission,
     QuotaTarget, StoreError, StoredCookbookVersion,
 };
 use sqlx::postgres::Postgres;
@@ -18,7 +18,7 @@ impl CookbookRepository for PostgresStore {
         version: &str,
         manifest: &str,
         checksums: &[String],
-        frozen: bool,
+        frozen: Frozen,
         creator_authz_id: &str,
     ) -> Result<StoredCookbookVersion, StoreError> {
         let (major, minor, patch) = parse_version(version)?;
@@ -42,23 +42,22 @@ impl CookbookRepository for PostgresStore {
                 .await
                 .map_err(db)?;
 
-        let (cookbook_id, authz_id) = match existing {
-            Some((id, authz_id)) => (id, authz_id),
-            None => {
-                let authz_id =
-                    create_cookbook_authz(&mut transaction, org_id, creator_authz_id).await?;
-                let cookbook_id: i64 = sqlx::query_scalar(
-                    "INSERT INTO cookbooks (org_id, name, authz_id)
-                     VALUES ($1, $2, $3) RETURNING id",
-                )
-                .bind(org_id)
-                .bind(name)
-                .bind(&authz_id)
-                .fetch_one(&mut *transaction)
-                .await
-                .map_err(|error| unique(error, format!("cookbook {name} already exists")))?;
-                (cookbook_id, authz_id)
-            }
+        let (cookbook_id, authz_id) = if let Some((id, authz_id)) = existing {
+            (id, authz_id)
+        } else {
+            let authz_id =
+                create_cookbook_authz(&mut transaction, org_id, creator_authz_id).await?;
+            let cookbook_id: i64 = sqlx::query_scalar(
+                "INSERT INTO cookbooks (org_id, name, authz_id)
+                 VALUES ($1, $2, $3) RETURNING id",
+            )
+            .bind(org_id)
+            .bind(name)
+            .bind(&authz_id)
+            .fetch_one(&mut *transaction)
+            .await
+            .map_err(|error| unique(error, format!("cookbook {name} already exists")))?;
+            (cookbook_id, authz_id)
         };
 
         sqlx::query(
@@ -75,7 +74,7 @@ impl CookbookRepository for PostgresStore {
         .bind(major)
         .bind(minor)
         .bind(patch)
-        .bind(frozen)
+        .bind(frozen.as_bool())
         .bind(&meta_deps)
         .bind(&serialized_object)
         .bind(creator_authz_id)
@@ -112,7 +111,7 @@ impl CookbookRepository for PostgresStore {
             meta_deps,
             checksums: checksums.to_vec(),
             authz_id,
-            frozen,
+            frozen: frozen.as_bool(),
             created_at: timestamp.clone(),
             updated_at: timestamp,
         })
@@ -208,7 +207,6 @@ impl CookbookRepository for PostgresStore {
         Ok(versions)
     }
 
-    #[allow(clippy::too_many_arguments)]
     async fn update_cookbook_version(
         &self,
         org_id: &str,
@@ -216,7 +214,7 @@ impl CookbookRepository for PostgresStore {
         version: &str,
         manifest: &str,
         checksums: &[String],
-        frozen: bool,
+        frozen: Frozen,
         updater_authz_id: &str,
     ) -> Result<(StoredCookbookVersion, Vec<String>), StoreError> {
         let (major, minor, patch) = parse_version(version)?;
@@ -262,7 +260,7 @@ impl CookbookRepository for PostgresStore {
         )
         .bind(&version_id)
         .bind(&serialized_object)
-        .bind(frozen)
+        .bind(frozen.as_bool())
         .bind(&timestamp)
         .bind(updater_authz_id)
         .bind(&meta_deps)
@@ -305,7 +303,7 @@ impl CookbookRepository for PostgresStore {
                 manifest: manifest.into(),
                 meta_deps,
                 checksums: checksums.to_vec(),
-                frozen,
+                frozen: frozen.as_bool(),
                 authz_id,
                 created_at,
                 updated_at: timestamp,

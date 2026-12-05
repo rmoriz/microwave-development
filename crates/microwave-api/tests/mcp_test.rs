@@ -1,3 +1,6 @@
+//! The experimental MCP surface: initialization, tool listing, authentication,
+//! writes, and the structured log line emitted per tool call.
+
 mod support;
 
 use axum::body::Body;
@@ -75,9 +78,13 @@ async fn mcp_with(
         builder = builder.header("authorization", format!("Bearer {token}"));
     }
     app.clone()
-        .oneshot(builder.body(Body::from(body.to_string())).unwrap())
+        .oneshot(
+            builder
+                .body(Body::from(body.to_string()))
+                .expect("the request builder accepts the body"),
+        )
         .await
-        .unwrap()
+        .expect("the router handles the MCP request")
 }
 
 fn initialize() -> Value {
@@ -100,8 +107,8 @@ fn tools_list(id: u64) -> Value {
 async fn body_json(response: axum::response::Response) -> Value {
     let bytes = axum::body::to_bytes(response.into_body(), 4 * 1024 * 1024)
         .await
-        .unwrap();
-    serde_json::from_slice(&bytes).unwrap()
+        .expect("the response body can be collected");
+    serde_json::from_slice(&bytes).expect("the response body is JSON")
 }
 
 async fn acme_app(config: Config) -> axum::Router {
@@ -128,13 +135,13 @@ async fn agent_fixture(config: Config) -> (AppState, Org, axum::Router) {
         .store
         .find_group(&org.id, &agent.id)
         .await
-        .unwrap()
+        .expect("the user group lookup runs")
         .expect("associating a user creates a user-specific group");
     state
         .store
         .remove_group_member(&group.authz_id, &agent.authz_id)
         .await
-        .unwrap();
+        .expect("removing the user-specific group membership succeeds");
     (state, org, app)
 }
 
@@ -155,12 +162,16 @@ async fn api(
             user,
         ))
         .await
-        .unwrap()
+        .expect("the router handles the signed request")
 }
 
 async fn create_node(app: &axum::Router, body: Value) {
     let response = api(app, "POST", "/organizations/acme/nodes", &body, "pivotal").await;
-    assert_eq!(response.status(), StatusCode::CREATED);
+    assert_eq!(
+        response.status(),
+        StatusCode::CREATED,
+        "creating the fixture node must succeed"
+    );
 }
 
 async fn create_environment(app: &axum::Router, name: &str) {
@@ -173,7 +184,11 @@ async fn create_environment(app: &axum::Router, name: &str) {
         "pivotal",
     )
     .await;
-    assert_eq!(response.status(), StatusCode::CREATED);
+    assert_eq!(
+        response.status(),
+        StatusCode::CREATED,
+        "creating the {name} fixture environment must succeed"
+    );
 }
 
 /// Upload one cookbook version through the signed API. The checksum row and
@@ -185,11 +200,11 @@ async fn upload_cookbook(state: &AppState, app: &axum::Router, org: &Org, versio
         .store
         .ensure_checksums(&org.id, &[checksum.to_string()])
         .await
-        .unwrap();
+        .expect("the fixture checksum row is created");
     state
         .object_store
         .put(&org.id, checksum, b"contents")
-        .unwrap();
+        .expect("the fixture checksum blob is stored");
     let manifest = json!({
         "name": format!("apache-{version}"),
         "cookbook_name": "apache",
@@ -207,7 +222,11 @@ async fn upload_cookbook(state: &AppState, app: &axum::Router, org: &Org, versio
     });
     let path = format!("/organizations/acme/cookbooks/apache/{version}");
     let response = api(app, "PUT", &path, &manifest, "pivotal").await;
-    assert_eq!(response.status(), StatusCode::CREATED);
+    assert_eq!(
+        response.status(),
+        StatusCode::CREATED,
+        "uploading the apache {version} cookbook must succeed"
+    );
 }
 
 async fn insert_run(
@@ -239,7 +258,7 @@ async fn insert_run(
             50,
         )
         .await
-        .unwrap();
+        .expect("storing the fixture node run succeeds");
 }
 
 /// Three runs for `web1`: two clean successes and a newer failed run with both
@@ -327,7 +346,11 @@ async fn delete_node(app: &axum::Router, name: &str) {
         "pivotal",
     )
     .await;
-    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        response.status(),
+        StatusCode::OK,
+        "deleting the {name} fixture node must succeed"
+    );
 }
 
 async fn call_tool_raw(
@@ -360,8 +383,10 @@ async fn call_tool(
     args: Value,
 ) -> Value {
     let body = call_tool_raw(app, org, token, id, name, args).await;
-    let text = body["result"]["content"][0]["text"].as_str().unwrap();
-    serde_json::from_str(text).unwrap()
+    let text = body["result"]["content"][0]["text"]
+        .as_str()
+        .expect("a tool call result carries a text content part");
+    serde_json::from_str(text).expect("the tool result text is JSON")
 }
 
 #[tokio::test]
@@ -749,10 +774,21 @@ async fn read_tools_filter_objects_the_principal_cannot_read() {
 #[tokio::test]
 async fn scoped_principal_can_read_and_write_what_it_owns() {
     let (state, org, app) = agent_fixture(mcp_config_with_principal("acme", "a", "agent")).await;
-    create_node(&app, json!({ "name": "web1" })).await;
-    create_node(&app, json!({ "name": "web2" })).await;
-    create_environment(&app, "prod").await;
-    upload_cookbook(&state, &app, &org, "1.0.0").await;
+    seed_scoped_principal(&state, &org, &app).await;
+
+    assert_scoped_principal_reads_owned_resources(&app).await;
+    assert_scoped_principal_reads_cookbooks(&app).await;
+    assert_scoped_principal_reads_runs(&app).await;
+    assert_scoped_principal_creates_a_node(&app).await;
+}
+
+/// Nodes, environments, cookbooks and runs owned by the scoped principal, with
+/// the read ACLs that let only `agent` see them.
+async fn seed_scoped_principal(state: &AppState, org: &Org, app: &axum::Router) {
+    create_node(app, json!({ "name": "web1" })).await;
+    create_node(app, json!({ "name": "web2" })).await;
+    create_environment(app, "prod").await;
+    upload_cookbook(state, app, org, "1.0.0").await;
     // A second cookbook the principal cannot read. It is created through the
     // same shared service the MCP upload tool calls, using the already
     // registered checksum.
@@ -769,15 +805,19 @@ async fn scoped_principal_can_read_and_write_what_it_owns() {
         }]
     });
     let response = api(
-        &app,
+        app,
         "PUT",
         "/organizations/acme/cookbooks/nginx/1.0.0",
         &nginx_manifest,
         "pivotal",
     )
     .await;
-    assert_eq!(response.status(), StatusCode::CREATED);
-    seed_web1_runs(&state, &org).await;
+    assert_eq!(
+        response.status(),
+        StatusCode::CREATED,
+        "uploading the unreadable nginx cookbook must succeed"
+    );
+    seed_web1_runs(state, org).await;
 
     for (kind, name) in [
         ("nodes", "web1"),
@@ -788,7 +828,7 @@ async fn scoped_principal_can_read_and_write_what_it_owns() {
             .store
             .find_acl_target(&org.id, kind, name)
             .await
-            .unwrap()
+            .expect("the ACL target lookup runs")
             .unwrap_or_else(|| panic!("missing authz id for {kind}/{name}"));
         state
             .sqlite()
@@ -799,14 +839,14 @@ async fn scoped_principal_can_read_and_write_what_it_owns() {
                 &[],
                 &[],
             )
-            .unwrap();
+            .expect("granting the principal read succeeds");
     }
     let nodes_container = state
         .store
         .find_acl_target(&org.id, "containers", "nodes")
         .await
-        .unwrap()
-        .unwrap();
+        .expect("the nodes container lookup runs")
+        .expect("the organization has a nodes container");
     state
         .sqlite()
         .set_acl_for_permission_split(
@@ -816,32 +856,50 @@ async fn scoped_principal_can_read_and_write_what_it_owns() {
             &[],
             &[],
         )
-        .unwrap();
+        .expect("granting the principal create on nodes succeeds");
+}
 
-    let nodes = call_tool(&app, "acme", "a", 2, "list_nodes", json!({})).await;
+/// The principal lists and reads nodes, environments and cookbooks it owns and
+/// is refused the ones it does not.
+async fn assert_scoped_principal_reads_owned_resources(app: &axum::Router) {
+    let nodes = call_tool(app, "acme", "a", 2, "list_nodes", json!({})).await;
     let names: Vec<&str> = nodes["nodes"]
         .as_array()
-        .unwrap()
+        .expect("the node listing carries a nodes array")
         .iter()
         .filter_map(|node| node["name"].as_str())
         .collect();
-    assert_eq!(names, ["web1"]);
-    let node = call_tool(&app, "acme", "a", 3, "get_node", json!({ "name": "web1" })).await;
-    assert_eq!(node["name"], "web1");
-    let denied = call_tool_raw(&app, "acme", "a", 4, "get_node", json!({ "name": "web2" })).await;
+    assert_eq!(
+        names,
+        ["web1"],
+        "the principal only lists the node it can read"
+    );
+    let node = call_tool(app, "acme", "a", 3, "get_node", json!({ "name": "web1" })).await;
+    assert_eq!(
+        node["name"], "web1",
+        "the principal reads the node it can read"
+    );
+    let denied = call_tool_raw(app, "acme", "a", 4, "get_node", json!({ "name": "web2" })).await;
     assert_eq!(denied["result"]["isError"], json!(true), "{denied}");
-    assert_eq!(denied["result"]["content"][0]["text"], "forbidden");
+    assert_eq!(
+        denied["result"]["content"][0]["text"], "forbidden",
+        "the principal cannot read the node it does not own"
+    );
 
-    let environments = call_tool(&app, "acme", "a", 5, "list_environments", json!({})).await;
+    let environments = call_tool(app, "acme", "a", 5, "list_environments", json!({})).await;
     let names: Vec<&str> = environments["environments"]
         .as_array()
-        .unwrap()
+        .expect("the environment listing carries an environments array")
         .iter()
         .filter_map(|environment| environment["name"].as_str())
         .collect();
-    assert_eq!(names, ["prod"]);
+    assert_eq!(
+        names,
+        ["prod"],
+        "the principal only lists the environment it can read"
+    );
     let environment = call_tool(
-        &app,
+        app,
         "acme",
         "a",
         6,
@@ -849,9 +907,12 @@ async fn scoped_principal_can_read_and_write_what_it_owns() {
         json!({ "name": "prod" }),
     )
     .await;
-    assert_eq!(environment["name"], "prod");
+    assert_eq!(
+        environment["name"], "prod",
+        "the principal reads the environment it can read"
+    );
     let denied = call_tool_raw(
-        &app,
+        app,
         "acme",
         "a",
         7,
@@ -860,18 +921,29 @@ async fn scoped_principal_can_read_and_write_what_it_owns() {
     )
     .await;
     assert_eq!(denied["result"]["isError"], json!(true), "{denied}");
-    assert_eq!(denied["result"]["content"][0]["text"], "forbidden");
+    assert_eq!(
+        denied["result"]["content"][0]["text"], "forbidden",
+        "the principal cannot read the environment it does not own"
+    );
+}
 
-    let cookbooks = call_tool(&app, "acme", "a", 8, "list_cookbooks", json!({})).await;
+/// The principal lists and reads the cookbooks it owns and is refused the ones
+/// it does not.
+async fn assert_scoped_principal_reads_cookbooks(app: &axum::Router) {
+    let cookbooks = call_tool(app, "acme", "a", 8, "list_cookbooks", json!({})).await;
     let names: Vec<&str> = cookbooks["cookbooks"]
         .as_array()
-        .unwrap()
+        .expect("the cookbook listing carries a cookbooks array")
         .iter()
         .filter_map(|cookbook| cookbook["name"].as_str())
         .collect();
-    assert_eq!(names, ["apache"]);
+    assert_eq!(
+        names,
+        ["apache"],
+        "the principal only lists the cookbook it can read"
+    );
     let versions = call_tool(
-        &app,
+        app,
         "acme",
         "a",
         9,
@@ -879,9 +951,15 @@ async fn scoped_principal_can_read_and_write_what_it_owns() {
         json!({ "name": "apache" }),
     )
     .await;
-    assert!(!versions["versions"].as_array().unwrap().is_empty());
+    assert!(
+        !versions["versions"]
+            .as_array()
+            .expect("the version listing carries a versions array")
+            .is_empty(),
+        "the readable cookbook lists its versions"
+    );
     let manifest = call_tool(
-        &app,
+        app,
         "acme",
         "a",
         10,
@@ -889,9 +967,12 @@ async fn scoped_principal_can_read_and_write_what_it_owns() {
         json!({ "name": "apache", "version": "1.0.0" }),
     )
     .await;
-    assert_eq!(manifest["name"], "apache-1.0.0");
+    assert_eq!(
+        manifest["name"], "apache-1.0.0",
+        "the principal reads the cookbook version it can read"
+    );
     let denied = call_tool_raw(
-        &app,
+        app,
         "acme",
         "a",
         11,
@@ -900,10 +981,16 @@ async fn scoped_principal_can_read_and_write_what_it_owns() {
     )
     .await;
     assert_eq!(denied["result"]["isError"], json!(true), "{denied}");
-    assert_eq!(denied["result"]["content"][0]["text"], "forbidden");
+    assert_eq!(
+        denied["result"]["content"][0]["text"], "forbidden",
+        "the principal cannot read the cookbook version it does not own"
+    );
+}
 
+/// The principal reads the runs it owns through the run tools.
+async fn assert_scoped_principal_reads_runs(app: &axum::Router) {
     let runs = call_tool(
-        &app,
+        app,
         "acme",
         "a",
         12,
@@ -913,13 +1000,17 @@ async fn scoped_principal_can_read_and_write_what_it_owns() {
     .await;
     let run_ids: Vec<&str> = runs["runs"]
         .as_array()
-        .unwrap()
+        .expect("the run listing carries a runs array")
         .iter()
         .filter_map(|run| run["run_id"].as_str())
         .collect();
-    assert_eq!(run_ids, ["run-3", "run-2", "run-1"]);
+    assert_eq!(
+        run_ids,
+        ["run-3", "run-2", "run-1"],
+        "the runs are listed newest first"
+    );
     let latest = call_tool(
-        &app,
+        app,
         "acme",
         "a",
         13,
@@ -927,9 +1018,9 @@ async fn scoped_principal_can_read_and_write_what_it_owns() {
         json!({ "node_name": "web1" }),
     )
     .await;
-    assert_eq!(latest["run_id"], "run-3");
+    assert_eq!(latest["run_id"], "run-3", "the latest run is run-3");
     let run = call_tool(
-        &app,
+        app,
         "acme",
         "a",
         14,
@@ -937,10 +1028,13 @@ async fn scoped_principal_can_read_and_write_what_it_owns() {
         json!({ "node_name": "web1", "run_id": "run-3" }),
     )
     .await;
-    assert_eq!(run["run_id"], "run-3");
+    assert_eq!(run["run_id"], "run-3", "the run is readable by id");
+}
 
+/// The principal creates a node through the write tool.
+async fn assert_scoped_principal_creates_a_node(app: &axum::Router) {
     let created = call_tool(
-        &app,
+        app,
         "acme",
         "a",
         15,
@@ -948,9 +1042,12 @@ async fn scoped_principal_can_read_and_write_what_it_owns() {
         json!({ "name": "web3" }),
     )
     .await;
-    assert_eq!(created["name"], "web3");
-    let node = call_tool(&app, "acme", "a", 16, "get_node", json!({ "name": "web3" })).await;
-    assert_eq!(node["name"], "web3");
+    assert_eq!(created["name"], "web3", "the created node is returned");
+    let node = call_tool(app, "acme", "a", 16, "get_node", json!({ "name": "web3" })).await;
+    assert_eq!(
+        node["name"], "web3",
+        "the created node is readable by its owner"
+    );
 }
 
 #[tokio::test]
@@ -1304,8 +1401,12 @@ async fn search_nodes(app: &axum::Router, query: &str) -> Value {
             "pivotal",
         ))
         .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::OK);
+        .expect("the router handles the signed request");
+    assert_eq!(
+        response.status(),
+        StatusCode::OK,
+        "the search route must answer 200"
+    );
     support::response_json(response).await
 }
 
@@ -1418,8 +1519,15 @@ async fn create_update_and_delete_node() {
 async fn create_update_and_delete_environment() {
     let (_state, _org, app) = fixture(mcp_config(&[("acme", "a")])).await;
 
+    assert_create_and_read_environment(&app).await;
+    assert_update_and_rename_environment(&app).await;
+    assert_delete_environment(&app).await;
+}
+
+/// The create tool returns a summary and the get tool the full document.
+async fn assert_create_and_read_environment(app: &axum::Router) {
     let created = call_tool(
-        &app,
+        app,
         "acme",
         "a",
         2,
@@ -1434,15 +1542,18 @@ async fn create_update_and_delete_environment() {
         }),
     )
     .await;
-    assert_eq!(created["name"], "prod");
-    assert!(created["updated_at"].is_string());
+    assert_eq!(created["name"], "prod", "the created environment is named");
+    assert!(
+        created["updated_at"].is_string(),
+        "the summary carries the update time"
+    );
     assert!(
         created["default_attributes"].is_null(),
         "summary leaked the document"
     );
 
     let environment = call_tool(
-        &app,
+        app,
         "acme",
         "a",
         3,
@@ -1450,12 +1561,24 @@ async fn create_update_and_delete_environment() {
         json!({ "name": "prod" }),
     )
     .await;
-    assert_eq!(environment["default_attributes"]["app"]["port"], 80);
-    assert_eq!(environment["override_attributes"]["app"]["port"], 8080);
-    assert_eq!(environment["cookbook_versions"]["apache"], "= 1.0.0");
+    assert_eq!(
+        environment["default_attributes"]["app"]["port"], 80,
+        "the default attributes survive creation"
+    );
+    assert_eq!(
+        environment["override_attributes"]["app"]["port"], 8080,
+        "the override attributes survive creation"
+    );
+    assert_eq!(
+        environment["cookbook_versions"]["apache"], "= 1.0.0",
+        "the cookbook constraints survive creation"
+    );
+}
 
+/// The update tool replaces the document and can rename the environment.
+async fn assert_update_and_rename_environment(app: &axum::Router) {
     let updated = call_tool(
-        &app,
+        app,
         "acme",
         "a",
         4,
@@ -1472,11 +1595,14 @@ async fn create_update_and_delete_environment() {
         }),
     )
     .await;
-    assert_eq!(updated["name"], "prod");
-    assert_eq!(updated["renamed"], false);
+    assert_eq!(updated["name"], "prod", "the update keeps the name");
+    assert_eq!(
+        updated["renamed"], false,
+        "an update without new_name does not rename"
+    );
 
     let environment = call_tool(
-        &app,
+        app,
         "acme",
         "a",
         5,
@@ -1484,11 +1610,17 @@ async fn create_update_and_delete_environment() {
         json!({ "name": "prod" }),
     )
     .await;
-    assert_eq!(environment["description"], "production");
-    assert_eq!(environment["default_attributes"]["app"]["port"], 81);
+    assert_eq!(
+        environment["description"], "production",
+        "the update stores the description"
+    );
+    assert_eq!(
+        environment["default_attributes"]["app"]["port"], 81,
+        "the update replaces the default attributes"
+    );
 
     let renamed = call_tool(
-        &app,
+        app,
         "acme",
         "a",
         6,
@@ -1506,11 +1638,14 @@ async fn create_update_and_delete_environment() {
         }),
     )
     .await;
-    assert_eq!(renamed["name"], "staging");
-    assert_eq!(renamed["renamed"], true);
+    assert_eq!(
+        renamed["name"], "staging",
+        "the update renames the environment"
+    );
+    assert_eq!(renamed["renamed"], true, "the update reports the rename");
 
     let environment = call_tool(
-        &app,
+        app,
         "acme",
         "a",
         7,
@@ -1518,10 +1653,16 @@ async fn create_update_and_delete_environment() {
         json!({ "name": "staging" }),
     )
     .await;
-    assert_eq!(environment["description"], "staging");
+    assert_eq!(
+        environment["description"], "staging",
+        "the renamed environment is readable under its new name"
+    );
+}
 
+/// The delete tool removes the environment but refuses `_default`.
+async fn assert_delete_environment(app: &axum::Router) {
     let deleted = call_tool(
-        &app,
+        app,
         "acme",
         "a",
         8,
@@ -1529,10 +1670,14 @@ async fn create_update_and_delete_environment() {
         json!({ "name": "staging" }),
     )
     .await;
-    assert_eq!(deleted, json!({ "name": "staging", "deleted": true }));
+    assert_eq!(
+        deleted,
+        json!({ "name": "staging", "deleted": true }),
+        "the delete tool reports the removal"
+    );
 
     let default = call_tool_raw(
-        &app,
+        app,
         "acme",
         "a",
         9,
@@ -1540,8 +1685,14 @@ async fn create_update_and_delete_environment() {
         json!({ "name": "_default" }),
     )
     .await;
-    assert_eq!(default["result"]["isError"], json!(true));
-    let message = default["result"]["content"][0]["text"].as_str().unwrap();
+    assert_eq!(
+        default["result"]["isError"],
+        json!(true),
+        "deleting _default is an error"
+    );
+    let message = default["result"]["content"][0]["text"]
+        .as_str()
+        .expect("the error result carries a text part");
     assert!(message.contains("_default"), "{message}");
 }
 
@@ -1684,7 +1835,7 @@ async fn oversized_get_run_is_an_error_not_truncated() {
     );
 }
 
-fn upload_args(name: &str, version: &str, files: Value) -> Value {
+fn upload_args(name: &str, version: &str, files: &Value) -> Value {
     json!({
         "name": name,
         "version": version,
@@ -1712,7 +1863,7 @@ async fn upload_cookbook_version_with_inline_files() {
         upload_args(
             "nginx",
             "1.2.0",
-            json!([
+            &json!([
                 inline_file("recipes/default.rb", "Y29va2Jvb2sgY29udGVudHM="),
                 {
                     "path": "templates/default/nginx.conf.erb",
@@ -1791,7 +1942,7 @@ async fn upload_accepts_an_existing_checksum() {
         upload_args(
             "nginx",
             "1.0.0",
-            json!([{ "path": "recipes/default.rb", "checksum": checksum }]),
+            &json!([{ "path": "recipes/default.rb", "checksum": checksum }]),
         ),
     )
     .await;
@@ -1831,7 +1982,7 @@ async fn upload_rejects_invalid_and_unknown_checksums() {
         upload_args(
             "nginx",
             "1.0.0",
-            json!([{ "path": "recipes/default.rb", "checksum": "NOTHEX" }]),
+            &json!([{ "path": "recipes/default.rb", "checksum": "NOTHEX" }]),
         ),
     )
     .await;
@@ -1851,7 +2002,7 @@ async fn upload_rejects_invalid_and_unknown_checksums() {
         upload_args(
             "nginx",
             "1.0.0",
-            json!([{
+            &json!([{
                 "path": "recipes/default.rb",
                 "checksum": "0123456789abcdef0123456789abcdef"
             }]),
@@ -1879,7 +2030,7 @@ async fn upload_rejects_missing_base64_and_oversized_payloads() {
         upload_args(
             "nginx",
             "1.0.0",
-            json!([inline_file("recipes/default.rb", "!!!")]),
+            &json!([inline_file("recipes/default.rb", "!!!")]),
         ),
     )
     .await;
@@ -1896,7 +2047,7 @@ async fn upload_rejects_missing_base64_and_oversized_payloads() {
         "a",
         3,
         "upload_cookbook_version",
-        upload_args("nginx", "1.0.0", json!([{ "path": "recipes/default.rb" }])),
+        upload_args("nginx", "1.0.0", &json!([{ "path": "recipes/default.rb" }])),
     )
     .await;
     assert_eq!(missing["result"]["isError"], json!(true), "{missing}");
@@ -1919,7 +2070,7 @@ async fn upload_rejects_missing_base64_and_oversized_payloads() {
         upload_args(
             "nginx",
             "1.0.0",
-            json!([
+            &json!([
                 inline_file("recipes/default.rb", forty_bytes),
                 inline_file("recipes/other.rb", forty_bytes)
             ]),
@@ -1939,7 +2090,7 @@ async fn upload_rejects_missing_base64_and_oversized_payloads() {
         "a",
         5,
         "upload_cookbook_version",
-        upload_args("nginx", "1.0.0", Value::Array(too_many)),
+        upload_args("nginx", "1.0.0", &Value::Array(too_many)),
     )
     .await;
     assert_eq!(rejected["result"]["isError"], json!(true), "{rejected}");
@@ -1955,7 +2106,7 @@ async fn upload_honors_frozen_and_force() {
         "Y29va2Jvb2sgY29udGVudHM="
     )]);
 
-    let mut args = upload_args("nginx", "1.0.0", files.clone());
+    let mut args = upload_args("nginx", "1.0.0", &files);
     args["frozen"] = json!(true);
     let created = call_tool(&app, "acme", "a", 2, "upload_cookbook_version", args).await;
     assert_eq!(created["frozen"], true);
@@ -1966,7 +2117,7 @@ async fn upload_honors_frozen_and_force() {
         "a",
         3,
         "upload_cookbook_version",
-        upload_args("nginx", "1.0.0", files.clone()),
+        upload_args("nginx", "1.0.0", &files),
     )
     .await;
     assert_eq!(denied["result"]["isError"], json!(true), "{denied}");
@@ -1974,7 +2125,7 @@ async fn upload_honors_frozen_and_force() {
     assert!(message.contains("frozen"), "{message}");
     assert!(message.contains("force"), "{message}");
 
-    let mut forced_args = upload_args("nginx", "1.0.0", files);
+    let mut forced_args = upload_args("nginx", "1.0.0", &files);
     forced_args["force"] = json!(true);
     let forced = call_tool(&app, "acme", "a", 4, "upload_cookbook_version", forced_args).await;
     assert_eq!(forced["frozen"], true);
@@ -1994,7 +2145,7 @@ async fn delete_cookbook_version_reports_the_resolved_version() {
             upload_args(
                 "nginx",
                 version,
-                json!([inline_file(
+                &json!([inline_file(
                     "recipes/default.rb",
                     "Y29va2Jvb2sgY29udGVudHM="
                 )]),
@@ -2068,7 +2219,7 @@ async fn delete_cookbook_version_removes_the_version() {
         upload_args(
             "nginx",
             "1.0.0",
-            json!([inline_file(
+            &json!([inline_file(
                 "recipes/default.rb",
                 "Y29va2Jvb2sgY29udGVudHM="
             )]),
@@ -2108,7 +2259,10 @@ struct LogCapture(Arc<Mutex<Vec<u8>>>);
 
 impl Write for LogCapture {
     fn write(&mut self, buffer: &[u8]) -> std::io::Result<usize> {
-        self.0.lock().unwrap().extend_from_slice(buffer);
+        self.0
+            .lock()
+            .expect("the log capture mutex is not poisoned")
+            .extend_from_slice(buffer);
         Ok(buffer.len())
     }
 
@@ -2262,7 +2416,7 @@ async fn allow_create(state: &AppState, org: &Org, container: &str) {
         .store
         .find_acl_target(&org.id, "containers", container)
         .await
-        .unwrap()
+        .expect("the container ACL target lookup runs")
         .unwrap_or_else(|| panic!("missing container {container}"));
     state
         .sqlite()
@@ -2273,7 +2427,7 @@ async fn allow_create(state: &AppState, org: &Org, container: &str) {
             &[],
             &[],
         )
-        .unwrap();
+        .expect("granting the principal create on the container succeeds");
 }
 
 #[tokio::test]
@@ -2370,7 +2524,7 @@ async fn upload_cookbook_version_over_a_quota_answers_is_error() {
         upload_args(
             "apache",
             "1.0.0",
-            json!([inline_file(
+            &json!([inline_file(
                 "recipes/default.rb",
                 "Y29va2Jvb2sgY29udGVudHM="
             )]),
@@ -2386,7 +2540,7 @@ async fn upload_cookbook_version_over_a_quota_answers_is_error() {
         upload_args(
             "apache",
             "2.0.0",
-            json!([inline_file("recipes/default.rb", "c2Vjb25kIGNvb2tib29r")]),
+            &json!([inline_file("recipes/default.rb", "c2Vjb25kIGNvb2tib29r")]),
         ),
     )
     .await;

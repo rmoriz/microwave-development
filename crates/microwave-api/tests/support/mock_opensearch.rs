@@ -1,4 +1,4 @@
-//! Minimal in-process OpenSearch stub for integration tests.
+//! Minimal in-process `OpenSearch` stub for integration tests.
 
 use axum::extract::{Request, State};
 use axum::http::StatusCode;
@@ -8,7 +8,7 @@ use serde_json::{json, Value};
 use std::sync::{Arc, Mutex};
 
 #[derive(Clone, Debug)]
-pub struct CapturedRequest {
+pub(crate) struct CapturedRequest {
     pub method: String,
     pub uri: String,
     pub body: String,
@@ -20,7 +20,7 @@ struct MockState {
     hits: Arc<Mutex<Vec<String>>>,
 }
 
-pub struct MockOpenSearch {
+pub(crate) struct MockOpenSearch {
     pub base_url: String,
     requests: Arc<Mutex<Vec<CapturedRequest>>>,
     hits: Arc<Mutex<Vec<String>>>,
@@ -28,16 +28,19 @@ pub struct MockOpenSearch {
 
 impl MockOpenSearch {
     /// Sets the IDs returned by subsequent `_search` requests.
-    pub fn set_hits(&self, ids: &[String]) {
-        *self.hits.lock().unwrap() = ids.to_vec();
+    pub(crate) fn set_hits(&self, ids: &[String]) {
+        *self.hits.lock().expect("mock opensearch hits mutex") = ids.to_vec();
     }
 
-    pub fn requests(&self) -> Vec<CapturedRequest> {
-        self.requests.lock().unwrap().clone()
+    pub(crate) fn requests(&self) -> Vec<CapturedRequest> {
+        self.requests
+            .lock()
+            .expect("mock opensearch request mutex")
+            .clone()
     }
 
     /// Returns the bodies of all `_bulk` requests seen so far.
-    pub fn bulk_bodies(&self) -> Vec<String> {
+    pub(crate) fn bulk_bodies(&self) -> Vec<String> {
         self.requests()
             .into_iter()
             .filter(|request| request.uri == "/_bulk")
@@ -46,18 +49,22 @@ impl MockOpenSearch {
     }
 }
 
-pub async fn start() -> MockOpenSearch {
+pub(crate) async fn start() -> MockOpenSearch {
     let requests = Arc::new(Mutex::new(Vec::new()));
     let hits = Arc::new(Mutex::new(Vec::new()));
     let state = MockState {
-        requests: requests.clone(),
-        hits: hits.clone(),
+        requests: Arc::clone(&requests),
+        hits: Arc::clone(&hits),
     };
     let app = Router::new().fallback(handler).with_state(state);
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("bind mock opensearch listener");
+    let address = listener.local_addr().expect("read mock listener address");
     tokio::spawn(async move {
-        axum::serve(listener, app).await.unwrap();
+        axum::serve(listener, app)
+            .await
+            .expect("serve mock opensearch");
     });
 
     MockOpenSearch {
@@ -72,12 +79,16 @@ async fn handler(State(state): State<MockState>, request: Request) -> Response {
     let uri = request.uri().to_string();
     let body = axum::body::to_bytes(request.into_body(), usize::MAX)
         .await
-        .unwrap();
-    state.requests.lock().unwrap().push(CapturedRequest {
-        method: method.clone(),
-        uri: uri.clone(),
-        body: String::from_utf8_lossy(&body).to_string(),
-    });
+        .expect("read mock request body");
+    state
+        .requests
+        .lock()
+        .expect("mock opensearch request mutex")
+        .push(CapturedRequest {
+            method: method.clone(),
+            uri: uri.clone(),
+            body: String::from_utf8_lossy(&body).to_string(),
+        });
 
     if method == "HEAD" && uri == "/chef" {
         return StatusCode::NOT_FOUND.into_response();
@@ -88,7 +99,11 @@ async fn handler(State(state): State<MockState>, request: Request) -> Response {
     }
 
     if uri.ends_with("/_search") {
-        let hits = state.hits.lock().unwrap().clone();
+        let hits = state
+            .hits
+            .lock()
+            .expect("mock opensearch hits mutex")
+            .clone();
         let hits: Vec<Value> = hits.iter().map(|id| json!({ "_id": id })).collect();
         return axum::Json(json!({
             "hits": {

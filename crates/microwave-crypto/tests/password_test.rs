@@ -1,3 +1,4 @@
+//! Password hashing, verification and upgrade detection for every stored format.
 use microwave_crypto::{hash_password, needs_upgrade, verify_password, PasswordHash};
 
 #[test]

@@ -1,3 +1,6 @@
+//! Cookbook version updates and their interaction with the frozen flag.
+
+use microwave_store::Frozen;
 use microwave_store::SqliteStore;
 
 #[test]
@@ -15,7 +18,7 @@ fn updating_a_version_does_not_clear_a_concurrent_freeze() {
             "1.0.0",
             manifest,
             &[],
-            false,
+            Frozen::No,
             &org.authz_id,
         )
         .unwrap();
@@ -28,7 +31,7 @@ fn updating_a_version_does_not_clear_a_concurrent_freeze() {
             "1.0.0",
             manifest,
             &[],
-            true,
+            Frozen::Yes,
             &org.authz_id,
         )
         .unwrap();
@@ -40,7 +43,7 @@ fn updating_a_version_does_not_clear_a_concurrent_freeze() {
             "1.0.0",
             manifest,
             &[],
-            false,
+            Frozen::No,
             &org.authz_id,
         )
         .unwrap();

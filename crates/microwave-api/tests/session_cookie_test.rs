@@ -1,3 +1,5 @@
+//! Session cookies carry `Secure` under TLS and stay usable over plain HTTP.
+
 mod support;
 
 use axum::http::StatusCode;
@@ -11,11 +13,15 @@ async fn signin_cookie(config: microwave_config::Config) -> String {
                 .method("GET")
                 .uri("/id/signin")
                 .body(axum::body::Body::empty())
-                .unwrap(),
+                .expect("the request builder accepts the URI"),
         )
         .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::OK);
+        .expect("the router handles the signin request");
+    assert_eq!(
+        response.status(),
+        StatusCode::OK,
+        "the signin page must answer 200"
+    );
     response
         .headers()
         .get(axum::http::header::SET_COOKIE)

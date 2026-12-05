@@ -15,6 +15,7 @@ use async_trait::async_trait;
 use microwave_config::SearchConfig;
 use serde::Deserialize;
 use serde_json::{json, Value};
+use std::fmt::Write as _;
 use std::time::Duration;
 
 /// Index name used by the upstream Chef server.
@@ -31,11 +32,17 @@ const DEFAULT_TIMEOUT_MS: u64 = 30_000;
 /// health endpoint.
 const HEALTH_CHECK_TIMEOUT_MS: u64 = 1_500;
 
-/// Remote provider flavour. Elasticsearch 7+ shares the OpenSearch request
+/// Remote provider flavour. Elasticsearch 7+ shares the `OpenSearch` request
 /// shape used here; the distinction is kept for `/_status` and future tuning.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "the supported search providers are a closed set parsed from the cluster response"
+)]
 pub enum SearchProvider {
+    /// An `OpenSearch` cluster.
     OpenSearch,
+    /// An Elasticsearch 7+ cluster.
     Elasticsearch,
 }
 
@@ -48,7 +55,8 @@ impl SearchProvider {
     }
 }
 
-/// HTTP backend for OpenSearch and modern Elasticsearch clusters.
+/// HTTP backend for `OpenSearch` and modern Elasticsearch clusters.
+#[derive(Debug)]
 pub struct OpenSearchBackend {
     client: reqwest::Client,
     base_url: String,
@@ -58,6 +66,11 @@ pub struct OpenSearchBackend {
 
 impl OpenSearchBackend {
     /// Builds a backend from the `[search]` configuration section.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SearchError::Configuration`] when `search.url` is missing or
+    /// empty, or when `search.timeout_ms` is zero.
     pub fn from_config(
         provider: SearchProvider,
         config: &SearchConfig,
@@ -91,6 +104,11 @@ impl OpenSearchBackend {
     }
 
     /// Builds a backend pointed at an explicit URL. Primarily useful in tests.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SearchError::Configuration`] when the HTTP client cannot be
+    /// built.
     pub fn new(provider: SearchProvider, base_url: impl Into<String>) -> Result<Self, SearchError> {
         let client = client_with_timeout(DEFAULT_TIMEOUT_MS)?;
         Ok(Self {
@@ -107,7 +125,7 @@ impl OpenSearchBackend {
 
     /// Create the `chef` index with the upstream mapping once per backend.
     ///
-    /// Without the mapping OpenSearch dynamically types `X_CHEF_id_CHEF_X` as
+    /// Without the mapping `OpenSearch` dynamically types `X_CHEF_id_CHEF_X` as
     /// text, which makes the required sort fail, and uses the standard analyzer
     /// instead of the whitespace analyzer Chef queries expect.
     async fn ensure_index(&self) -> Result<(), SearchError> {
@@ -147,12 +165,12 @@ impl OpenSearchBackend {
                 "could not create the chef index: {body}"
             )));
         }
-        self.check_status(&url, status)?;
+        Self::check_status(&url, status)?;
         *ready = true;
         Ok(())
     }
 
-    fn filter_query(&self, request: &SearchRequest) -> String {
+    fn filter_query(request: &SearchRequest) -> String {
         format!(
             "+X_CHEF_database_CHEF_X:chef_{} {}",
             request.org_id,
@@ -160,7 +178,7 @@ impl OpenSearchBackend {
         )
     }
 
-    fn search_body(&self, request: &SearchRequest) -> Value {
+    fn search_body(request: &SearchRequest) -> Value {
         json!({
             "stored_fields": ["_id"],
             "from": request.start,
@@ -173,14 +191,14 @@ impl OpenSearchBackend {
                         "query_string": { "query": request.query.to_upstream_query() }
                     }],
                     "filter": [{
-                        "query_string": { "query": self.filter_query(request) }
+                        "query_string": { "query": Self::filter_query(request) }
                     }]
                 }
             }
         })
     }
 
-    fn index_body(&self, document: &SearchDocument) -> Result<String, SearchError> {
+    fn index_body(document: &SearchDocument) -> Result<String, SearchError> {
         let mut source = serde_json::Map::new();
         source.insert("content".into(), json!(document.content));
         source.insert("X_CHEF_id_CHEF_X".into(), json!(document.id));
@@ -213,7 +231,7 @@ impl OpenSearchBackend {
         Ok(format!("{}\n", serialize(&action)?))
     }
 
-    async fn bulk(&self, body: String, allow_not_found: bool) -> Result<usize, SearchError> {
+    async fn bulk(&self, body: String, not_found: NotFound) -> Result<usize, SearchError> {
         self.ensure_index().await?;
         let url = self.url("/_bulk");
         let response = self
@@ -223,14 +241,14 @@ impl OpenSearchBackend {
             .body(body)
             .send()
             .await?;
-        self.check_status(&url, response.status().as_u16())?;
+        Self::check_status(&url, response.status().as_u16())?;
         let response: BulkResponse = response.json().await.map_err(|error| {
             SearchError::Response(format!("could not decode bulk response: {error}"))
         })?;
-        bulk_acknowledged(response, allow_not_found)
+        bulk_acknowledged(&response, not_found)
     }
 
-    fn check_status(&self, url: &str, status: u16) -> Result<(), SearchError> {
+    fn check_status(url: &str, status: u16) -> Result<(), SearchError> {
         if status == 400 {
             Err(SearchError::BadRequest)
         } else if !(200..300).contains(&status) {
@@ -278,7 +296,7 @@ fn serialize(value: &Value) -> Result<String, SearchError> {
 
 #[derive(Debug, Deserialize)]
 struct BulkResponse {
-    /// OpenSearch sets this when any item failed.
+    /// `OpenSearch` sets this when any item failed.
     #[serde(default)]
     errors: bool,
     #[serde(default)]
@@ -364,10 +382,17 @@ fn is_index_not_found(body: &str) -> bool {
 /// write instead of silently reporting success. Only items with a 2xx status
 /// and no error are counted.
 ///
-/// `allow_not_found` is used for deletes: a missing document returns an item
-/// status of 404 and should not produce a warning. Index writes pass `false`,
-/// so a 404 there is still a failure.
-fn bulk_acknowledged(response: BulkResponse, allow_not_found: bool) -> Result<usize, SearchError> {
+/// Deletes tolerate a missing document, because an item status of 404 there is an
+/// expected no-op; index writes do not.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum NotFound {
+    /// A 404 item status counts as a successful no-op.
+    Ignored,
+    /// A 404 item status is a failure.
+    Rejected,
+}
+
+fn bulk_acknowledged(response: &BulkResponse, not_found: NotFound) -> Result<usize, SearchError> {
     let mut acknowledged = 0;
     let mut failures = Vec::new();
 
@@ -384,7 +409,7 @@ fn bulk_acknowledged(response: BulkResponse, allow_not_found: bool) -> Result<us
                 id.map(|id| format!(" ({id})")).unwrap_or_default(),
                 bulk_error_summary(error)
             ));
-        } else if allow_not_found && status == Some(404) {
+        } else if not_found == NotFound::Ignored && status == Some(404) {
             // Deleting an already-missing document is an expected no-op.
         } else if !status.is_some_and(|status| (200..300).contains(&status)) {
             failures.push(format!(
@@ -420,16 +445,18 @@ fn bulk_error_summary(error: &Value) -> String {
     }
 }
 
+/// How many failed bulk items are quoted in one error message.
+const MAX_FAILURE_DETAILS: usize = 3;
+
 fn failure_detail(mut failures: Vec<String>) -> String {
     if failures.is_empty() {
         return "the response reported errors=true without item details".to_string();
     }
-    const MAX_DETAILS: usize = 3;
-    let remaining = failures.len().saturating_sub(MAX_DETAILS);
-    failures.truncate(MAX_DETAILS);
+    let remaining = failures.len().saturating_sub(MAX_FAILURE_DETAILS);
+    failures.truncate(MAX_FAILURE_DETAILS);
     let mut detail = failures.join("; ");
     if remaining > 0 {
-        detail.push_str(&format!("; and {remaining} more"));
+        let _ = write!(detail, "; and {remaining} more");
     }
     detail
 }
@@ -455,8 +482,7 @@ enum TotalHits {
 impl TotalHits {
     fn value(&self) -> usize {
         match self {
-            Self::Exact(value) => *value,
-            Self::Object { value } => *value,
+            Self::Exact(value) | Self::Object { value } => *value,
         }
     }
 }
@@ -481,7 +507,7 @@ impl super::backend::SearchBackend for OpenSearchBackend {
             .timeout(Duration::from_millis(HEALTH_CHECK_TIMEOUT_MS))
             .send()
             .await?;
-        self.check_status(&url, response.status().as_u16())?;
+        Self::check_status(&url, response.status().as_u16())?;
 
         // A red cluster still answers with HTTP 200 by default. Yellow is
         // expected on a single-node cluster while replicas are unassigned, but
@@ -509,7 +535,7 @@ impl super::backend::SearchBackend for OpenSearchBackend {
         let response = self
             .client
             .get(&url)
-            .json(&self.search_body(request))
+            .json(&Self::search_body(request))
             .send()
             .await?;
         let status = response.status().as_u16();
@@ -524,7 +550,7 @@ impl super::backend::SearchBackend for OpenSearchBackend {
             }
             return Err(SearchError::backend(status, &url));
         }
-        self.check_status(&url, status)?;
+        Self::check_status(&url, status)?;
 
         let response: SearchResponse = response.json().await.map_err(|error| {
             SearchError::Response(format!("could not decode search response: {error}"))
@@ -537,7 +563,9 @@ impl super::backend::SearchBackend for OpenSearchBackend {
     }
 
     async fn index(&self, document: &SearchDocument) -> Result<IndexOutcome, SearchError> {
-        let acknowledged = self.bulk(self.index_body(document)?, false).await?;
+        let acknowledged = self
+            .bulk(Self::index_body(document)?, NotFound::Rejected)
+            .await?;
         if acknowledged == 0 {
             return Err(SearchError::Response(
                 "bulk response acknowledged no documents".to_string(),
@@ -551,10 +579,10 @@ impl super::backend::SearchBackend for OpenSearchBackend {
         for chunk in documents.chunks(BULK_CHUNK_SIZE) {
             let mut body = String::new();
             for document in chunk {
-                body.push_str(&self.index_body(document)?);
+                body.push_str(&Self::index_body(document)?);
             }
 
-            let chunk_acknowledged = self.bulk(body, false).await?;
+            let chunk_acknowledged = self.bulk(body, NotFound::Rejected).await?;
             if chunk_acknowledged != chunk.len() {
                 return Err(SearchError::Response(format!(
                     "bulk request acknowledged {chunk_acknowledged} of {} documents",
@@ -576,11 +604,13 @@ impl super::backend::SearchBackend for OpenSearchBackend {
             // organization on a fresh cluster.
             return Ok(());
         }
-        self.check_status(&url, status)
+        Self::check_status(&url, status)
     }
 
     async fn delete(&self, _org_id: &str, id: &str) -> Result<(), SearchError> {
-        self.bulk(Self::delete_body(id)?, true).await.map(|_| ())
+        self.bulk(Self::delete_body(id)?, NotFound::Ignored)
+            .await
+            .map(|_| ())
     }
 
     async fn delete_index(&self, org_id: &str) -> Result<(), SearchError> {
@@ -603,7 +633,7 @@ impl super::backend::SearchBackend for OpenSearchBackend {
             }
             return Err(SearchError::backend(status, &url));
         }
-        self.check_status(&url, status)?;
+        Self::check_status(&url, status)?;
         let response: DeleteByQueryResponse = response.json().await.map_err(|error| {
             SearchError::Response(format!(
                 "could not decode delete-by-query response: {error}"
@@ -682,7 +712,7 @@ mod tests {
         let requests = Arc::new(Mutex::new(Vec::new()));
         let state = MockState {
             responder: Arc::new(responder),
-            requests: requests.clone(),
+            requests: Arc::clone(&requests),
         };
         let app = Router::new().fallback(handler).with_state(state);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -696,7 +726,7 @@ mod tests {
         }
     }
 
-    /// Builds an OpenSearch bulk response by echoing the ids in an NDJSON
+    /// Builds an `OpenSearch` bulk response by echoing the ids in an NDJSON
     /// action/source request. `fail_id` marks one item as rejected.
     fn bulk_response(body: &str, fail_id: Option<&str>) -> Value {
         let mut errors = false;
@@ -992,7 +1022,7 @@ mod tests {
         })
         .await;
         let backend = OpenSearchBackend::new(SearchProvider::OpenSearch, &mock.base_url).unwrap();
-        let documents: Vec<SearchDocument> = (0..BULK_CHUNK_SIZE * 2 + 1)
+        let documents: Vec<SearchDocument> = (0..=(BULK_CHUNK_SIZE * 2))
             .map(|index| document_with_id(&format!("node-{index}")))
             .collect();
 

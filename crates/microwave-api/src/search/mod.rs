@@ -28,11 +28,15 @@ pub use backend::{
 };
 pub use opensearch::{OpenSearchBackend, SearchProvider};
 pub use query::Query as SearchQuery;
-pub use reindex::{reindex, ReindexReport};
+pub use reindex::{reindex, Purge, ReindexReport};
 pub use timed::TimedSearch;
+
+/// Backend page size used while walking the index in strict ACL mode.
+const SCAN_PAGE: usize = 1000;
 
 const BUILTIN_INDEXES: [&str; 4] = ["client", "environment", "node", "role"];
 
+/// Build the router for the organization search endpoints.
 pub fn routes() -> Router<AppState> {
     Router::new()
         .route("/organizations/{organization}/search", get(list_indexes))
@@ -124,7 +128,7 @@ async fn partial_search(
     body: Result<Json<Value>, JsonRejection>,
 ) -> Result<Json<Value>, ApiError> {
     let org = organization(&auth)?;
-    let paths = parse_partial_paths(body.map_err(json_rejection)?)?;
+    let paths = parse_partial_paths(&body.map_err(|rejection| json_rejection(&rejection))?)?;
     let hits = execute_search(&state, &auth, org, &index, &params).await?;
 
     let entries = hydrate(&state, org, &index, &hits.ids).await?;
@@ -190,16 +194,15 @@ async fn execute_search(
     let start = parse_non_negative("start", params.start.as_deref(), 0)?;
     let rows = parse_non_negative("rows", params.rows.as_deref(), 1000)?;
 
-    let request = BackendSearchRequest {
-        org_id: org.id.clone(),
-        kind: kind.clone(),
-        query,
-        start,
-        rows,
-        actor_authz_id: None,
-    };
-
     if !state.config.search.strict_result_acls || is_superuser(auth) {
+        let request = BackendSearchRequest {
+            org_id: org.id.clone(),
+            kind,
+            query,
+            start,
+            rows,
+            actor_authz_id: None,
+        };
         let hits = state
             .search
             .search(&request)
@@ -212,16 +215,27 @@ async fn execute_search(
         });
     }
 
-    // Strict mode must filter before pagination. Ask the backend for pages of
-    // ids, drop unreadable ones, and only then apply start/rows. The reported
-    // total stays the upstream pre-filter count.
-    const SCAN_PAGE: usize = 1000;
+    strict_search(state, auth, org, &kind, query, start, rows).await
+}
+
+/// Strict mode must filter before pagination. Ask the backend for pages of
+/// ids, drop unreadable ones, and only then apply start/rows. The reported
+/// total stays the upstream pre-filter count.
+async fn strict_search(
+    state: &AppState,
+    auth: &AuthContext,
+    org: &Org,
+    kind: &IndexKind,
+    query: SearchQuery,
+    start: usize,
+    rows: usize,
+) -> Result<ExecutedSearch, ApiError> {
     let first = state
         .search
         .search(&BackendSearchRequest {
             org_id: org.id.clone(),
             kind: kind.clone(),
-            query: request.query.clone(),
+            query: query.clone(),
             start: 0,
             rows: if rows == 0 { 0 } else { SCAN_PAGE },
             actor_authz_id: None,
@@ -246,7 +260,7 @@ async fn execute_search(
         // Only the current page's ids are needed for the ACL mapping. Loading
         // the whole index here would make strict mode O(index size) per page.
         let page_entries =
-            index::load_entries_by_ids(state.store.as_ref(), &org.id, &kind, &page.ids).await?;
+            index::load_entries_by_ids(state.store.as_ref(), &org.id, kind, &page.ids).await?;
         let authz_by_id: HashMap<&str, &str> = page_entries
             .iter()
             .map(|entry| (entry.id.as_str(), entry.authz_id.as_str()))
@@ -283,7 +297,7 @@ async fn execute_search(
             .search(&BackendSearchRequest {
                 org_id: org.id.clone(),
                 kind: kind.clone(),
-                query: request.query.clone(),
+                query: query.clone(),
                 start: scan_start,
                 rows: SCAN_PAGE,
                 actor_authz_id: None,
@@ -360,7 +374,7 @@ fn parse_non_negative(name: &str, raw: Option<&str>, default: usize) -> Result<u
     })
 }
 
-fn parse_partial_paths(body: Json<Value>) -> Result<Vec<(String, Vec<String>)>, ApiError> {
+fn parse_partial_paths(body: &Json<Value>) -> Result<Vec<(String, Vec<String>)>, ApiError> {
     let object = body
         .0
         .as_object()
@@ -388,6 +402,6 @@ fn parse_partial_paths(body: Json<Value>) -> Result<Vec<(String, Vec<String>)>, 
     Ok(paths)
 }
 
-fn json_rejection(rejection: JsonRejection) -> ApiError {
+fn json_rejection(rejection: &JsonRejection) -> ApiError {
     ApiError::bad_request(rejection.body_text())
 }

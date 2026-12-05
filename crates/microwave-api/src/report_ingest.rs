@@ -41,29 +41,33 @@ pub(crate) fn prepare_node_run(body: &[u8]) -> Result<Option<PreparedNodeRun>, A
 
     let resources = object.get("resources").and_then(Value::as_array);
     let resource_count = integer(object.get("total_resource_count"))
-        .or_else(|| resources.map(|items| items.len() as i64))
+        .or_else(|| resources.map(|items| count(items.len())))
         .unwrap_or(0)
         .max(0);
     let updated_resource_count = integer(object.get("updated_resource_count"))
         .or_else(|| {
             resources.map(|items| {
-                items
-                    .iter()
-                    .filter(|item| item.get("status").and_then(Value::as_str) == Some("updated"))
-                    .count() as i64
+                count(
+                    items
+                        .iter()
+                        .filter(|item| {
+                            item.get("status").and_then(Value::as_str) == Some("updated")
+                        })
+                        .count(),
+                )
             })
         })
         .unwrap_or(0)
         .max(0);
-    let error_count = (object.get("error").is_some_and(has_error) as i64)
-        + resources
-            .map(|items| {
+    let error_count = i64::from(object.get("error").is_some_and(has_error))
+        + resources.map_or(0, |items| {
+            count(
                 items
                     .iter()
                     .filter(|item| item.get("error").is_some_and(has_error))
-                    .count() as i64
-            })
-            .unwrap_or(0);
+                    .count(),
+            )
+        });
 
     let report = std::str::from_utf8(body)
         .map_err(|_| ApiError::bad_request("Invalid JSON"))?
@@ -86,6 +90,11 @@ pub(crate) fn prepare_node_run(body: &[u8]) -> Result<Option<PreparedNodeRun>, A
 ///
 /// Chef's data collector always emits the top-level `error` key and sends an
 /// empty object for a successful run, so presence alone is not a failure.
+/// A `usize` count as the `i64` the report columns use.
+fn count(value: usize) -> i64 {
+    i64::try_from(value).unwrap_or(i64::MAX)
+}
+
 fn has_error(value: &Value) -> bool {
     match value {
         Value::Null => false,

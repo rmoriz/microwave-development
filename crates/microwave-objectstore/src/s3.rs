@@ -1,6 +1,6 @@
-//! S3-compatible object store using AWS SigV4 signing.
+//! S3-compatible object store using AWS `SigV4` signing.
 //!
-//! Supports AWS S3, Garage, and MinIO. Requests made by the server are signed
+//! Supports AWS S3, Garage, and `MinIO`. Requests made by the server are signed
 //! with the `Authorization` header; URLs handed to clients are presigned with
 //! query-string parameters.
 
@@ -27,9 +27,13 @@ const HEALTH_CHECK_TIMEOUT: Duration = Duration::from_millis(1_500);
 pub struct S3Config {
     /// Base endpoint, for example `http://garage:3900` or `https://s3.amazonaws.com`.
     pub endpoint: String,
+    /// Bucket that holds every object of this store.
     pub bucket: String,
+    /// `SigV4` region; Garage ignores it but still requires a value.
     pub region: String,
+    /// Access key id sent in the `Authorization` header.
     pub access_key: String,
+    /// Secret key used to derive the `SigV4` signing key. Never logged.
     pub secret_key: String,
     /// Use `{endpoint}/{bucket}/{key}` instead of `{bucket}.{endpoint}/{key}`.
     pub path_style: bool,
@@ -38,6 +42,10 @@ pub struct S3Config {
 }
 
 impl S3Config {
+    /// Build a path-style configuration with the default presign lifetime.
+    ///
+    /// The values are stored as given; [`S3ObjectStore::new`] trims whitespace
+    /// and rejects blank fields.
     pub fn new(
         endpoint: impl Into<String>,
         bucket: impl Into<String>,
@@ -64,17 +72,40 @@ pub struct S3ObjectStore {
     agent: ureq::Agent,
 }
 
+impl std::fmt::Debug for S3ObjectStore {
+    /// Names the endpoint and bucket but never the credentials.
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("S3ObjectStore")
+            .field("endpoint", &self.config.endpoint)
+            .field("bucket", &self.config.bucket)
+            .field("region", &self.config.region)
+            .field("path_style", &self.config.path_style)
+            .finish_non_exhaustive()
+    }
+}
+
 /// One object returned by [`S3ObjectStore::list`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ObjectEntry {
     /// Full object key, for example `organization-acme/checksum-<md5>`.
     pub key: String,
+    /// Object size in bytes as reported by the listing.
     pub size: u64,
-    /// Quoted S3 ETag, when the service reports one.
+    /// Quoted S3 `ETag`, when the service reports one.
     pub etag: Option<String>,
 }
 
 impl S3ObjectStore {
+    /// Validate `config` and build the shared HTTP agent.
+    ///
+    /// The agent trusts the platform certificate store, so a private CA
+    /// installed after boot verifies the hop.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ObjectStoreError::InvalidConfig`] naming the first blank field
+    /// of `endpoint`, `bucket`, `region`, `access_key` or `secret_key`.
     pub fn new(config: S3Config) -> Result<Self, ObjectStoreError> {
         if config.endpoint.trim().is_empty() {
             return Err(ObjectStoreError::InvalidConfig(
@@ -114,6 +145,7 @@ impl S3ObjectStore {
         Ok(Self { config, agent })
     }
 
+    /// The validated connection settings this store was built from.
     pub fn config(&self) -> &S3Config {
         &self.config
     }
@@ -240,8 +272,8 @@ impl S3ObjectStore {
             Some(index) => (&rest[..index], &rest[index..]),
             None => (rest, ""),
         };
-        let encoded_key = uri_encode(key, false);
-        let encoded_bucket = uri_encode(&self.config.bucket, true);
+        let encoded_key = uri_encode(key, Slash::Keep);
+        let encoded_bucket = uri_encode(&self.config.bucket, Slash::Encode);
 
         if self.config.path_style {
             let canonical_uri = format!("{base_path}/{encoded_bucket}/{encoded_key}");
@@ -268,7 +300,7 @@ impl S3ObjectStore {
             Some(index) => (&rest[..index], &rest[index..]),
             None => (rest, ""),
         };
-        let encoded_bucket = uri_encode(&self.config.bucket, true);
+        let encoded_bucket = uri_encode(&self.config.bucket, Slash::Encode);
 
         if self.config.path_style {
             let canonical_uri = format!("{base_path}/{encoded_bucket}");
@@ -338,7 +370,7 @@ impl S3ObjectStore {
         Ok(response)
     }
 
-    /// List the objects belonging to `organization_id` using ListObjectsV2.
+    /// List the objects belonging to `organization_id` using `ListObjectsV2`.
     ///
     /// Results are paginated through `NextContinuationToken` until the service
     /// reports that the listing is complete.
@@ -349,11 +381,21 @@ impl S3ObjectStore {
     /// multipart would require a streaming/chunked trait and a caller that can
     /// supply parts; the single-request path remains correct for the 250 MiB
     /// cap and is documented as the current gap.
+    ///
+    /// # Errors
+    ///
+    /// Returns the backend's listing error: a transport failure, a non-success
+    /// status, or a response body that cannot be read.
     pub fn list(&self, organization_id: &str) -> Result<Vec<ObjectEntry>, ObjectStoreError> {
         self.list_prefix(&format!("organization-{organization_id}/"))
     }
 
-    /// List keys below `prefix` using ListObjectsV2.
+    /// List keys below `prefix` using `ListObjectsV2`.
+    ///
+    /// # Errors
+    ///
+    /// Returns the backend's listing error: a transport failure, a non-success
+    /// status, or a response body that cannot be read.
     pub fn list_prefix(&self, prefix: &str) -> Result<Vec<ObjectEntry>, ObjectStoreError> {
         let target = self.bucket_target();
         let mut entries = Vec::new();
@@ -426,11 +468,8 @@ impl ObjectStore for S3ObjectStore {
 
     fn exists(&self, organization_id: &str, checksum: &str) -> bool {
         let target = self.target(&object_key(organization_id, checksum));
-        match self.execute("HEAD", &target, &[]) {
-            Ok(_) => true,
-            Err(ObjectStoreError::NotFound) => false,
-            Err(_) => false,
-        }
+        // A missing key and any other backend error both answer "not present".
+        self.execute("HEAD", &target, &[]).is_ok()
     }
 
     fn delete(&self, organization_id: &str, checksum: &str) -> Result<bool, ObjectStoreError> {
@@ -525,16 +564,25 @@ fn signed_header_names(headers: &[(String, String)]) -> String {
 }
 
 fn canonical_headers(headers: &[(String, String)]) -> String {
-    headers
-        .iter()
-        .map(|(name, value)| format!("{name}:{}\n", value.trim()))
-        .collect()
+    let mut canonical = String::new();
+    for (name, value) in headers {
+        canonical.push_str(name);
+        canonical.push(':');
+        canonical.push_str(value.trim());
+        canonical.push('\n');
+    }
+    canonical
 }
 
 fn canonical_query(params: &[(String, String)]) -> String {
     let mut encoded: Vec<(String, String)> = params
         .iter()
-        .map(|(name, value)| (uri_encode(name, true), uri_encode(value, true)))
+        .map(|(name, value)| {
+            (
+                uri_encode(name, Slash::Encode),
+                uri_encode(value, Slash::Encode),
+            )
+        })
         .collect();
     encoded.sort();
     encoded
@@ -546,7 +594,7 @@ fn canonical_query(params: &[(String, String)]) -> String {
 
 /// Extract the text of the first matching XML element.
 ///
-/// The ListObjectsV2 response is small and its schema is fixed, so a full XML
+/// The `ListObjectsV2` response is small and its schema is fixed, so a full XML
 /// parser would add a dependency for no benefit. S3 may namespace the
 /// document, but element names themselves are not prefixed.
 fn xml_element<'a>(xml: &'a str, tag: &str) -> Option<&'a str> {
@@ -558,9 +606,7 @@ fn xml_element<'a>(xml: &'a str, tag: &str) -> Option<&'a str> {
 }
 
 fn xml_is_true(xml: &str, tag: &str) -> bool {
-    xml_element(xml, tag)
-        .map(|value| value.trim().eq_ignore_ascii_case("true"))
-        .unwrap_or(false)
+    xml_element(xml, tag).is_some_and(|value| value.trim().eq_ignore_ascii_case("true"))
 }
 
 fn unescape_xml(value: &str) -> String {
@@ -599,17 +645,29 @@ fn parse_list_objects_v2(xml: &str) -> Vec<ObjectEntry> {
     entries
 }
 
-/// AWS SigV4 URI encoding: unreserved characters stay, everything else is
+/// Whether [`uri_encode`] percent-encodes `/` or keeps it as a path separator.
+#[derive(Clone, Copy)]
+enum Slash {
+    /// Encode `/` as `%2F`, as required for bucket names and query values.
+    Encode,
+    /// Keep `/`, as required inside an object key.
+    Keep,
+}
+
+/// AWS `SigV4` URI encoding: unreserved characters stay, everything else is
 /// percent-encoded with uppercase hex.
-fn uri_encode(input: &str, encode_slash: bool) -> String {
+fn uri_encode(input: &str, slash: Slash) -> String {
+    use std::fmt::Write as _;
+
     let mut output = String::with_capacity(input.len());
     for byte in input.bytes() {
         match byte {
             b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
-                output.push(byte as char);
+                output.push(char::from(byte));
             }
-            b'/' if !encode_slash => output.push('/'),
-            _ => output.push_str(&format!("%{byte:02X}")),
+            b'/' if matches!(slash, Slash::Keep) => output.push('/'),
+            // `byte` is a `u8`, so two hex digits are exactly wide enough.
+            _ => write!(output, "%{byte:02X}").expect("writing to a String cannot fail"),
         }
     }
     output
@@ -744,9 +802,9 @@ mod tests {
 
     #[test]
     fn encodes_unreserved_and_reserved_bytes() {
-        assert_eq!(uri_encode("a b/c", false), "a%20b/c");
-        assert_eq!(uri_encode("a/b", true), "a%2Fb");
-        assert_eq!(uri_encode("a-_.~", true), "a-_.~");
+        assert_eq!(uri_encode("a b/c", Slash::Keep), "a%20b/c");
+        assert_eq!(uri_encode("a/b", Slash::Encode), "a%2Fb");
+        assert_eq!(uri_encode("a-_.~", Slash::Encode), "a-_.~");
     }
 
     #[test]
@@ -782,9 +840,9 @@ mod tests {
         use axum::Router;
 
         let requests = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
-        let seen = requests.clone();
+        let seen = std::sync::Arc::clone(&requests);
         let app = Router::new().fallback(move |request: axum::extract::Request| {
-            let seen = seen.clone();
+            let seen = std::sync::Arc::clone(&seen);
             async move {
                 let line = format!("{} {}", request.method(), request.uri().path());
                 let authorization = request

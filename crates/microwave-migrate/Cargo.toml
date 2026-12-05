@@ -34,3 +34,6 @@ rcgen.workspace = true
 rusqlite.workspace = true
 rustls.workspace = true
 tempfile.workspace = true
+
+[lints]
+workspace = true

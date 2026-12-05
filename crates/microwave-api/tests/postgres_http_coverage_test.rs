@@ -16,7 +16,7 @@ use microwave_config::{Config, DatabaseDriver};
 use microwave_crypto::SignVersion;
 use microwave_objectstore::{LocalObjectStore, ObjectStore};
 use microwave_store::{
-    ActorType, AuthzRepository, IdentityRepository, MembershipRepository, SandboxRepository,
+    ActorType, Admin, AuthzRepository, IdentityRepository, MembershipRepository, SandboxRepository,
 };
 use microwave_store_postgres::PostgresStore;
 use serde_json::{json, Value};
@@ -49,6 +49,10 @@ struct PgApp {
 }
 
 async fn pg_app() -> Option<PgApp> {
+    #[expect(
+        clippy::print_stderr,
+        reason = "a skipped integration test must tell the operator why it did not run"
+    )]
     let Some(url) = test_url() else {
         eprintln!(
             "SKIP: MICROWAVE_TEST_POSTGRES_URL is not set; start a disposable \
@@ -70,7 +74,14 @@ async fn pg_app_with_store(store: PostgresStore) -> PgApp {
     let pivotal = match store.find_user("pivotal").await.expect("find superuser") {
         Some(user) => user,
         None => match store
-            .create_user("pivotal", "pivotal@example.com", "bcrypt", "h", "s", true)
+            .create_user(
+                "pivotal",
+                "pivotal@example.com",
+                "bcrypt",
+                "h",
+                "s",
+                Admin::Yes,
+            )
             .await
         {
             Ok(user) => user,
@@ -110,6 +121,10 @@ async fn pg_app_with_store(store: PostgresStore) -> PgApp {
         "pg-http-secret",
         "http://0.0.0.0:8000",
     ));
+    #[expect(
+        clippy::clone_on_ref_ptr,
+        reason = "AppState::new takes an Arc<dyn MetadataStore>; Arc::clone cannot perform the unsizing coercion that this clone performs"
+    )]
     let state =
         AppState::new(store.clone(), Arc::new(config), object_store).expect("build app state");
     let app = microwave_api::router(state);
@@ -131,7 +146,7 @@ async fn send(
     send_with_headers(pg, method, path, body, user)
         .await
         .map(|(status, _, value)| (status, value))
-        .unwrap()
+        .expect("the router handles the signed request")
 }
 
 async fn send_with_headers(
@@ -152,12 +167,12 @@ async fn send_with_headers(
             user,
         ))
         .await
-        .unwrap();
+        .expect("the router handles the signed request");
     let status = response.status();
     let headers = response.headers().clone();
     let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
         .await
-        .unwrap();
+        .expect("the response body can be collected");
     let value = if bytes.is_empty() {
         Value::Null
     } else {
@@ -187,11 +202,11 @@ async fn send_api(
             api_version,
         ))
         .await
-        .unwrap();
+        .expect("the router handles the signed request");
     let status = response.status();
     let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
         .await
-        .unwrap();
+        .expect("the response body can be collected");
     let value = if bytes.is_empty() {
         Value::Null
     } else {
@@ -223,7 +238,7 @@ async fn create_user(pg: &PgApp, username: &str) {
         "password": "secret",
         "public_key": support::PUBLIC_KEY,
     }))
-    .unwrap();
+    .expect("the user fixture serializes");
     let (status, value) = send(pg, "POST", "/users", &body, "pivotal").await;
     assert_eq!(
         status,
@@ -254,7 +269,7 @@ async fn upload_blob(pg: &PgApp, org: &str, checksum: &str, contents: &str) {
     let body = serde_json::to_vec(&json!({
         "checksums": { checksum: Value::Null }
     }))
-    .unwrap();
+    .expect("the sandbox fixture serializes");
     let created = ok(
         pg,
         "POST",
@@ -266,7 +281,9 @@ async fn upload_blob(pg: &PgApp, org: &str, checksum: &str, contents: &str) {
     let url = created["checksums"][checksum]["url"]
         .as_str()
         .unwrap_or_else(|| panic!("missing upload URL for {checksum}: {created}"));
-    let path = url.strip_prefix("http://0.0.0.0:8000").unwrap();
+    let path = url
+        .strip_prefix("http://0.0.0.0:8000")
+        .expect("the sandbox upload url names this server");
     let response = pg
         .app
         .clone()
@@ -275,17 +292,19 @@ async fn upload_blob(pg: &PgApp, org: &str, checksum: &str, contents: &str) {
                 .method("PUT")
                 .uri(path)
                 .body(Body::from(contents.to_string()))
-                .unwrap(),
+                .expect("the request builder accepts the body"),
         )
         .await
-        .unwrap();
+        .expect("the router handles the checksum upload");
     assert_eq!(
         response.status(),
         StatusCode::OK,
         "upload blob {checksum} failed"
     );
 
-    let sandbox_id = created["sandbox_id"].as_str().unwrap();
+    let sandbox_id = created["sandbox_id"]
+        .as_str()
+        .expect("the sandbox response carries an id");
     let committed = ok(
         pg,
         "PUT",
@@ -294,7 +313,10 @@ async fn upload_blob(pg: &PgApp, org: &str, checksum: &str, contents: &str) {
         "pivotal",
     )
     .await;
-    assert_eq!(committed["is_completed"], true);
+    assert_eq!(
+        committed["is_completed"], true,
+        "committing the sandbox completes it"
+    );
 }
 
 async fn put_manifest(
@@ -309,7 +331,7 @@ async fn put_manifest(
         pg,
         "PUT",
         &format!("/organizations/{org}/cookbooks/{name}/{version}"),
-        &serde_json::to_vec(manifest).unwrap(),
+        &serde_json::to_vec(manifest).expect("the manifest fixture serializes"),
         "pivotal",
         api_version,
     )
@@ -337,6 +359,10 @@ async fn get_manifest(
 }
 
 #[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one linear walk through the live-database protocol; every request depends on the rows the previous one wrote, so splitting would only move the sequence into helpers"
+)]
 async fn cookbook_upload_versions_and_depsolver_work_against_postgresql() {
     let Some(pg) = pg_app().await else {
         return;
@@ -475,6 +501,10 @@ async fn cookbook_upload_versions_and_depsolver_work_against_postgresql() {
 }
 
 #[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one linear walk through the live-database protocol; every request depends on the rows the previous one wrote, so splitting would only move the sequence into helpers"
+)]
 async fn sandbox_create_commit_and_empty_sandbox_behaviour_work_against_postgresql() {
     let Some(pg) = pg_app().await else {
         return;
@@ -487,7 +517,7 @@ async fn sandbox_create_commit_and_empty_sandbox_behaviour_work_against_postgres
         &pg,
         "POST",
         &format!("/organizations/{org}/sandboxes"),
-        br#"{}"#,
+        br"{}",
         "pivotal",
     )
     .await;
@@ -624,6 +654,10 @@ async fn sandbox_create_commit_and_empty_sandbox_behaviour_work_against_postgres
 }
 
 #[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one linear walk through the live-database protocol; every request depends on the rows the previous one wrote, so splitting would only move the sequence into helpers"
+)]
 async fn user_and_client_key_lifecycles_work_against_postgresql() {
     let Some(pg) = pg_app().await else {
         return;
@@ -851,6 +885,10 @@ async fn user_and_client_key_lifecycles_work_against_postgresql() {
 }
 
 #[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one linear walk through the live-database protocol; every request depends on the rows the previous one wrote, so splitting would only move the sequence into helpers"
+)]
 async fn policy_and_policy_group_lifecycle_works_against_postgresql() {
     let Some(pg) = pg_app().await else {
         return;
@@ -1036,6 +1074,10 @@ async fn policy_and_policy_group_lifecycle_works_against_postgresql() {
 }
 
 #[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one linear walk through the live-database protocol; every request depends on the rows the previous one wrote, so splitting would only move the sequence into helpers"
+)]
 async fn acl_read_write_matrix_works_against_postgresql() {
     let Some(pg) = pg_app().await else {
         return;
@@ -1193,6 +1235,10 @@ async fn acl_read_write_matrix_works_against_postgresql() {
 }
 
 #[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one linear walk through the live-database protocol; every request depends on the rows the previous one wrote, so splitting would only move the sequence into helpers"
+)]
 async fn membership_invitation_and_org_read_flow_works_against_postgresql() {
     let Some(pg) = pg_app().await else {
         return;

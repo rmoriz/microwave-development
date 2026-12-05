@@ -1,3 +1,6 @@
+//! ACL checks against the SQLite store: direct grants, grants through group
+//! membership, and cycle rejection.
+
 use microwave_authz::{check, Permission};
 use microwave_store::SqliteStore;
 

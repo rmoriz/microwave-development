@@ -1,5 +1,9 @@
+//! End-to-end coverage of the `microwave-migrate` snapshots, archives and
+//! crawls. The PostgreSQL cases skip themselves unless
+//! `MICROWAVE_TEST_POSTGRES_URL` is set.
+
 use assert_cmd::Command;
-use microwave_store::{NewNode, SqliteStore};
+use microwave_store::{Admin, Confidential, NewNode, SqliteStore};
 use std::collections::HashMap;
 use std::path::Path;
 use std::process::Output;
@@ -9,7 +13,8 @@ const PRIVATE_KEY: &str =
     include_str!("../../../crates/microwave-crypto/tests/fixtures/test_key.pem");
 
 fn migrate() -> Command {
-    let mut command = Command::cargo_bin("microwave-migrate").unwrap();
+    let mut command = Command::cargo_bin("microwave-migrate")
+        .expect("microwave-migrate is built for the test suite");
     // Keep the suite independent of the developer/CI environment. Tests that
     // need an override pass `--compression`/`--config` explicitly.
     command
@@ -19,7 +24,10 @@ fn migrate() -> Command {
 }
 
 fn run(args: &[&str]) -> Output {
-    migrate().args(args).output().unwrap()
+    migrate()
+        .args(args)
+        .output()
+        .expect("microwave-migrate runs")
 }
 
 fn stdout(output: &Output) -> String {
@@ -37,11 +45,11 @@ fn database(dir: &Path) -> std::path::PathBuf {
 fn seed_node(store: &SqliteStore, suffix: &str) -> (String, String, String) {
     let org = store
         .create_org(&format!("import-org-{suffix}"), "Import Org")
-        .unwrap();
-    let creator = store.create_actor().unwrap();
+        .expect("create the seed organization");
+    let creator = store.create_actor().expect("create the seed actor");
     store
         .create_container_for_org_with_acl(&org.id, "nodes", &creator)
-        .unwrap();
+        .expect("create the seed nodes container");
     let name = format!("import-node-{suffix}");
     let body = format!(r#"{{"name":"{name}","run_list":[]}}"#);
     store
@@ -56,7 +64,7 @@ fn seed_node(store: &SqliteStore, suffix: &str) -> (String, String, String) {
                 creator_authz_id: &creator,
             },
         )
-        .unwrap();
+        .expect("create the seed node");
     (org.id, name, body)
 }
 
@@ -71,7 +79,7 @@ fn export_and_import_round_trip_through_the_cli() {
             "bcrypt",
             "legacy-hash",
             "legacy-salt",
-            true,
+            Admin::Yes,
         )
         .unwrap();
     drop(store);
@@ -139,7 +147,7 @@ fn archive_export_and_import_round_trip_bookshelf_and_snapshot() {
             "bcrypt",
             "archive-hash",
             "archive-salt",
-            false,
+            Admin::No,
         )
         .unwrap();
     drop(store);
@@ -252,31 +260,109 @@ fn export_include_secrets_controls_kvpair_content() {
 
 fn write_private_fixture(path: &Path, contents: &[u8]) {
     if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).unwrap();
+        std::fs::create_dir_all(parent).expect("fixture directory");
     }
-    std::fs::write(path, contents).unwrap();
+    std::fs::write(path, contents).expect("fixture writes");
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
+            .expect("fixture is private");
     }
 }
 
 fn archive_entries(path: &Path) -> Vec<(String, Vec<u8>, u32)> {
     use std::io::Read;
-    let file = std::fs::File::open(path).unwrap();
+    let file = std::fs::File::open(path).expect("archive opens");
     let decoder = flate2::read::GzDecoder::new(file);
     let mut archive = tar::Archive::new(decoder);
     let mut entries = Vec::new();
-    for entry in archive.entries().unwrap() {
-        let mut entry = entry.unwrap();
-        let name = entry.path().unwrap().to_string_lossy().into_owned();
-        let mode = entry.header().mode().unwrap();
+    for entry in archive.entries().expect("archive entries") {
+        let mut entry = entry.expect("archive entry reads");
+        let name = entry
+            .path()
+            .expect("archive entry has a path")
+            .to_string_lossy()
+            .into_owned();
+        let mode = entry.header().mode().expect("archive entry has a mode");
         let mut data = Vec::new();
-        entry.read_to_end(&mut data).unwrap();
+        entry
+            .read_to_end(&mut data)
+            .expect("archive entry body reads");
         entries.push((name, data, mode));
     }
     entries
+}
+
+/// Export a keyless and a private-key archive from `source` and assert what each
+/// one carries. Returns the archive with the private keys included.
+fn export_private_archives(source: &Path) -> std::path::PathBuf {
+    let source_dir = source.to_str().expect("source path is utf-8");
+
+    let safe = source.join("safe.tar.gz");
+    let exported = run(&[
+        "export",
+        "--data-dir",
+        source_dir,
+        "--archive",
+        safe.to_str().expect("archive path is utf-8"),
+    ]);
+    assert!(exported.status.success(), "{}", stderr(&exported));
+    assert!(
+        stdout(&exported).contains("Private keys: excluded"),
+        "keyless export must say the private keys were left out"
+    );
+    let entries = archive_entries(&safe);
+    assert!(
+        !entries
+            .iter()
+            .any(|(name, _, _)| name.starts_with("secrets/")),
+        "a keyless archive must not carry a secrets/ tree"
+    );
+    let safe_bytes = entries
+        .iter()
+        .flat_map(|(_, data, _)| data.iter().copied())
+        .collect::<Vec<_>>();
+    let safe_payload = String::from_utf8_lossy(&safe_bytes);
+    assert!(
+        !safe_payload.contains("CLI-KEY-MARKER"),
+        "a keyless archive must not carry the pivotal key"
+    );
+
+    let full = source.join("full.tar.gz");
+    let exported = run(&[
+        "export",
+        "--data-dir",
+        source_dir,
+        "--archive",
+        full.to_str().expect("archive path is utf-8"),
+        "--include-private-keys",
+    ]);
+    assert!(exported.status.success(), "{}", stderr(&exported));
+    assert!(
+        stdout(&exported).contains("Private keys: included"),
+        "private export must say the private keys were added"
+    );
+    let entries = archive_entries(&full);
+    let key_entry = entries
+        .iter()
+        .find(|(name, _, _)| name.starts_with("secrets/files/") && name.ends_with("pivotal.pem"))
+        .expect("pivotal.pem is in the private archive");
+    assert_eq!(key_entry.1, b"CLI-KEY-MARKER", "pivotal.pem body");
+    assert_eq!(key_entry.2, 0o600, "pivotal.pem mode");
+    assert!(
+        entries
+            .iter()
+            .any(|(name, _, _)| name == "secrets/manifest.json"),
+        "a private archive must describe its secrets in secrets/manifest.json"
+    );
+    assert!(
+        !entries
+            .iter()
+            .any(|(name, _, _)| name.ends_with("notes.txt")),
+        "a non-key file must not be promoted into the secrets tree"
+    );
+    full
 }
 
 #[test]
@@ -292,51 +378,7 @@ fn archive_private_keys_require_the_flag_and_force_on_import() {
     );
     write_private_fixture(&source.path().join("notes.txt"), b"NOT-A-KEY");
 
-    let safe = source.path().join("safe.tar.gz");
-    let exported = run(&[
-        "export",
-        "--data-dir",
-        source.path().to_str().unwrap(),
-        "--archive",
-        safe.to_str().unwrap(),
-    ]);
-    assert!(exported.status.success(), "{}", stderr(&exported));
-    assert!(stdout(&exported).contains("Private keys: excluded"));
-    let entries = archive_entries(&safe);
-    assert!(!entries
-        .iter()
-        .any(|(name, _, _)| name.starts_with("secrets/")));
-    let safe_bytes = entries
-        .iter()
-        .flat_map(|(_, data, _)| data.iter().copied())
-        .collect::<Vec<_>>();
-    let safe_payload = String::from_utf8_lossy(&safe_bytes);
-    assert!(!safe_payload.contains("CLI-KEY-MARKER"));
-
-    let full = source.path().join("full.tar.gz");
-    let exported = run(&[
-        "export",
-        "--data-dir",
-        source.path().to_str().unwrap(),
-        "--archive",
-        full.to_str().unwrap(),
-        "--include-private-keys",
-    ]);
-    assert!(exported.status.success(), "{}", stderr(&exported));
-    assert!(stdout(&exported).contains("Private keys: included"));
-    let entries = archive_entries(&full);
-    let key_entry = entries
-        .iter()
-        .find(|(name, _, _)| name.starts_with("secrets/files/") && name.ends_with("pivotal.pem"))
-        .expect("pivotal.pem is in the private archive");
-    assert_eq!(key_entry.1, b"CLI-KEY-MARKER");
-    assert_eq!(key_entry.2, 0o600);
-    assert!(entries
-        .iter()
-        .any(|(name, _, _)| name == "secrets/manifest.json"));
-    assert!(!entries
-        .iter()
-        .any(|(name, _, _)| name.ends_with("notes.txt")));
+    let full = export_private_archives(source.path());
 
     let target = tempfile::tempdir().unwrap();
     let imported = run(&[
@@ -698,8 +740,8 @@ fn start_mock_legacy_server(routes: Vec<(&'static str, Vec<u8>)>) -> String {
     use std::io::{Read, Write};
     use std::net::TcpListener;
 
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let address = listener.local_addr().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").expect("mock server binds");
+    let address = listener.local_addr().expect("mock server address");
     let routes: Arc<HashMap<String, Vec<u8>>> = Arc::new(
         routes
             .into_iter()
@@ -715,14 +757,13 @@ fn start_mock_legacy_server(routes: Vec<(&'static str, Vec<u8>)>) -> String {
             let mut chunk = [0u8; 4096];
             loop {
                 match stream.read(&mut chunk) {
-                    Ok(0) => break,
+                    Ok(0) | Err(_) => break,
                     Ok(read) => {
                         request.extend_from_slice(&chunk[..read]);
                         if request.windows(4).any(|window| window == b"\r\n\r\n") {
                             break;
                         }
                     }
-                    Err(_) => break,
                 }
             }
             let request = String::from_utf8_lossy(&request);
@@ -730,8 +771,7 @@ fn start_mock_legacy_server(routes: Vec<(&'static str, Vec<u8>)>) -> String {
                 .lines()
                 .next()
                 .and_then(|line| line.split_whitespace().nth(1))
-                .map(|target| target.split('?').next().unwrap_or(target))
-                .unwrap_or("/");
+                .map_or("/", |target| target.split('?').next().unwrap_or(target));
             let (status, body) = match routes.get(path) {
                 Some(body) => ("200 OK", body.clone()),
                 None => ("404 Not Found", br#"{"error":"not found"}"#.to_vec()),
@@ -775,7 +815,7 @@ fn from_api_downloads_cookbook_blobs_into_bookshelf_dir() {
             ]
         }
     });
-    let cookbooks = serde_json::json!({"app": cookbook.clone()}).to_string();
+    let cookbooks = serde_json::json!({"app": cookbook}).to_string();
     let server = start_mock_legacy_server(vec![
         (
             "/organizations/acme",
@@ -928,6 +968,47 @@ fn from_goiardi_rejects_bad_org_and_socks() {
     assert!(stderr(&output).contains("--socks5"));
 }
 
+/// Run a `from-goiardi` dry run and assert that it names the bookshelf it did
+/// not fill and leaves no snapshot behind.
+fn assert_goiardi_dry_run(server: &str, key: &Path, dir: &Path) {
+    let dry_run_output = dir.join("dry-run.json");
+    let dry_run_bookshelf = dir.join("dry-run-bookshelf");
+    let dry_run = run(&[
+        "from-goiardi",
+        "--url",
+        server,
+        "--client-name",
+        "migrator",
+        "--key",
+        key.to_str().expect("key path is utf-8"),
+        "--org",
+        "acme",
+        "--output",
+        dry_run_output.to_str().expect("snapshot path is utf-8"),
+        "--bookshelf-dir",
+        dry_run_bookshelf.to_str().expect("bookshelf path is utf-8"),
+        "--dry-run",
+    ]);
+    assert!(dry_run.status.success(), "{}", stderr(&dry_run));
+    assert_eq!(
+        stdout(&dry_run).trim(),
+        dry_run_output.display().to_string(),
+        "a dry run reports the snapshot path it would have written"
+    );
+    assert!(
+        stderr(&dry_run).contains(&format!(
+            "Bookshelf: {} (not copied on a dry run)",
+            dry_run_bookshelf.display()
+        )),
+        "{}",
+        stderr(&dry_run)
+    );
+    assert!(
+        !dry_run_output.exists(),
+        "a dry run must not write the snapshot"
+    );
+}
+
 #[test]
 fn from_goiardi_writes_a_snapshot_and_reports_the_bookshelf() {
     let server = start_mock_legacy_server(
@@ -1008,38 +1089,7 @@ fn from_goiardi_writes_a_snapshot_and_reports_the_bookshelf() {
     let store = SqliteStore::open(&database(target.path())).unwrap();
     assert!(store.find_user("admin").unwrap().unwrap().admin);
 
-    let dry_run_output = dir.path().join("dry-run.json");
-    let dry_run_bookshelf = dir.path().join("dry-run-bookshelf");
-    let dry_run = run(&[
-        "from-goiardi",
-        "--url",
-        server.as_str(),
-        "--client-name",
-        "migrator",
-        "--key",
-        key.to_str().unwrap(),
-        "--org",
-        "acme",
-        "--output",
-        dry_run_output.to_str().unwrap(),
-        "--bookshelf-dir",
-        dry_run_bookshelf.to_str().unwrap(),
-        "--dry-run",
-    ]);
-    assert!(dry_run.status.success(), "{}", stderr(&dry_run));
-    assert_eq!(
-        stdout(&dry_run).trim(),
-        dry_run_output.display().to_string()
-    );
-    assert!(
-        stderr(&dry_run).contains(&format!(
-            "Bookshelf: {} (not copied on a dry run)",
-            dry_run_bookshelf.display()
-        )),
-        "{}",
-        stderr(&dry_run)
-    );
-    assert!(!dry_run_output.exists());
+    assert_goiardi_dry_run(&server, &key, dir.path());
 }
 
 #[test]
@@ -1089,9 +1139,55 @@ fn postgres_url() -> Option<String> {
 fn unique(prefix: &str) -> String {
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
+        .expect("the clock is past the unix epoch")
         .as_nanos();
     format!("{prefix}-{}-{nanos}", std::process::id())
+}
+
+/// Assert that the import left the OAuth sequence past the imported ids, so a
+/// later insert cannot collide, and that a fresh application gets a new id.
+fn assert_oauth_sequence_advanced(
+    runtime: &tokio::runtime::Runtime,
+    target: &microwave_store_postgres::PostgresStore,
+    imported_id: i64,
+) {
+    use microwave_store::OAuthRepository;
+
+    let max: i64 = runtime
+        .block_on(
+            sqlx::query_scalar("SELECT COALESCE(MAX(id), 0) FROM oauth_applications")
+                .fetch_one(target.pool()),
+        )
+        .expect("read imported OAuth max id");
+    assert!(
+        max >= imported_id,
+        "imported OAuth application id {imported_id} must survive, got max {max}"
+    );
+    let next: i64 = runtime
+        .block_on(
+            sqlx::query_scalar(
+                "SELECT nextval(pg_get_serial_sequence('oauth_applications', 'id'))",
+            )
+            .fetch_one(target.pool()),
+        )
+        .expect("read OAuth sequence");
+    assert!(
+        next > max,
+        "fresh target sequence must advance beyond imported max id {max}, got {next}"
+    );
+    let application = runtime
+        .block_on(target.create_oauth_application(
+            &unique("pg-oauth-after-import"),
+            "https://example.com/callback",
+            "",
+            Confidential::Yes,
+        ))
+        .expect("create OAuth application after snapshot import");
+    assert!(
+        application.id > max,
+        "a post-import application must get an id beyond {max}, got {}",
+        application.id
+    );
 }
 
 #[test]
@@ -1117,7 +1213,7 @@ fn postgres_export_and_import_round_trip_through_the_cli() {
             "bcrypt",
             "pg-hash",
             "pg-salt",
-            true,
+            Admin::Yes,
         ))
         .expect("create user");
     let source_application = runtime
@@ -1125,7 +1221,7 @@ fn postgres_export_and_import_round_trip_through_the_cli() {
             &unique("pg-oauth-source"),
             "https://example.com/source",
             "",
-            true,
+            Confidential::Yes,
         ))
         .expect("create source OAuth application");
     drop(store);
@@ -1181,34 +1277,7 @@ fn postgres_export_and_import_round_trip_through_the_cli() {
     assert_eq!(restored.password_hash, "pg-hash");
     assert!(restored.admin);
 
-    let max: i64 = runtime
-        .block_on(
-            sqlx::query_scalar("SELECT COALESCE(MAX(id), 0) FROM oauth_applications")
-                .fetch_one(target.pool()),
-        )
-        .expect("read imported OAuth max id");
-    assert!(max >= source_application.id);
-    let next: i64 = runtime
-        .block_on(
-            sqlx::query_scalar(
-                "SELECT nextval(pg_get_serial_sequence('oauth_applications', 'id'))",
-            )
-            .fetch_one(target.pool()),
-        )
-        .expect("read OAuth sequence");
-    assert!(
-        next > max,
-        "fresh target sequence must advance beyond imported max id {max}, got {next}"
-    );
-    let application = runtime
-        .block_on(target.create_oauth_application(
-            &unique("pg-oauth-after-import"),
-            "https://example.com/callback",
-            "",
-            true,
-        ))
-        .expect("create OAuth application after snapshot import");
-    assert!(application.id > max);
+    assert_oauth_sequence_advanced(&runtime, &target, source_application.id);
     drop(target);
     drop_scratch_database(&url, &scratch_name);
 }
@@ -1338,7 +1407,7 @@ fn postgres_archive_export_and_import_round_trip_bookshelf() {
             "bcrypt",
             "pg-archive-hash",
             "pg-archive-salt",
-            false,
+            Admin::No,
         ))
         .expect("create archive user");
     drop(store);
@@ -1435,7 +1504,7 @@ fn scratch_database(base_url: &str, suffix: &str) -> (String, String) {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
-        .unwrap();
+        .expect("build a test runtime");
     runtime.block_on(async {
         let pool = sqlx::PgPool::connect(base_url)
             .await
@@ -1454,7 +1523,7 @@ fn drop_scratch_database(base_url: &str, name: &str) {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
-        .unwrap();
+        .expect("build a test runtime");
     runtime.block_on(async {
         let pool = sqlx::PgPool::connect(base_url)
             .await

@@ -1,3 +1,4 @@
+//! Organization node endpoints.
 use crate::chef_json::ChefJson;
 use crate::helpers::{
     base_url, container_authz, location_headers, organization, require_permission,
@@ -28,6 +29,7 @@ const VALID_KEYS: [&str; 11] = [
 
 const ATTRIBUTE_KEYS: [&str; 4] = ["normal", "default", "override", "automatic"];
 
+/// Build the router for the organization node endpoints.
 pub fn routes() -> Router<AppState> {
     Router::new()
         .route(
@@ -304,29 +306,26 @@ pub(crate) fn normalize_node(
         )));
     }
 
-    let name = match path_name {
-        Some(path_name) => {
-            match object.get("name") {
-                None => object.insert("name".into(), json!(path_name)),
-                Some(Value::String(body_name)) if body_name == path_name => None,
-                Some(_) => {
-                    return Err(ApiError::bad_request("Node name mismatch."));
-                }
-            };
-            path_name.to_string()
-        }
-        None => {
-            let name = object
-                .get("name")
-                .ok_or_else(|| ApiError::bad_request("Field 'name' missing"))?;
-            let name = name
-                .as_str()
-                .ok_or_else(|| ApiError::bad_request("Field 'name' invalid"))?;
-            if !valid_name(name) {
-                return Err(ApiError::bad_request("Field 'name' invalid"));
+    let name = if let Some(path_name) = path_name {
+        match object.get("name") {
+            None => object.insert("name".into(), json!(path_name)),
+            Some(Value::String(body_name)) if body_name == path_name => None,
+            Some(_) => {
+                return Err(ApiError::bad_request("Node name mismatch."));
             }
-            name.to_string()
+        };
+        path_name.to_string()
+    } else {
+        let name = object
+            .get("name")
+            .ok_or_else(|| ApiError::bad_request("Field 'name' missing"))?;
+        let name = name
+            .as_str()
+            .ok_or_else(|| ApiError::bad_request("Field 'name' invalid"))?;
+        if !valid_name(name) {
+            return Err(ApiError::bad_request("Field 'name' invalid"));
         }
+        name.to_string()
     };
     if !valid_name(&name) {
         return Err(ApiError::bad_request("Field 'name' invalid"));

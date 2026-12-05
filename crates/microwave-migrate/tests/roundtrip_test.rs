@@ -1,10 +1,15 @@
+//! Export and import round trips for snapshots, archives, and secrets.
+
 use microwave_authz::create_organization;
 use microwave_migrate::{
     export, export_archive, export_archive_with_private_keys, export_with_options, import,
     import_archive, import_archive_with_private_keys, MigrateError, PrivateKeyExportOptions,
-    PrivateKeyImportOptions,
+    PrivateKeyImportOptions, SecretExport,
 };
-use microwave_store::{ActorType, Compression, NewNode, Permission, SqliteStore};
+use microwave_store::{
+    ActorType, Admin, Compression, Confidential, Frozen, MaintenanceMode, NewNode, Permission,
+    RefreshToken, SqliteStore, Validator,
+};
 use serde_json::Value;
 use std::io::Read;
 use std::path::Path;
@@ -26,6 +31,10 @@ fn database(dir: &Path) -> std::path::PathBuf {
 }
 
 #[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "a single ordered end-to-end scenario; the step order is part of the behaviour under test"
+)]
 async fn exported_snapshot_round_trips_identity_authz_and_objects() {
     let source_dir = tempfile::tempdir().unwrap();
     let store = SqliteStore::open(&database(source_dir.path())).unwrap();
@@ -37,7 +46,7 @@ async fn exported_snapshot_round_trips_identity_authz_and_objects() {
             "bcrypt",
             "pivotal-hash",
             "pivotal-salt",
-            true,
+            Admin::Yes,
         )
         .unwrap();
     let alice = store
@@ -47,7 +56,7 @@ async fn exported_snapshot_round_trips_identity_authz_and_objects() {
             "sha1+bcrypt",
             "alice-hash",
             "alice-salt",
-            false,
+            Admin::No,
         )
         .unwrap();
     let bob = store
@@ -57,7 +66,7 @@ async fn exported_snapshot_round_trips_identity_authz_and_objects() {
             "erlang-bcrypt-0.5.0",
             "bob-hash",
             "bob-salt",
-            false,
+            Admin::No,
         )
         .unwrap();
 
@@ -79,11 +88,15 @@ async fn exported_snapshot_round_trips_identity_authz_and_objects() {
         .await
         .unwrap();
 
-    let web = store.create_client(&acme.id, "web", false, false).unwrap();
+    let web = store
+        .create_client(&acme.id, "web", Validator::No, Admin::No)
+        .unwrap();
     store
         .add_actor_key(&web.id, ActorType::Client, "default", PUBLIC_KEY)
         .unwrap();
-    let ci = store.create_client(&beta.id, "ci", true, false).unwrap();
+    let ci = store
+        .create_client(&beta.id, "ci", Validator::Yes, Admin::No)
+        .unwrap();
 
     let node = store
         .create_node(
@@ -142,7 +155,7 @@ async fn exported_snapshot_round_trips_identity_authz_and_objects() {
             "1.2.3",
             COOKBOOK_MANIFEST,
             &[CHECKSUM.to_string()],
-            false,
+            Frozen::No,
             &alice.authz_id,
         )
         .unwrap();
@@ -168,12 +181,12 @@ async fn exported_snapshot_round_trips_identity_authz_and_objects() {
             "Supermarket",
             "https://supermarket.example.com/auth/chef/callback",
             "openid profile",
-            true,
+            Confidential::Yes,
         )
         .unwrap();
 
     let snapshot_path = source_dir.path().join("snapshot.json");
-    export_with_options(source_dir.path(), &snapshot_path, true).unwrap();
+    export_with_options(source_dir.path(), &snapshot_path, SecretExport::Include).unwrap();
     let document: serde_json::Value =
         serde_json::from_str(&std::fs::read_to_string(&snapshot_path).unwrap()).unwrap();
     assert_eq!(document["format"], "microwave-server-snapshot");
@@ -352,7 +365,7 @@ fn export_never_contains_plaintext_passwords_or_private_keys() {
             "bcrypt",
             "$2b$12$stored-hash",
             "stored-salt",
-            false,
+            Admin::No,
         )
         .unwrap();
     // Simulate key and password files living in the data directory. The
@@ -416,6 +429,10 @@ fn rejects_malformed_and_unsupported_snapshots() {
 }
 
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "a single ordered end-to-end scenario; the step order is part of the behaviour under test"
+)]
 fn safe_export_redacts_secrets_and_include_secrets_round_trips_them() {
     let source = tempfile::tempdir().unwrap();
     let store = SqliteStore::open(&database(source.path())).unwrap();
@@ -424,9 +441,16 @@ fn safe_export_redacts_secrets_and_include_secrets_round_trips_them() {
         .set_secret("bookshelf", "secret_access_key", "bookshelf-secret")
         .unwrap();
     store.set_kv("custom:flag", "custom-value").unwrap();
-    store.set_maintenance_enabled(true).unwrap();
+    store
+        .set_maintenance_enabled(MaintenanceMode::Enabled)
+        .unwrap();
     let application = store
-        .create_oauth_application("Portal", "https://portal.example.com/cb", "openid", true)
+        .create_oauth_application(
+            "Portal",
+            "https://portal.example.com/cb",
+            "openid",
+            Confidential::Yes,
+        )
         .unwrap();
     let grant = store
         .create_oauth_access_grant(
@@ -438,7 +462,13 @@ fn safe_export_redacts_secrets_and_include_secrets_round_trips_them() {
         )
         .unwrap();
     let token = store
-        .create_oauth_access_token("resource-owner", application.id, "openid", Some(3600), true)
+        .create_oauth_access_token(
+            "resource-owner",
+            application.id,
+            "openid",
+            Some(3600),
+            RefreshToken::Include,
+        )
         .unwrap();
     let refresh_token = token.refresh_token.clone().unwrap();
     let (sandbox_id, _) = store.create_sandbox(&org.id, &[]).unwrap();
@@ -532,7 +562,7 @@ fn safe_export_redacts_secrets_and_include_secrets_round_trips_them() {
     drop(imported);
 
     let full = source.path().join("full.json");
-    export_with_options(source.path(), &full, true).unwrap();
+    export_with_options(source.path(), &full, SecretExport::Include).unwrap();
     let full_document: Value =
         serde_json::from_str(&std::fs::read_to_string(&full).unwrap()).unwrap();
     assert_eq!(full_document["secrets_included"], true);
@@ -641,14 +671,14 @@ fn safe_export_redacts_secrets_and_include_secrets_round_trips_them() {
 }
 
 fn telemetry_rows(database: &Path) -> Vec<(String, String)> {
-    let connection = rusqlite::Connection::open(database).unwrap();
+    let connection = rusqlite::Connection::open(database).expect("open failed");
     let mut statement = connection
         .prepare("SELECT property, event_timestamp FROM telemetry ORDER BY property")
-        .unwrap();
+        .expect("prepare failed");
     let rows = statement
         .query_map([], |row| Ok((row.get(0)?, row.get(1)?)))
-        .unwrap();
-    rows.collect::<Result<Vec<_>, _>>().unwrap()
+        .expect("query_map failed");
+    rows.collect::<Result<Vec<_>, _>>().expect("value failed")
 }
 
 #[test]
@@ -733,27 +763,32 @@ fn archive_round_trips_snapshot_and_bookshelf_blob() {
 
 fn write_private_fixture(path: &Path, contents: &[u8]) {
     if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent).unwrap();
+        std::fs::create_dir_all(parent).expect("create_dir_all failed");
     }
-    std::fs::write(path, contents).unwrap();
+    std::fs::write(path, contents).expect("write failed");
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
+            .expect("set_permissions failed");
     }
 }
 
 fn archive_entries(path: &Path) -> Vec<(String, Vec<u8>, u32)> {
-    let file = std::fs::File::open(path).unwrap();
+    let file = std::fs::File::open(path).expect("open failed");
     let decoder = flate2::read::GzDecoder::new(file);
     let mut archive = tar::Archive::new(decoder);
     let mut entries = Vec::new();
-    for entry in archive.entries().unwrap() {
-        let mut entry = entry.unwrap();
-        let name = entry.path().unwrap().to_string_lossy().into_owned();
-        let mode = entry.header().mode().unwrap();
+    for entry in archive.entries().expect("entries failed") {
+        let mut entry = entry.expect("entry failed");
+        let name = entry
+            .path()
+            .expect("path failed")
+            .to_string_lossy()
+            .into_owned();
+        let mode = entry.header().mode().expect("mode failed");
         let mut data = Vec::new();
-        entry.read_to_end(&mut data).unwrap();
+        entry.read_to_end(&mut data).expect("read_to_end failed");
         entries.push((name, data, mode));
     }
     entries
@@ -797,6 +832,10 @@ fn archive_excludes_private_files_by_default() {
 }
 
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "a single ordered end-to-end scenario; the step order is part of the behaviour under test"
+)]
 fn archive_private_keys_round_trip_to_data_dir_and_tls_paths() {
     let source = tempfile::tempdir().unwrap();
     let store = SqliteStore::open(&database(source.path())).unwrap();
@@ -825,11 +864,16 @@ fn archive_private_keys_round_trip_to_data_dir_and_tls_paths() {
     let archive = source.path().join("private.tar.gz");
     let export_options = PrivateKeyExportOptions {
         data_dir: Some(source.path().to_path_buf()),
-        tls_cert_path: Some(cert_source.clone()),
-        tls_key_path: Some(key_source.clone()),
+        tls_cert_path: Some(cert_source),
+        tls_key_path: Some(key_source),
     };
-    export_archive_with_private_keys(source.path(), &archive, false, Some(&export_options))
-        .unwrap();
+    export_archive_with_private_keys(
+        source.path(),
+        &archive,
+        SecretExport::Omit,
+        Some(&export_options),
+    )
+    .unwrap();
 
     let entries = archive_entries(&archive);
     let manifest_entry = entries
@@ -1049,7 +1093,7 @@ fn write_pivotal_manifest_archive(path: &Path, snapshot: &str) {
             "mode": 384,
         }]
     });
-    let manifest_bytes = serde_json::to_vec(&manifest).unwrap();
+    let manifest_bytes = serde_json::to_vec(&manifest).expect("to_vec failed");
     write_test_archive(
         path,
         &[
@@ -1102,7 +1146,7 @@ fn private_files_are_not_committed_when_database_import_fails() {
     let error =
         import_archive_with_private_keys(target.path(), &archive, Compression::default(), &options)
             .unwrap_err();
-    assert!(!error.to_string().is_empty());
+    assert_ne!(error.to_string().len(), 0);
     assert!(!target.path().join("pivotal.pem").exists());
     let staged_temps = std::fs::read_dir(target.path())
         .unwrap()
@@ -1134,8 +1178,13 @@ fn private_restore_preflight_rejects_bad_parent_before_database() {
         tls_cert_path: Some(cert),
         tls_key_path: Some(key),
     };
-    export_archive_with_private_keys(source.path(), &archive, false, Some(&export_options))
-        .unwrap();
+    export_archive_with_private_keys(
+        source.path(),
+        &archive,
+        SecretExport::Omit,
+        Some(&export_options),
+    )
+    .unwrap();
 
     let target = tempfile::tempdir().unwrap();
     let blocker = target.path().join("blocker");
@@ -1168,8 +1217,13 @@ fn archive_private_keys_refuse_overwrite_and_support_secrets_dir() {
         tls_cert_path: None,
         tls_key_path: None,
     };
-    export_archive_with_private_keys(source.path(), &archive, false, Some(&export_options))
-        .unwrap();
+    export_archive_with_private_keys(
+        source.path(),
+        &archive,
+        SecretExport::Omit,
+        Some(&export_options),
+    )
+    .unwrap();
 
     let target = tempfile::tempdir().unwrap();
     write_private_fixture(&target.path().join("pivotal.pem"), b"OLD-KEY");
@@ -1229,25 +1283,31 @@ fn archive_private_keys_refuse_overwrite_and_support_secrets_dir() {
 }
 
 fn write_test_archive(path: &Path, entries: &[(&str, tar::EntryType, Option<&str>, &[u8])]) {
-    let file = std::fs::File::create(path).unwrap();
+    let file = std::fs::File::create(path).expect("create failed");
     let encoder = flate2::write::GzEncoder::new(file, flate2::Compression::default());
     let mut builder = tar::Builder::new(encoder);
     for (name, entry_type, link_name, data) in entries {
         let mut header = tar::Header::new_gnu();
         header.set_entry_type(*entry_type);
-        header.set_size(data.len() as u64);
+        header.set_size(u64::try_from(data.len()).expect("a byte length always fits in u64"));
         header.set_mode(0o644);
         header.set_mtime(0);
         let bytes = name.as_bytes();
-        header.as_gnu_mut().unwrap().name[..bytes.len()].copy_from_slice(bytes);
+        header.as_gnu_mut().expect("as_gnu_mut failed").name[..bytes.len()].copy_from_slice(bytes);
         if let Some(link_name) = link_name {
-            header.set_link_name(link_name).unwrap();
+            header
+                .set_link_name(link_name)
+                .expect("set_link_name failed");
         }
         header.set_cksum();
-        builder.append(&header, *data).unwrap();
+        builder.append(&header, *data).expect("append failed");
     }
-    let encoder = builder.into_inner().unwrap();
-    encoder.finish().unwrap();
+    let encoder = builder
+        .into_inner()
+        .expect("the encoder must be recoverable");
+    encoder
+        .finish()
+        .expect("finishing the encoder must succeed");
 }
 
 fn write_manifest_archive(
@@ -1270,7 +1330,7 @@ fn write_manifest_archive(
             "mode": 384,
         }]
     });
-    let manifest_bytes = serde_json::to_vec(&manifest).unwrap();
+    let manifest_bytes = serde_json::to_vec(&manifest).expect("to_vec failed");
     write_test_archive(
         path,
         &[
@@ -1341,6 +1401,10 @@ fn private_manifest_rejects_non_allowlisted_or_inconsistent_paths() {
 }
 
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "a single ordered end-to-end scenario; the step order is part of the behaviour under test"
+)]
 fn archive_import_rejects_path_traversal_and_symlinks_before_touching_data() {
     let valid_snapshot = r#"{"format":"microwave-server-snapshot","version":1,"generated_at":"2026-10-25T00:00:00Z","source":{"kind":"local-store"},"data":{}}"#;
 

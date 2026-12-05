@@ -1,13 +1,17 @@
-use microwave_store::{ActorType, SqliteStore};
+//! Principal lookup for a user and a client that share a name.
+
+use microwave_store::{ActorType, Admin, SqliteStore, Validator};
 
 #[test]
 fn finds_user_and_client_with_the_same_name() {
     let store = SqliteStore::open_in_memory().unwrap();
     let org = store.create_org("acme", "Acme").unwrap();
     let user = store
-        .create_user("web1", "web1@example.com", "bcrypt", "h", "s", false)
+        .create_user("web1", "web1@example.com", "bcrypt", "h", "s", Admin::No)
         .unwrap();
-    let client = store.create_client(&org.id, "web1", false, false).unwrap();
+    let client = store
+        .create_client(&org.id, "web1", Validator::No, Admin::No)
+        .unwrap();
     store
         .add_actor_key(&user.id, ActorType::User, "default", "user-key")
         .unwrap();

@@ -70,6 +70,7 @@ const ACL_BACKFILL_BATCH: usize = 100;
 /// Advisory lock key that serializes concurrent repairs.
 const ACL_BACKFILL_LOCK: i64 = 0x6d77_6163_6c00_0001;
 
+#[derive(Clone, Copy)]
 enum SelfGrant {
     None,
     Actor,
@@ -107,27 +108,7 @@ async fn backfill_acl_target(
     if has_ace {
         return Ok(false);
     }
-    let container_authz_id: Option<String> = match candidate.container.as_deref() {
-        None => None,
-        Some(container) if candidate.container_global => {
-            sqlx::query_scalar("SELECT authz_id FROM global_containers WHERE name = $1")
-                .bind(container)
-                .fetch_optional(&mut **transaction)
-                .await
-                .map_err(db)?
-        }
-        Some(container) => match candidate.org_id.as_deref() {
-            Some(org_id) => sqlx::query_scalar(
-                "SELECT authz_id FROM containers WHERE org_id = $1 AND name = $2",
-            )
-            .bind(org_id)
-            .bind(container)
-            .fetch_optional(&mut **transaction)
-            .await
-            .map_err(db)?,
-            None => None,
-        },
-    };
+    let container_authz_id = container_authz_id_for(transaction, candidate).await?;
     // Imported data can lack the container; leave the record alone instead of
     // failing startup.
     if candidate.container.is_some() && container_authz_id.is_none() {
@@ -178,43 +159,72 @@ async fn backfill_acl_target(
         .rows_affected()
             > 0;
     }
-    match candidate.self_grant {
-        SelfGrant::None => {}
+    wrote |= backfill_self_grant(transaction, &candidate.authz_id, candidate.self_grant).await?;
+    Ok(wrote)
+}
+
+/// Resolve the authz id of the container a legacy target inherited from, if the
+/// target names one and it still exists.
+async fn container_authz_id_for(
+    transaction: &mut Transaction<'_, Postgres>,
+    candidate: &LegacyAclTarget,
+) -> Result<Option<String>, StoreError> {
+    let Some(container) = candidate.container.as_deref() else {
+        return Ok(None);
+    };
+    if candidate.container_global {
+        return sqlx::query_scalar("SELECT authz_id FROM global_containers WHERE name = $1")
+            .bind(container)
+            .fetch_optional(&mut **transaction)
+            .await
+            .map_err(db);
+    }
+    let Some(org_id) = candidate.org_id.as_deref() else {
+        return Ok(None);
+    };
+    sqlx::query_scalar("SELECT authz_id FROM containers WHERE org_id = $1 AND name = $2")
+        .bind(org_id)
+        .bind(container)
+        .fetch_optional(&mut **transaction)
+        .await
+        .map_err(db)
+}
+
+/// Grant every permission on a target to itself or to a group of the same name.
+///
+/// Returns whether a row was actually written, so the repaired count only
+/// advances for targets this pass changed.
+async fn backfill_self_grant(
+    transaction: &mut Transaction<'_, Postgres>,
+    authz_id: &str,
+    self_grant: SelfGrant,
+) -> Result<bool, StoreError> {
+    let mut wrote = false;
+    // Same rows as `grant_actor_all`, but counted: a candidate another replica
+    // repaired between the read and this batch already holds them and must not
+    // advance the repaired count again.
+    let sql = match self_grant {
+        SelfGrant::None => return Ok(false),
         SelfGrant::Actor => {
-            // Same rows as `grant_actor_all`, but counted: a candidate another
-            // replica repaired between the read and this batch already holds
-            // them and must not advance the repaired count again.
-            for permission in Permission::ALL {
-                wrote |= sqlx::query(
-                    "INSERT INTO authz_acl_actor (target_authz_id, permission, actor_authz_id)
-                     VALUES ($1, $2, $1)
-                     ON CONFLICT DO NOTHING",
-                )
-                .bind(&candidate.authz_id)
-                .bind(permission.as_str())
-                .execute(&mut **transaction)
-                .await
-                .map_err(db)?
-                .rows_affected()
-                    > 0;
-            }
+            "INSERT INTO authz_acl_actor (target_authz_id, permission, actor_authz_id)
+             VALUES ($1, $2, $1)
+             ON CONFLICT DO NOTHING"
         }
         SelfGrant::Group => {
-            for permission in Permission::ALL {
-                wrote |= sqlx::query(
-                    "INSERT INTO authz_acl_group (target_authz_id, permission, group_authz_id)
-                     VALUES ($1, $2, $1)
-                     ON CONFLICT DO NOTHING",
-                )
-                .bind(&candidate.authz_id)
-                .bind(permission.as_str())
-                .execute(&mut **transaction)
-                .await
-                .map_err(db)?
-                .rows_affected()
-                    > 0;
-            }
+            "INSERT INTO authz_acl_group (target_authz_id, permission, group_authz_id)
+             VALUES ($1, $2, $1)
+             ON CONFLICT DO NOTHING"
         }
+    };
+    for permission in Permission::ALL {
+        wrote |= sqlx::query(sql)
+            .bind(authz_id)
+            .bind(permission.as_str())
+            .execute(&mut **transaction)
+            .await
+            .map_err(db)?
+            .rows_affected()
+            > 0;
     }
     Ok(wrote)
 }
@@ -347,7 +357,6 @@ impl PostgresStore {
 }
 
 #[async_trait]
-#[allow(clippy::too_many_arguments)]
 impl AuthzRepository for PostgresStore {
     async fn create_actor(&self) -> Result<String, StoreError> {
         self.create_authz_entity("actor").await
@@ -1543,7 +1552,7 @@ impl AuthzRepository for PostgresStore {
         .fetch_one(self.pool())
         .await
         .map_err(db)?;
-        Ok(count as u64)
+        u64::try_from(count).map_err(|_| StoreError::Invalid("negative authz entity count".into()))
     }
 
     async fn delete_orphan_authz_entities(&self) -> Result<u64, StoreError> {

@@ -1,3 +1,6 @@
+//! Cookbook version listings are ordered numerically, newest first, and honour
+//! `num_versions`.
+
 mod support;
 
 use axum::http::StatusCode;
@@ -18,8 +21,12 @@ async fn setup() -> Router {
             "pivotal",
         ))
         .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::CREATED);
+        .expect("router accepts the signed request");
+    assert_eq!(
+        response.status(),
+        StatusCode::CREATED,
+        "organization should be created"
+    );
     app
 }
 
@@ -42,7 +49,7 @@ fn cookbook_document(name: &str, version: &str) -> Value {
 }
 
 async fn put_cookbook(app: &Router, name: &str, version: &str) {
-    let body = serde_json::to_vec(&cookbook_document(name, version)).unwrap();
+    let body = serde_json::to_vec(&cookbook_document(name, version)).expect("document serializes");
     let response = app
         .clone()
         .oneshot(support::signed_request(
@@ -53,8 +60,12 @@ async fn put_cookbook(app: &Router, name: &str, version: &str) {
             "pivotal",
         ))
         .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::CREATED, "{name} {version}");
+        .expect("router accepts the signed request");
+    assert_eq!(
+        response.status(),
+        StatusCode::CREATED,
+        "{name} {version} was not created"
+    );
 }
 
 async fn get_cookbook(app: &Router, name: &str) -> (StatusCode, Value) {
@@ -72,7 +83,7 @@ async fn get_cookbook_query(app: &Router, name: &str, query: &str) -> (StatusCod
             "pivotal",
         ))
         .await
-        .unwrap();
+        .expect("router accepts the signed request");
     let status = response.status();
     (status, support::response_json(response).await)
 }

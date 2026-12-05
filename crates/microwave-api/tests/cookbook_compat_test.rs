@@ -1,3 +1,6 @@
+//! Cookbook compatibility surface: create/update validation, frozen versions,
+//! environment filtering, and cookbook artifacts.
+
 mod support;
 
 use axum::http::StatusCode;
@@ -20,8 +23,12 @@ async fn setup() -> Router {
             "pivotal",
         ))
         .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::CREATED);
+        .expect("router accepts the signed request");
+    assert_eq!(
+        response.status(),
+        StatusCode::CREATED,
+        "organization should be created"
+    );
     app
 }
 
@@ -43,7 +50,7 @@ async fn request(
             api_version,
         ))
         .await
-        .unwrap();
+        .expect("router accepts the signed request");
     let status = response.status();
     let body = support::response_json(response).await;
     (status, body)
@@ -61,13 +68,19 @@ async fn upload_hello(app: &Router) {
             "pivotal",
         ))
         .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::CREATED);
+        .expect("router accepts the signed request");
+    assert_eq!(
+        response.status(),
+        StatusCode::CREATED,
+        "sandbox upload should start"
+    );
     let created = support::response_json(response).await;
     let url = created["checksums"][HELLO_CHECKSUM]["url"]
         .as_str()
-        .unwrap();
-    let path = url.strip_prefix("http://0.0.0.0:8000").unwrap();
+        .expect("sandbox upload carries a url");
+    let path = url
+        .strip_prefix("http://0.0.0.0:8000")
+        .expect("sandbox url uses the test base url");
     let response = app
         .clone()
         .oneshot(
@@ -75,12 +88,18 @@ async fn upload_hello(app: &Router) {
                 .method("PUT")
                 .uri(path)
                 .body(axum::body::Body::from("hello"))
-                .unwrap(),
+                .expect("request body is valid"),
         )
         .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::OK);
-    let sandbox_id = created["sandbox_id"].as_str().unwrap();
+        .expect("router accepts the sandbox upload");
+    assert_eq!(
+        response.status(),
+        StatusCode::OK,
+        "sandbox file upload should succeed"
+    );
+    let sandbox_id = created["sandbox_id"]
+        .as_str()
+        .expect("sandbox carries an id");
     let response = app
         .clone()
         .oneshot(support::signed_request(
@@ -91,8 +110,12 @@ async fn upload_hello(app: &Router) {
             "pivotal",
         ))
         .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::OK);
+        .expect("router accepts the signed request");
+    assert_eq!(
+        response.status(),
+        StatusCode::OK,
+        "sandbox should be marked complete"
+    );
 }
 
 fn cookbook_document(name: &str, version: &str) -> Value {
@@ -140,6 +163,94 @@ fn artifact_document(name: &str, identifier: &str) -> Value {
             "recipes": {},
         },
     })
+}
+
+/// Invalid cookbook documents are rejected with the upstream error strings.
+async fn assert_put_validation(app: &axum::Router) {
+    let mut invalid = cookbook_document("bad", "1.0.0");
+    invalid["json_class"] = json!("Chef::Node");
+    let (status, body) = request(
+        app,
+        "PUT",
+        "/organizations/acme/cookbooks/bad/1.0.0",
+        &serde_json::to_vec(&invalid).expect("document serializes"),
+        "2",
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::BAD_REQUEST,
+        "invalid body should be rejected"
+    );
+    assert_eq!(
+        body["error"][0], "Field 'json_class' invalid",
+        "wrong json_class should be named in the error"
+    );
+
+    let mut unknown = cookbook_document("unknown", "1.0.0");
+    unknown["something_random"] = json!("x");
+    let (status, body) = request(
+        app,
+        "PUT",
+        "/organizations/acme/cookbooks/unknown/1.0.0",
+        &serde_json::to_vec(&unknown).expect("document serializes"),
+        "2",
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::BAD_REQUEST,
+        "invalid body should be rejected"
+    );
+    assert_eq!(
+        body["error"][0], "Invalid key something_random in request body",
+        "the unknown key should be named in the error"
+    );
+
+    let mut missing = cookbook_document("missing", "1.0.0");
+    missing["metadata"] = json!({});
+    let (status, body) = request(
+        app,
+        "PUT",
+        "/organizations/acme/cookbooks/missing/1.0.0",
+        &serde_json::to_vec(&missing).expect("document serializes"),
+        "2",
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::BAD_REQUEST,
+        "invalid body should be rejected"
+    );
+    assert_eq!(
+        body["error"][0], "Field 'metadata.version' missing",
+        "a metadata without a version should be rejected"
+    );
+
+    let mut bad_checksum = cookbook_document("nofile", "1.0.0");
+    bad_checksum["all_files"] = json!([{
+        "name": "recipes/default.rb",
+        "path": "recipes/default.rb",
+        "checksum": "8288b67da0793b5abec709d6226e6b73",
+        "specificity": "default",
+    }]);
+    let (status, body) = request(
+        app,
+        "PUT",
+        "/organizations/acme/cookbooks/nofile/1.0.0",
+        &serde_json::to_vec(&bad_checksum).expect("document serializes"),
+        "2",
+    )
+    .await;
+    assert_eq!(
+        status,
+        StatusCode::BAD_REQUEST,
+        "invalid body should be rejected"
+    );
+    assert_eq!(
+        body["error"][0], "Manifest has a checksum that hasn't been uploaded.",
+        "an unknown checksum should be named in the error"
+    );
 }
 
 #[tokio::test]
@@ -196,68 +307,7 @@ async fn cookbook_create_returns_the_document_and_validates_requests() {
     assert_eq!(status, StatusCode::BAD_REQUEST);
     assert_eq!(body["error"][0], "Invalid cookbook version '1.2.-42'.");
 
-    let mut invalid = cookbook_document("bad", "1.0.0");
-    invalid["json_class"] = json!("Chef::Node");
-    let (status, body) = request(
-        &app,
-        "PUT",
-        "/organizations/acme/cookbooks/bad/1.0.0",
-        &serde_json::to_vec(&invalid).unwrap(),
-        "2",
-    )
-    .await;
-    assert_eq!(status, StatusCode::BAD_REQUEST);
-    assert_eq!(body["error"][0], "Field 'json_class' invalid");
-
-    let mut unknown = cookbook_document("unknown", "1.0.0");
-    unknown["something_random"] = json!("x");
-    let (status, body) = request(
-        &app,
-        "PUT",
-        "/organizations/acme/cookbooks/unknown/1.0.0",
-        &serde_json::to_vec(&unknown).unwrap(),
-        "2",
-    )
-    .await;
-    assert_eq!(status, StatusCode::BAD_REQUEST);
-    assert_eq!(
-        body["error"][0],
-        "Invalid key something_random in request body"
-    );
-
-    let mut missing = cookbook_document("missing", "1.0.0");
-    missing["metadata"] = json!({});
-    let (status, body) = request(
-        &app,
-        "PUT",
-        "/organizations/acme/cookbooks/missing/1.0.0",
-        &serde_json::to_vec(&missing).unwrap(),
-        "2",
-    )
-    .await;
-    assert_eq!(status, StatusCode::BAD_REQUEST);
-    assert_eq!(body["error"][0], "Field 'metadata.version' missing");
-
-    let mut bad_checksum = cookbook_document("nofile", "1.0.0");
-    bad_checksum["all_files"] = json!([{
-        "name": "recipes/default.rb",
-        "path": "recipes/default.rb",
-        "checksum": "8288b67da0793b5abec709d6226e6b73",
-        "specificity": "default",
-    }]);
-    let (status, body) = request(
-        &app,
-        "PUT",
-        "/organizations/acme/cookbooks/nofile/1.0.0",
-        &serde_json::to_vec(&bad_checksum).unwrap(),
-        "2",
-    )
-    .await;
-    assert_eq!(status, StatusCode::BAD_REQUEST);
-    assert_eq!(
-        body["error"][0],
-        "Manifest has a checksum that hasn't been uploaded."
-    );
+    assert_put_validation(&app).await;
 
     let (status, _) = request(
         &app,
@@ -424,6 +474,69 @@ async fn environment_cookbooks_filter_by_constraints() {
     assert_eq!(body["error"][0], "Cannot find a cookbook named absent");
 }
 
+/// Upload each artifact, requiring that every put creates a new version.
+async fn upload_artifacts(app: &axum::Router, artifacts: &[(&str, &Value)]) {
+    for (url, document) in artifacts {
+        let (status, _) = request(
+            app,
+            "PUT",
+            url,
+            &serde_json::to_vec(document).expect("artifact serializes"),
+            "2",
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::CREATED,
+            "artifact upload should create a version"
+        );
+    }
+}
+
+/// Both artifact collection spellings list the uploaded versions newest first.
+async fn assert_artifact_listing(app: &axum::Router) {
+    let (status, body) = request(
+        app,
+        "GET",
+        "/organizations/acme/cookbook_artifacts",
+        b"",
+        "2",
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "collection listing should succeed");
+    assert_eq!(
+        body["pedant_basic"]["versions"]
+            .as_array()
+            .expect("versions is an array")
+            .len(),
+        2,
+        "both uploaded artifacts should be listed"
+    );
+    assert_eq!(
+        body["pedant_basic"]["versions"][0]["identifier"],
+        "1111111111111111111111111111111111111111",
+        "the newest artifact should be listed first"
+    );
+
+    let (status, body) = request(
+        app,
+        "GET",
+        "/organizations/acme/cookbook_artifacts/pedant_basic",
+        b"",
+        "2",
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "named listing should succeed");
+    assert_eq!(
+        body["pedant_basic"]["versions"]
+            .as_array()
+            .expect("versions is an array")
+            .len(),
+        2,
+        "both uploaded artifacts should be listed"
+    );
+}
+
 #[tokio::test]
 async fn cookbook_artifacts_crud_and_validation() {
     let app = setup().await;
@@ -436,49 +549,9 @@ async fn cookbook_artifacts_crud_and_validation() {
     let second_url =
         "/organizations/acme/cookbook_artifacts/pedant_basic/2222222222222222222222222222222222222222";
 
-    for (url, document) in [(first_url, &first), (second_url, &second)] {
-        let (status, _) = request(
-            &app,
-            "PUT",
-            url,
-            &serde_json::to_vec(document).unwrap(),
-            "2",
-        )
-        .await;
-        assert_eq!(status, StatusCode::CREATED);
-    }
+    upload_artifacts(&app, &[(first_url, &first), (second_url, &second)]).await;
 
-    let (status, body) = request(
-        &app,
-        "GET",
-        "/organizations/acme/cookbook_artifacts",
-        b"",
-        "2",
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK);
-    assert_eq!(
-        body["pedant_basic"]["versions"].as_array().unwrap().len(),
-        2
-    );
-    assert_eq!(
-        body["pedant_basic"]["versions"][0]["identifier"],
-        "1111111111111111111111111111111111111111"
-    );
-
-    let (status, body) = request(
-        &app,
-        "GET",
-        "/organizations/acme/cookbook_artifacts/pedant_basic",
-        b"",
-        "2",
-    )
-    .await;
-    assert_eq!(status, StatusCode::OK);
-    assert_eq!(
-        body["pedant_basic"]["versions"].as_array().unwrap().len(),
-        2
-    );
+    assert_artifact_listing(&app).await;
 
     let (status, body) = request(&app, "GET", first_url, b"", "2").await;
     assert_eq!(status, StatusCode::OK);

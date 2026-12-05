@@ -11,14 +11,14 @@ use serde_json::{Map, Value};
 const ATTRIBUTE_KEYS: [&str; 4] = ["default", "normal", "override", "automatic"];
 
 /// Flattens a JSON value into searchable field/value pairs.
-pub fn flatten(value: &Value) -> Fields {
+pub(super) fn flatten(value: &Value) -> Fields {
     let mut fields = Fields::new();
     flatten_into(value, &[], &mut fields);
     fields
 }
 
 /// Flattens a JSON value, adding the field/value pairs to `fields`.
-pub fn flatten_into(value: &Value, path: &[String], fields: &mut Fields) {
+pub(super) fn flatten_into(value: &Value, path: &[String], fields: &mut Fields) {
     match value {
         Value::Object(object) => {
             for (key, value) in object {
@@ -73,9 +73,9 @@ fn insert_value(fields: &mut Fields, key: &str, value: &str) {
 /// Deep-merges node attribute groups into a single top-level object.
 ///
 /// Precedence matches Chef: `default` < `normal` < `override` < `automatic`.
-/// The remaining node keys (name, run_list, chef_environment, ...) are copied
+/// The remaining node keys (name, `run_list`, `chef_environment`, ...) are copied
 /// on top of the merged attributes.
-pub fn merged_node(value: &Value) -> Value {
+pub(super) fn merged_node(value: &Value) -> Value {
     let mut merged = Map::new();
     for key in ATTRIBUTE_KEYS {
         if let Some(attributes) = value.get(key) {
@@ -117,7 +117,7 @@ fn deep_merge(target: &mut Map<String, Value>, source: &Value) {
 ///
 /// `run_list: ["recipe[apache]", "role[base]"]` yields `recipe:apache` and
 /// `role:base`, matching the upstream search expectations.
-pub fn add_run_list_expansions(value: &Value, fields: &mut Fields) {
+pub(super) fn add_run_list_expansions(value: &Value, fields: &mut Fields) {
     let Some(run_list) = value.get("run_list").and_then(Value::as_array) else {
         return;
     };
@@ -138,7 +138,7 @@ pub fn add_run_list_expansions(value: &Value, fields: &mut Fields) {
 }
 
 /// Looks up a dotted path inside a JSON object.
-pub fn lookup_path<'a>(value: &'a Value, path: &[String]) -> Option<&'a Value> {
+pub(super) fn lookup_path<'a>(value: &'a Value, path: &[String]) -> Option<&'a Value> {
     if path.is_empty() {
         return None;
     }

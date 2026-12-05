@@ -143,12 +143,16 @@ pub const CATALOGUE: &[(&str, &str)] = &[
 pub(crate) struct InstrumentSpec {
     pub(crate) otlp: &'static str,
     /// Only tests read the exposition spelling; the collector derives it.
-    #[allow(dead_code)]
+    #[expect(
+        dead_code,
+        reason = "tests compare the Prometheus spelling; non-test builds only need the OTLP name"
+    )]
     pub(crate) prom: &'static str,
 }
 
 /// Why initialization or a lifecycle call failed.
 #[derive(Debug, Error)]
+#[non_exhaustive]
 pub enum OtelError {
     /// The `[otel]` block does not validate on its own.
     #[error("invalid otel configuration: {0}")]
@@ -186,6 +190,16 @@ pub struct OtelGuard {
 
 impl OtelGuard {
     /// Flush every pending measurement into the reader.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`OtelError::Flush`] when the reader or exporter reports a
+    /// failure while collecting or exporting.
+    #[expect(
+        clippy::unused_async,
+        clippy::unused_async_trait_impl,
+        reason = "the async signature is part of the crate API; callers await it"
+    )]
     pub async fn force_flush(&self) -> Result<(), OtelError> {
         self.provider
             .force_flush()
@@ -196,6 +210,12 @@ impl OtelGuard {
     ///
     /// The inner `shutdown_with_timeout` is the real budget: the outer timeout
     /// cannot preempt a call that never yields.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`OtelError::Shutdown`] when the provider reports a failure, and
+    /// [`OtelError::ShutdownTimeout`] when the final flush did not finish
+    /// inside the budget.
     pub async fn shutdown(self) -> Result<(), OtelError> {
         let timeout = self.shutdown_timeout;
         let provider = self.provider;
@@ -210,7 +230,7 @@ impl OtelGuard {
 
 /// Wraps an exporter so the registry learns the outcome of every export.
 ///
-/// The API crate never sees an OTel type: a failed export lands in
+/// The API crate never sees an `OTel` type: a failed export lands in
 /// [`Metrics::set_export_error`] (rendered by `/_stats`) and a successful one
 /// clears it again.
 struct TrackingExporter<E> {
@@ -285,6 +305,18 @@ impl<E: PushMetricExporter> PushMetricExporter for TrackingExporter<E> {
 /// A registry takes one recorder, so a second call on the same [`Metrics`]
 /// fails with [`OtelError::AlreadyAttached`] after shutting the fresh provider
 /// down again.
+///
+/// # Errors
+///
+/// Returns [`OtelError::Config`] when the `[otel]` block or its header list
+/// does not validate, [`OtelError::Exporter`] when the OTLP exporter cannot be
+/// built, [`OtelError::Tls`] when a custom CA or the skip-verify client fails,
+/// [`OtelError::Reader`] when the reader runtime cannot start, and
+/// [`OtelError::AlreadyAttached`] when `metrics` already has a recorder.
+#[expect(
+    clippy::needless_pass_by_value,
+    reason = "the owned Arc is the published API: callers keep sharing the registry, and taking &Arc would change the signature"
+)]
 pub fn init(
     config: &OtelConfig,
     metrics: Arc<Metrics>,
@@ -305,7 +337,7 @@ pub fn init(
     let reader = PeriodicReader::builder(
         TrackingExporter::new(
             exporter,
-            metrics.clone(),
+            Arc::clone(&metrics),
             redacted_endpoint(&signal_endpoint),
         ),
         ReaderRuntime::new()?,
@@ -314,7 +346,7 @@ pub fn init(
     .with_timeout(Duration::from_millis(config.timeout_ms))
     .build();
 
-    build(config, metrics, scheme, indexing_mode, reader)
+    build(config, &metrics, scheme, indexing_mode, reader)
 }
 
 /// The OTLP/HTTP metrics path below a configured base URL.
@@ -403,9 +435,12 @@ fn resource(config: &OtelConfig) -> Resource {
 }
 
 fn host_name() -> String {
+    #[expect(
+        unsafe_code,
+        reason = "libc's gethostname has no safe wrapper; the block passes a solely owned, bounded buffer"
+    )]
     // SAFETY: `gethostname` writes at most `buffer.len()` bytes into `buffer`
     // and does not retain the pointer; the buffer outlives the call.
-    #[allow(unsafe_code)]
     let probed = unsafe {
         let mut buffer = [0_u8; 256];
         let status = libc::gethostname(buffer.as_mut_ptr().cast(), buffer.len());
@@ -438,7 +473,7 @@ fn host_name() -> String {
 
 fn build<R: MetricReader>(
     config: &OtelConfig,
-    metrics: Arc<Metrics>,
+    metrics: &Arc<Metrics>,
     scheme: &'static str,
     indexing_mode: &'static str,
     reader: R,
@@ -478,7 +513,7 @@ fn build<R: MetricReader>(
         return Err(OtelError::AlreadyAttached);
     }
 
-    gauges::register(&meter, &metrics, indexing_mode);
+    gauges::register(&meter, metrics, indexing_mode);
 
     global::set_meter_provider(provider.clone());
 
@@ -621,7 +656,7 @@ mod tests {
 
         let metrics = Arc::new(Metrics::new());
         let _guard =
-            testing::init_with_exporter(metrics.clone(), InMemoryMetricExporter::default())
+            testing::init_with_exporter(Arc::clone(&metrics), InMemoryMetricExporter::default())
                 .unwrap();
         let error =
             testing::init_with_exporter(metrics, InMemoryMetricExporter::default()).unwrap_err();
@@ -681,7 +716,7 @@ mod tests {
             timeout_ms: 500,
             ..Default::default()
         };
-        let guard = init(&config, metrics.clone(), "http", "embedded").unwrap();
+        let guard = init(&config, Arc::clone(&metrics), "http", "embedded").unwrap();
         metrics.record_http("/", "GET", "acme", 200, Duration::from_millis(1));
         let _ = guard.force_flush().await;
 

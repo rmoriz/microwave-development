@@ -1,3 +1,5 @@
+//! Integration tests for the bounded mail dispatcher.
+
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::{Mutex, Notify};
@@ -16,7 +18,7 @@ impl RecordingMailer {
         let fail_count = Arc::new(Mutex::new(0));
         (
             Self {
-                messages: messages.clone(),
+                messages: Arc::clone(&messages),
                 fail_count,
             },
             messages,
@@ -27,7 +29,7 @@ impl RecordingMailer {
         let messages = Arc::new(Mutex::new(Vec::new()));
         (
             Self {
-                messages: messages.clone(),
+                messages: Arc::clone(&messages),
                 fail_count: Arc::new(Mutex::new(fail_count)),
             },
             messages,
@@ -77,8 +79,8 @@ fn make_test_message(id: &str) -> MailMessage {
         from: "test@example.com".into(),
         to: "recipient@example.com".into(),
         reply_to: None,
-        subject: format!("Test {}", id),
-        text_body: format!("Body {}", id),
+        subject: format!("Test {id}"),
+        text_body: format!("Body {id}"),
     }
 }
 
@@ -112,8 +114,8 @@ async fn dispatcher_returns_queue_full_when_capacity_exceeded() {
     let block = Arc::new(Notify::new());
     let started = Arc::new(Notify::new());
     let blocking_mailer = Arc::new(BlockingMailer {
-        block: block.clone(),
-        started: started.clone(),
+        block: Arc::clone(&block),
+        started: Arc::clone(&started),
     });
     let dispatcher = MailDispatcher::new(blocking_mailer, 2).unwrap();
 

@@ -6,26 +6,54 @@ use crate::quotas::QuotaTarget;
 use crate::sqlite::{SqliteStore, StoreError};
 use rusqlite::{params, OptionalExtension};
 
+/// One cookbook artifact name inside an organization.
+///
+/// An artifact is the named container Chef's `cookbook_artifact` endpoints
+/// address; its versions are the `identifier` values below it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StoredCookbookArtifact {
+    /// Artifact name, unique per organization.
     pub name: String,
+    /// Authz entity that owns the artifact, used for ACL checks.
     pub authz_id: String,
+    /// Identifiers of the stored versions, sorted ascending.
     pub identifiers: Vec<String>,
 }
 
+/// One stored cookbook artifact version.
+///
+/// `manifest` is the decoded JSON body, not the storage-level compressed form,
+/// so callers see the same document they uploaded.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct StoredCookbookArtifactVersion {
+    /// Row id of the version inside `cookbook_artifact_versions`.
     pub id: i64,
+    /// Name of the parent artifact.
     pub name: String,
+    /// Version identifier, unique per artifact.
     pub identifier: String,
+    /// Decoded JSON manifest of the version.
     pub manifest: String,
+    /// Checksums referenced by the version, sorted ascending.
     pub checksums: Vec<String>,
+    /// Authz entity of the parent artifact.
     pub authz_id: String,
+    /// RFC 3339 creation timestamp.
     pub created_at: String,
+    /// Actor id that created the version.
     pub created_by: String,
 }
 
 impl SqliteStore {
+    /// List every artifact name in `org_id` with its version identifiers.
+    ///
+    /// Artifacts are ordered by name and the identifiers of each artifact are
+    /// ordered ascending. An organization without artifacts yields an empty
+    /// vector.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Sqlite`] when a query fails.
     pub fn list_cookbook_artifacts(
         &self,
         org_id: &str,
@@ -56,6 +84,13 @@ impl SqliteStore {
         Ok(artifacts)
     }
 
+    /// Look up one artifact by organization and name.
+    ///
+    /// Returns `None` when the organization has no artifact of that name.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Sqlite`] when a query fails.
     pub fn find_cookbook_artifact(
         &self,
         org_id: &str,
@@ -80,6 +115,15 @@ impl SqliteStore {
         }))
     }
 
+    /// Look up one artifact version by organization, name and identifier.
+    ///
+    /// Returns `None` when the artifact or the version does not exist. The
+    /// manifest is decoded before it is returned.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Sqlite`] when a query fails, and
+    /// [`StoreError::Compression`] when a stored manifest cannot be decoded.
     pub fn find_cookbook_artifact_version(
         &self,
         org_id: &str,
@@ -90,6 +134,19 @@ impl SqliteStore {
         query_artifact_version(&connection, org_id, name, identifier)
     }
 
+    /// Store a new artifact version, creating the artifact name if needed.
+    ///
+    /// The artifact row, its authz entity, the version and its checksums are
+    /// written in one transaction, so a failed quota check or a duplicate
+    /// identifier leaves the store unchanged.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Quota`] when the organization is at its
+    /// artifact-version limit, [`StoreError::Conflict`] when the artifact name
+    /// or the version identifier already exists, [`StoreError::Compression`]
+    /// when the manifest cannot be encoded, and [`StoreError::Sqlite`] when a
+    /// statement fails.
     pub fn create_cookbook_artifact_version(
         &self,
         org_id: &str,
@@ -118,21 +175,18 @@ impl SqliteStore {
             )
             .optional()?;
 
-        let (artifact_id, authz_id) = match existing {
-            Some((id, authz_id)) => (id, authz_id),
-            None => {
-                let authz_id =
-                    create_object_authz(&tx, org_id, "cookbook_artifacts", creator_authz_id)?;
-                tx.execute(
-                    "INSERT INTO cookbook_artifacts (org_id, name, authz_id)
-                     VALUES (?1, ?2, ?3)",
-                    params![org_id, name, authz_id],
-                )
-                .map_err(|error| {
-                    conflict(error, format!("cookbook artifact {name} already exists"))
-                })?;
-                (tx.last_insert_rowid(), authz_id)
-            }
+        let (artifact_id, authz_id) = if let Some((id, authz_id)) = existing {
+            (id, authz_id)
+        } else {
+            let authz_id =
+                create_object_authz(&tx, org_id, "cookbook_artifacts", creator_authz_id)?;
+            tx.execute(
+                "INSERT INTO cookbook_artifacts (org_id, name, authz_id)
+                 VALUES (?1, ?2, ?3)",
+                params![org_id, name, authz_id],
+            )
+            .map_err(|error| conflict(error, format!("cookbook artifact {name} already exists")))?;
+            (tx.last_insert_rowid(), authz_id)
         };
 
         tx.execute(
@@ -182,6 +236,17 @@ impl SqliteStore {
     /// Delete a cookbook artifact version and any artifact name that has no
     /// remaining versions. Returns the deleted document and the checksums that
     /// should be removed from object storage.
+    ///
+    /// The delete is transactional. The returned checksums are the ones that no
+    /// cookbook version and no artifact version references any more; the caller
+    /// removes those blobs from object storage after the commit. Deleting the
+    /// last version also removes the artifact's authz entity.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::NotFound`] when the version does not exist,
+    /// [`StoreError::Compression`] when the stored manifest cannot be decoded,
+    /// and [`StoreError::Sqlite`] when a statement fails.
     pub fn delete_cookbook_artifact_version(
         &self,
         org_id: &str,

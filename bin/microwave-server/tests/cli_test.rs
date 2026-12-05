@@ -1,8 +1,11 @@
+//! End-to-end tests for the `microwave-server` binary: CLI subcommands,
+//! configuration loading, the HTTP/HTTPS listeners and TLS rotation.
+
 use assert_cmd::Command;
 use base64::{engine::general_purpose::STANDARD, Engine};
 use microwave_crypto::{sign_request, CanonicalRequest, SignVersion};
 use microwave_store::{
-    ActorType, BOOKSHELF_ACCESS_KEY_ID, BOOKSHELF_SECRET_ACCESS_KEY, BOOKSHELF_SECRET_GROUP,
+    ActorType, Admin, BOOKSHELF_ACCESS_KEY_ID, BOOKSHELF_SECRET_ACCESS_KEY, BOOKSHELF_SECRET_GROUP,
 };
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -18,20 +21,21 @@ const PUBLIC_KEY: &str =
 fn write_tls_pair(dir: &Path) -> (PathBuf, PathBuf) {
     let certified =
         rcgen::generate_simple_self_signed(vec!["localhost".to_string(), "127.0.0.1".to_string()])
-            .unwrap();
+            .expect("generate a self-signed certificate");
     let cert_path = dir.join("tls.crt");
     let key_path = dir.join("tls.key");
-    std::fs::write(&cert_path, certified.cert.pem()).unwrap();
-    std::fs::write(&key_path, certified.signing_key.serialize_pem()).unwrap();
+    std::fs::write(&cert_path, certified.cert.pem()).expect("write the test certificate");
+    std::fs::write(&key_path, certified.signing_key.serialize_pem())
+        .expect("write the test private key");
     (cert_path, key_path)
 }
 
 fn key_material(key_path: &Path) -> String {
     std::fs::read_to_string(key_path)
-        .unwrap()
+        .expect("read the test private key")
         .lines()
         .find(|line| !line.starts_with("-----"))
-        .unwrap()
+        .expect("the PEM body must have a non-header line")
         .to_string()
 }
 
@@ -563,8 +567,8 @@ static PORT_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 /// Pick an ephemeral port by binding and immediately releasing it. The server
 /// then binds the same address; the small race is acceptable for a test.
 fn ephemeral_addr() -> String {
-    let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let addr = probe.local_addr().unwrap();
+    let probe = std::net::TcpListener::bind("127.0.0.1:0").expect("bind an ephemeral port");
+    let addr = probe.local_addr().expect("read the bound address");
     drop(probe);
     addr.to_string()
 }
@@ -574,7 +578,7 @@ async fn wait_for_status(client: &reqwest::Client, url: &str) -> serde_json::Val
     for _ in 0..600 {
         match client.get(url).send().await {
             Ok(response) if response.status().is_success() => {
-                return response.json().await.unwrap();
+                return response.json().await.expect("the status body is JSON");
             }
             Ok(response) => {
                 last_error = Some(format!("unexpected status {}", response.status()));
@@ -609,7 +613,7 @@ struct GeneratedPair {
 fn generated_pair() -> GeneratedPair {
     let certified =
         rcgen::generate_simple_self_signed(vec!["localhost".to_string(), "127.0.0.1".to_string()])
-            .unwrap();
+            .expect("generate a self-signed certificate");
     let fingerprint = {
         use sha2::Digest;
         hex::encode(sha2::Sha256::digest(certified.cert.der().as_ref()))
@@ -624,18 +628,21 @@ fn generated_pair() -> GeneratedPair {
 fn write_pair_files(dir: &Path, pair: &GeneratedPair) -> (PathBuf, PathBuf) {
     let cert_path = dir.join("tls.crt");
     let key_path = dir.join("tls.key");
-    std::fs::write(&cert_path, &pair.cert_pem).unwrap();
-    std::fs::write(&key_path, &pair.key_pem).unwrap();
+    std::fs::write(&cert_path, &pair.cert_pem).expect("write the test certificate");
+    std::fs::write(&key_path, &pair.key_pem).expect("write the test private key");
     (cert_path, key_path)
 }
 
 /// Replace a file via a temporary sibling and rename, matching the rotation
 /// procedure documented for operators.
 fn replace_file_atomically(path: &Path, contents: &str) {
-    let file_name = path.file_name().unwrap().to_string_lossy();
+    let file_name = path
+        .file_name()
+        .expect("the rotated file has a name")
+        .to_string_lossy();
     let temporary = path.with_file_name(format!("{file_name}.tmp"));
-    std::fs::write(&temporary, contents).unwrap();
-    std::fs::rename(&temporary, path).unwrap();
+    std::fs::write(&temporary, contents).expect("write the rotated temporary file");
+    std::fs::rename(&temporary, path).expect("publish the rotated file");
 }
 
 #[derive(Debug)]
@@ -653,7 +660,11 @@ impl rustls::client::danger::ServerCertVerifier for CertificateCapture {
         _ocsp_response: &[u8],
         _now: rustls::pki_types::UnixTime,
     ) -> Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
-        *self.cert.lock().unwrap() = Some(end_entity.as_ref().to_vec());
+        *self
+            .cert
+            .lock()
+            .expect("the certificate capture mutex is not poisoned") =
+            Some(end_entity.as_ref().to_vec());
         Ok(rustls::client::danger::ServerCertVerified::assertion())
     }
 
@@ -696,13 +707,14 @@ impl rustls::client::danger::ServerCertVerifier for CertificateCapture {
 /// of the leaf certificate it presented. The request proves the listener
 /// accepts traffic, not just that a handshake can be started.
 fn served_fingerprint(addr: &str) -> Result<String, String> {
+    use sha2::Digest;
     use std::io::{Read, Write};
 
     let captured = std::sync::Arc::new(std::sync::Mutex::new(None));
     let provider = std::sync::Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     let verifier = CertificateCapture {
-        cert: captured.clone(),
-        provider: provider.clone(),
+        cert: std::sync::Arc::clone(&captured),
+        provider: std::sync::Arc::clone(&provider),
     };
     let config = rustls::ClientConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
@@ -717,10 +729,10 @@ fn served_fingerprint(addr: &str) -> Result<String, String> {
     let socket = std::net::TcpStream::connect(addr).map_err(|error| error.to_string())?;
     socket
         .set_read_timeout(Some(Duration::from_secs(5)))
-        .unwrap();
+        .expect("set the socket read timeout");
     socket
         .set_write_timeout(Some(Duration::from_secs(5)))
-        .unwrap();
+        .expect("set the socket write timeout");
     let mut tls = rustls::StreamOwned::new(connection, socket);
     tls.write_all(b"GET /_status HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
         .map_err(|error| error.to_string())?;
@@ -729,10 +741,9 @@ fn served_fingerprint(addr: &str) -> Result<String, String> {
 
     let cert = captured
         .lock()
-        .unwrap()
+        .expect("the certificate capture mutex is not poisoned")
         .clone()
         .ok_or_else(|| "the server presented no certificate".to_string())?;
-    use sha2::Digest;
     Ok(hex::encode(sha2::Sha256::digest(&cert)))
 }
 
@@ -781,10 +792,10 @@ fn plain_status(addr: &str) -> Result<String, String> {
     let mut stream = std::net::TcpStream::connect(addr).map_err(|error| error.to_string())?;
     stream
         .set_read_timeout(Some(Duration::from_secs(5)))
-        .unwrap();
+        .expect("set the socket read timeout");
     stream
         .set_write_timeout(Some(Duration::from_secs(5)))
-        .unwrap();
+        .expect("set the socket write timeout");
     stream
         .write_all(b"GET /_status HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n\r\n")
         .map_err(|error| error.to_string())?;
@@ -815,12 +826,15 @@ fn wait_for_plain_status(addr: &str) -> String {
 fn mock_status_server(status: u16) -> String {
     use std::io::{BufRead, BufReader, Write};
 
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    let endpoint = format!("http://{}", listener.local_addr().unwrap());
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind a mock status port");
+    let endpoint = format!(
+        "http://{}",
+        listener.local_addr().expect("read the mock address")
+    );
     std::thread::spawn(move || {
         for stream in listener.incoming() {
             let Ok(mut stream) = stream else { return };
-            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut reader = BufReader::new(stream.try_clone().expect("clone the mock socket"));
             loop {
                 let mut line = String::new();
                 if reader.read_line(&mut line).unwrap_or(0) == 0 || line == "\r\n" {
@@ -845,8 +859,8 @@ fn spawn_server(
     reload_interval_seconds: Option<u64>,
     extra_env: &[(&str, &str)],
 ) -> std::process::Child {
-    let stderr = std::fs::File::create(log_path).unwrap();
-    let stdout = stderr.try_clone().unwrap();
+    let stderr = std::fs::File::create(log_path).expect("create the server log file");
+    let stdout = stderr.try_clone().expect("clone the server log handle");
     let mut command = std::process::Command::new(env!("CARGO_BIN_EXE_microwave-server"));
     command
         .args(["serve"])
@@ -882,7 +896,11 @@ fn spawn_server(
 
 #[cfg(unix)]
 fn send_signal(child: &std::process::Child, signal: libc::c_int) {
-    let result = unsafe { libc::kill(child.id() as libc::pid_t, signal) };
+    let pid = libc::pid_t::try_from(child.id()).expect("a child pid fits in a pid_t");
+    // SAFETY: `pid` names the child this test spawned and `signal` is one of the
+    // constants passed by the callers; `kill` takes no pointers and only reports
+    // an error, so there is no memory unsafety.
+    let result = unsafe { libc::kill(pid, signal) };
     assert_eq!(
         result,
         0,
@@ -903,9 +921,10 @@ fn wait_for_exit(child: &mut std::process::Child, timeout: Duration) -> std::pro
         if let Some(status) = child.try_wait().expect("try_wait") {
             return status;
         }
-        if std::time::Instant::now() >= deadline {
-            panic!("server did not exit within {timeout:?} after the shutdown signal");
-        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "server did not exit within {timeout:?} after the shutdown signal"
+        );
         std::thread::sleep(Duration::from_millis(25));
     }
 }
@@ -915,7 +934,7 @@ fn wait_for_exit(child: &mut std::process::Child, timeout: Duration) -> std::pro
 fn sighup_during_startup_does_not_terminate() {
     let port_guard = PORT_LOCK
         .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let dir = tempfile::tempdir().unwrap();
     let first = generated_pair();
     let (cert, key) = write_pair_files(dir.path(), &first);
@@ -969,7 +988,7 @@ fn sighup_during_startup_does_not_terminate() {
 fn sighup_on_a_plain_http_listener_is_safe() {
     let port_guard = PORT_LOCK
         .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let dir = tempfile::tempdir().unwrap();
     let log = dir.path().join("server.log");
     let bind = ephemeral_addr();
@@ -999,7 +1018,7 @@ fn sighup_on_a_plain_http_listener_is_safe() {
 fn sigterm_shuts_down_plain_http_gracefully() {
     let port_guard = PORT_LOCK
         .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let dir = tempfile::tempdir().unwrap();
     let log = dir.path().join("server.log");
     let bind = ephemeral_addr();
@@ -1038,7 +1057,7 @@ fn sigterm_shuts_down_plain_http_gracefully() {
 fn sigint_shuts_down_tls_gracefully() {
     let port_guard = PORT_LOCK
         .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let dir = tempfile::tempdir().unwrap();
     let pair = generated_pair();
     let (cert, key) = write_pair_files(dir.path(), &pair);
@@ -1079,7 +1098,7 @@ fn sigint_shuts_down_tls_gracefully() {
 fn sighup_reloads_a_rotated_tls_pair_and_keeps_the_old_one_on_failure() {
     let port_guard = PORT_LOCK
         .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let dir = tempfile::tempdir().unwrap();
     let first = generated_pair();
     let second = generated_pair();
@@ -1126,7 +1145,7 @@ fn sighup_reloads_a_rotated_tls_pair_and_keeps_the_old_one_on_failure() {
 fn periodic_reload_picks_up_a_rotated_tls_pair_without_a_signal() {
     let port_guard = PORT_LOCK
         .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let dir = tempfile::tempdir().unwrap();
     let first = generated_pair();
     let second = generated_pair();
@@ -1156,13 +1175,21 @@ fn periodic_reload_picks_up_a_rotated_tls_pair_without_a_signal() {
 /// Create the bootstrap superuser and its key before the server starts so the
 /// test can sign requests without waiting for and reading generated key files.
 fn seed_pivotal(data_dir: &Path) {
-    let store = microwave_store::SqliteStore::open(&data_dir.join("microwave.db")).unwrap();
+    let store = microwave_store::SqliteStore::open(&data_dir.join("microwave.db"))
+        .expect("open the seeded store");
     let user = store
-        .create_user("pivotal", "pivotal@localhost", "bcrypt", "h", "s", true)
-        .unwrap();
+        .create_user(
+            "pivotal",
+            "pivotal@localhost",
+            "bcrypt",
+            "h",
+            "s",
+            Admin::Yes,
+        )
+        .expect("create the pivotal user");
     store
         .add_actor_key(&user.id, ActorType::User, "default", PUBLIC_KEY)
-        .unwrap();
+        .expect("install the pivotal public key");
 }
 
 fn signed_headers(method: &str, path: &str, body: &[u8]) -> Vec<(String, String)> {
@@ -1176,7 +1203,7 @@ fn signed_headers(method: &str, path: &str, body: &[u8]) -> Vec<(String, String)
         api_version: Some("2"),
         version: SignVersion::V1_3,
     };
-    let signed = sign_request(PRIVATE_KEY, &canonical).unwrap();
+    let signed = sign_request(PRIVATE_KEY, &canonical).expect("sign the test request");
     let encoded = STANDARD.encode(signed.signature);
     let mut headers = vec![
         (
@@ -1191,7 +1218,7 @@ fn signed_headers(method: &str, path: &str, body: &[u8]) -> Vec<(String, String)
     for (index, chunk) in encoded.as_bytes().chunks(60).enumerate() {
         headers.push((
             format!("x-ops-authorization-{}", index + 1),
-            String::from_utf8(chunk.to_vec()).unwrap(),
+            String::from_utf8(chunk.to_vec()).expect("the base64 signature is ASCII"),
         ));
     }
     headers
@@ -1201,7 +1228,7 @@ fn signed_headers(method: &str, path: &str, body: &[u8]) -> Vec<(String, String)
 async fn http2_tls_urls_use_the_request_authority() {
     let port_guard = PORT_LOCK
         .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let dir = tempfile::tempdir().unwrap();
     seed_pivotal(dir.path());
     let (cert, key) = write_tls_pair(dir.path());
@@ -1274,7 +1301,7 @@ async fn http2_tls_urls_use_the_request_authority() {
 async fn plain_http_listener_serves_status_and_does_not_serve_https() {
     let port_guard = PORT_LOCK
         .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let dir = tempfile::tempdir().unwrap();
     let bind = ephemeral_addr();
 
@@ -1321,7 +1348,7 @@ async fn plain_http_listener_serves_status_and_does_not_serve_https() {
 async fn tls_listener_serves_https_and_rejects_plain_http() {
     let port_guard = PORT_LOCK
         .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner());
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let dir = tempfile::tempdir().unwrap();
     let (cert, key) = write_tls_pair(dir.path());
     let bind = ephemeral_addr();

@@ -17,7 +17,7 @@ const SERVICE_NAME: &str = "microwave_cli";
 
 /// A PostgreSQL connection URL with passwords removed, plus the secrets
 /// needed for the child process environment.
-pub struct PgTarget {
+pub(crate) struct PgTarget {
     url: String,
     password: Option<String>,
     service_file: Option<tempfile::NamedTempFile>,
@@ -31,7 +31,7 @@ impl PgTarget {
     /// Supports both the authority form (`postgres://user:pass@host/db`) and
     /// libpq/sqlx query parameters (`?host=...&port=...&user=...&dbname=...`).
     /// Non-secret query parameters are preserved for the client tool.
-    pub fn parse(database_url: &str) -> Result<Self, CtlError> {
+    pub(crate) fn parse(database_url: &str) -> Result<Self, CtlError> {
         let mut parsed = Url::parse(database_url).map_err(|_| invalid_url())?;
         if parsed.scheme() != "postgres" && parsed.scheme() != "postgresql" {
             return Err(invalid_url());
@@ -118,7 +118,7 @@ impl PgTarget {
         } else {
             parsed.set_query(Some(&kept_query));
         }
-        parsed.set_password(None).map_err(|_| invalid_url())?;
+        parsed.set_password(None).map_err(|()| invalid_url())?;
 
         let host = host.unwrap_or_else(|| "localhost".to_string());
         let port = port.unwrap_or(5432);
@@ -144,17 +144,17 @@ impl PgTarget {
     }
 
     /// Sanitized URL safe to pass in argv and print.
-    pub fn url(&self) -> &str {
+    pub(crate) fn url(&self) -> &str {
         &self.url
     }
 
     /// Human-readable `user@host:port/database`, never including a password.
-    pub fn display(&self) -> &str {
+    pub(crate) fn display(&self) -> &str {
         &self.display
     }
 
     /// Database name from the URL or `dbname` query parameter.
-    pub fn database(&self) -> Option<&str> {
+    pub(crate) fn database(&self) -> Option<&str> {
         self.database.as_deref()
     }
 
@@ -163,7 +163,7 @@ impl PgTarget {
     /// libpq has no `PGSSLPASSWORD` environment variable, so an `sslpassword`
     /// query parameter is written to a temporary service file with mode
     /// `0600` and referenced through `PGSERVICEFILE`/`PGSERVICE`.
-    pub fn apply_environment(&self, command: &mut Command) {
+    pub(crate) fn apply_environment(&self, command: &mut Command) {
         if let Some(password) = &self.password {
             command.env("PGPASSWORD", password);
         }
@@ -206,8 +206,8 @@ fn create_service_file(
             ))
         })?;
     writeln!(file, "[{SERVICE_NAME}]")
-        .and_then(|_| writeln!(file, "sslpassword={}", conninfo_quote(password)))
-        .and_then(|_| file.flush())
+        .and_then(|()| writeln!(file, "sslpassword={}", conninfo_quote(password)))
+        .and_then(|()| file.flush())
         .map_err(|error| {
             CtlError::message(format!(
                 "failed to write temporary PostgreSQL service file: {error}"
@@ -236,7 +236,7 @@ fn conninfo_quote(value: &str) -> String {
 /// Percent-decode a database name for display and archive comparison.
 ///
 /// A literal `%` that does not start a valid escape is preserved.
-pub fn normalize_database_name(value: &str) -> String {
+pub(crate) fn normalize_database_name(value: &str) -> String {
     percent_decode(value.trim_start_matches('/')).unwrap_or_else(|_| value.to_string())
 }
 
@@ -387,9 +387,8 @@ mod tests {
 
     #[test]
     fn rejects_non_postgres_urls_without_echoing_them() {
-        let error = match PgTarget::parse("mysql://user:secret@db/microwave") {
-            Ok(_) => panic!("non-postgres URL should be rejected"),
-            Err(error) => error,
+        let Err(error) = PgTarget::parse("mysql://user:secret@db/microwave") else {
+            panic!("non-postgres URL should be rejected");
         };
         let message = error.to_string();
         assert!(!message.contains("secret"));

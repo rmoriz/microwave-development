@@ -1,5 +1,5 @@
 use async_trait::async_trait;
-use microwave_store::{KvRepository, StoreError, MAINTENANCE_KV_KEY};
+use microwave_store::{KvRepository, MaintenanceMode, StoreError, MAINTENANCE_KV_KEY};
 
 use crate::store::{db, now, PostgresStore};
 
@@ -41,8 +41,11 @@ impl KvRepository for PostgresStore {
         Ok(self.get_kv(MAINTENANCE_KV_KEY).await?.as_deref() == Some("true"))
     }
 
-    async fn set_maintenance_enabled(&self, enabled: bool) -> Result<(), StoreError> {
-        self.set_kv(MAINTENANCE_KV_KEY, if enabled { "true" } else { "false" })
-            .await
+    async fn set_maintenance_enabled(&self, enabled: MaintenanceMode) -> Result<(), StoreError> {
+        self.set_kv(
+            MAINTENANCE_KV_KEY,
+            if enabled.as_bool() { "true" } else { "false" },
+        )
+        .await
     }
 }

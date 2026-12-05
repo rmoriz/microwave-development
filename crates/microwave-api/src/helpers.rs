@@ -1,14 +1,28 @@
+//! Shared handler helpers: authorization checks, URL building and request
+//! parsing.
 use crate::{ApiError, AppState, AuthContext};
 use axum::http::{header, HeaderMap, HeaderValue};
 use microwave_store::{Org, Permission};
 use serde_json::Value;
+use std::fmt::Write as _;
 
+/// The organization the request is scoped to.
+///
+/// # Errors
+///
+/// Returns `400 Bad Request` when the request carries no organization, which is
+/// the case for the global `/users` and `/organizations` routes.
 pub fn organization(auth: &AuthContext) -> Result<&Org, ApiError> {
     auth.org
         .as_ref()
         .ok_or_else(|| ApiError::bad_request("organization is required"))
 }
 
+/// The absolute base URL of this server for the current request.
+///
+/// Trusted `X-Forwarded-Host`/`X-Forwarded-Proto` headers win over the `Host`
+/// header and the listener configuration, so absolute links stay correct behind
+/// a reverse proxy.
 pub fn base_url(headers: &HeaderMap, state: &AppState) -> String {
     // Forwarded headers are single-valued at this point: the HTTP edge
     // normalizes trusted proxies and removes them from untrusted peers. Still
@@ -29,14 +43,16 @@ pub fn base_url(headers: &HeaderMap, state: &AppState) -> String {
     // returned by the native TLS listener are https.
     let proto = first_forwarded(headers, "x-forwarded-proto")
         .filter(|value| value.eq_ignore_ascii_case("http") || value.eq_ignore_ascii_case("https"))
-        .map(str::to_ascii_lowercase)
-        .unwrap_or_else(|| {
-            if state.config.server.tls.is_enabled() {
-                "https".to_string()
-            } else {
-                "http".to_string()
-            }
-        });
+        .map_or_else(
+            || {
+                if state.config.server.tls.is_enabled() {
+                    "https".to_string()
+                } else {
+                    "http".to_string()
+                }
+            },
+            str::to_ascii_lowercase,
+        );
     format!("{proto}://{host}")
 }
 
@@ -64,6 +80,11 @@ fn valid_host(value: &str) -> Option<&str> {
 /// Upstream's `create_from_json/3` sets `Location` to the absolute URI of the
 /// newly created (or renamed) resource. Handlers must keep their JSON body
 /// unchanged and only attach this header.
+///
+/// # Errors
+///
+/// Returns `500 Internal Server Error` when the encoded URI is not a valid
+/// header value.
 pub fn location_headers(uri: &str) -> Result<HeaderMap, ApiError> {
     // RFC 7231 defines `Location` as a URI-reference, i.e. ASCII. Data bag
     // names may contain Unicode, so percent-encode anything outside the URI
@@ -86,14 +107,20 @@ fn encode_uri_reference(uri: &str) -> String {
                 b'"' | b'<' | b'>' | b'\\' | b'^' | b'`' | b'{' | b'|' | b'}'
             );
         if allowed {
-            encoded.push(byte as char);
+            encoded.push(char::from(byte));
         } else {
-            encoded.push_str(&format!("%{byte:02X}"));
+            let _ = write!(encoded, "%{byte:02X}");
         }
     }
     encoded
 }
 
+/// The `authz_id` of the named organization container.
+///
+/// # Errors
+///
+/// Returns `404 Not Found` when the container does not exist, or the store
+/// error wrapped as `500`.
 pub async fn container_authz(
     state: &AppState,
     org: &Org,
@@ -108,6 +135,14 @@ pub async fn container_authz(
         .authz_id)
 }
 
+/// Require `permission` on the given authorization object.
+///
+/// The configured superuser bypasses the check.
+///
+/// # Errors
+///
+/// Returns `403 Forbidden` when the principal lacks the permission, or the
+/// store error wrapped as `500`.
 pub async fn require_permission(
     state: &AppState,
     auth: &AuthContext,
@@ -132,6 +167,7 @@ pub async fn require_permission(
     }
 }
 
+/// Whether the request authenticated as the configured platform superuser.
 pub fn is_superuser(auth: &AuthContext) -> bool {
     auth.is_superuser
 }
@@ -149,6 +185,11 @@ pub fn is_configured_superuser(state: &AppState, username: &str) -> bool {
 /// Upstream authorizes `GET/POST /users` and `GET/POST /organizations` through
 /// the `users` and `organizations` containers; the superuser bypasses the
 /// check like it does everywhere else.
+///
+/// # Errors
+///
+/// Returns `500` when the global container row is missing (a bootstrap that did
+/// not complete) and otherwise what [`require_permission`] returns.
 pub async fn require_global_container_permission(
     state: &AppState,
     auth: &AuthContext,
@@ -175,6 +216,11 @@ pub async fn require_global_container_permission(
     require_permission(state, auth, &container.authz_id, permission).await
 }
 
+/// Require the configured platform superuser.
+///
+/// # Errors
+///
+/// Returns `403 Forbidden` for every other principal.
 pub fn require_superuser(auth: &AuthContext) -> Result<(), ApiError> {
     if is_superuser(auth) {
         Ok(())
@@ -185,6 +231,11 @@ pub fn require_superuser(auth: &AuthContext) -> Result<(), ApiError> {
 
 /// Validate a `public_key` member. A missing or JSON null value means "no key
 /// was supplied"; every other value must be a valid PEM public key.
+///
+/// # Errors
+///
+/// Returns `400 Bad Request` when `public_key` is neither absent nor a valid
+/// PEM public key.
 pub fn parse_public_key(body: &Value) -> Result<Option<String>, ApiError> {
     match body.get("public_key") {
         None | Some(Value::Null) => Ok(None),
@@ -210,12 +261,18 @@ mod tests {
     use microwave_store::SqliteStore;
     use std::sync::Arc;
 
-    fn state(tls_enabled: bool) -> AppState {
+    fn plain_state() -> AppState {
+        state_from(Config::default())
+    }
+
+    fn tls_state() -> AppState {
         let mut config = Config::default();
-        if tls_enabled {
-            config.server.tls.cert_path = Some("/tmp/tls.crt".into());
-            config.server.tls.key_path = Some("/tmp/tls.key".into());
-        }
+        config.server.tls.cert_path = Some("/tmp/tls.crt".into());
+        config.server.tls.key_path = Some("/tmp/tls.key".into());
+        state_from(config)
+    }
+
+    fn state_from(config: Config) -> AppState {
         let store = Arc::new(SqliteStore::open_in_memory().unwrap());
         let object_store: Arc<dyn ObjectStore + Send + Sync> = Arc::new(LocalObjectStore::new(
             std::env::temp_dir().join("mw-helpers-test"),
@@ -239,7 +296,7 @@ mod tests {
     #[test]
     fn base_url_uses_https_for_a_native_tls_listener() {
         assert_eq!(
-            base_url(&headers(Some("chef.example.com"), None), &state(true)),
+            base_url(&headers(Some("chef.example.com"), None), &tls_state()),
             "https://chef.example.com"
         );
     }
@@ -247,11 +304,11 @@ mod tests {
     #[test]
     fn base_url_falls_back_to_the_configured_bind() {
         assert_eq!(
-            base_url(&headers(None, None), &state(true)),
+            base_url(&headers(None, None), &tls_state()),
             "https://0.0.0.0:8000"
         );
         assert_eq!(
-            base_url(&headers(None, None), &state(false)),
+            base_url(&headers(None, None), &plain_state()),
             "http://0.0.0.0:8000"
         );
     }
@@ -261,14 +318,14 @@ mod tests {
         assert_eq!(
             base_url(
                 &headers(Some("chef.example.com"), Some("http")),
-                &state(true)
+                &tls_state()
             ),
             "http://chef.example.com"
         );
         assert_eq!(
             base_url(
                 &headers(Some("chef.example.com"), Some("https")),
-                &state(false)
+                &plain_state()
             ),
             "https://chef.example.com"
         );
@@ -281,7 +338,7 @@ mod tests {
             "x-forwarded-host",
             HeaderValue::from_static("chef.example.com"),
         );
-        assert_eq!(base_url(&headers, &state(true)), "https://chef.example.com");
+        assert_eq!(base_url(&headers, &tls_state()), "https://chef.example.com");
     }
 }
 

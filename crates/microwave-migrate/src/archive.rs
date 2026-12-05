@@ -28,13 +28,13 @@
 
 use crate::{
     export_postgres_with_options, export_with_options, import_database_with_compression,
-    import_postgres_with_compression, read_snapshot, Compression, MigrateError, Snapshot,
-    DATABASE_FILE,
+    import_postgres_with_compression, read_snapshot, Compression, MigrateError, SecretExport,
+    Snapshot, DATABASE_FILE,
 };
 use flate2::write::GzEncoder;
 use flate2::Compression as GzipLevel;
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, File, OpenOptions};
 use std::io::{BufWriter, Read, Write};
 use std::path::{Component, Path, PathBuf};
@@ -173,27 +173,49 @@ struct BookshelfSwap {
 
 /// Export a local SQLite data directory and its `bookshelf/` tree with
 /// secrets redacted.
+///
+/// # Errors
+///
+/// Returns the [`crate::export_with_options`] failures, plus
+/// [`MigrateError::Archive`] when the staging directory cannot be created or a
+/// bookshelf entry is not a regular file or directory, and
+/// [`MigrateError::Write`] when the archive cannot be written.
 pub fn export_archive(data_dir: &Path, output: &Path) -> Result<(), MigrateError> {
-    export_archive_with_options(data_dir, output, false)
+    export_archive_with_options(data_dir, output, SecretExport::Omit)
 }
 
 /// Export a local SQLite data directory and its `bookshelf/` tree.
+///
+/// # Errors
+///
+/// Returns the [`crate::export_with_options`] failures, plus
+/// [`MigrateError::Archive`] for an unusable staging directory or a bookshelf
+/// entry that is not a regular file, and [`MigrateError::Write`] when the
+/// archive cannot be written.
 pub fn export_archive_with_options(
     data_dir: &Path,
     output: &Path,
-    include_secrets: bool,
+    secrets: SecretExport,
 ) -> Result<(), MigrateError> {
-    export_archive_with_private_keys(data_dir, output, include_secrets, None)
+    export_archive_with_private_keys(data_dir, output, secrets, None)
 }
 
 /// Export a local SQLite data directory with an explicit private-key manifest.
 ///
 /// Passing `None` is identical to [`export_archive_with_options`] and never
 /// reads private material.
+///
+/// # Errors
+///
+/// Returns the [`crate::export_with_options`] failures, plus
+/// [`MigrateError::Archive`] for an unusable staging directory or a bookshelf
+/// entry that is not a regular file, [`MigrateError::Read`] when a manifest
+/// file cannot be read, and [`MigrateError::Write`] when the archive cannot be
+/// written.
 pub fn export_archive_with_private_keys(
     data_dir: &Path,
     output: &Path,
-    include_secrets: bool,
+    secrets: SecretExport,
     private_keys: Option<&PrivateKeyExportOptions>,
 ) -> Result<(), MigrateError> {
     let scratch = tempfile::tempdir().map_err(|error| {
@@ -202,7 +224,7 @@ pub fn export_archive_with_private_keys(
         ))
     })?;
     let snapshot = scratch.path().join(ARCHIVE_SNAPSHOT_ENTRY);
-    export_with_options(data_dir, &snapshot, include_secrets)?;
+    export_with_options(data_dir, &snapshot, secrets)?;
     let private_files = match private_keys {
         Some(options) => collect_private_files(data_dir, options)?,
         None => Vec::new(),
@@ -217,12 +239,19 @@ pub fn export_archive_with_private_keys(
 
 /// Export a PostgreSQL metadata store plus a local bookshelf directory with
 /// secrets redacted.
+///
+/// # Errors
+///
+/// Returns [`MigrateError::Archive`] when `bookshelf_dir` is not a directory,
+/// the PostgreSQL export failures of
+/// [`crate::export_postgres_with_options`], and [`MigrateError::Write`] when
+/// the archive cannot be written.
 pub fn export_archive_postgres(
     database_url: &str,
     bookshelf_dir: &Path,
     output: &Path,
 ) -> Result<(), MigrateError> {
-    export_archive_postgres_with_options(database_url, bookshelf_dir, output, false)
+    export_archive_postgres_with_options(database_url, bookshelf_dir, output, SecretExport::Omit)
 }
 
 /// Export a PostgreSQL metadata store plus a local bookshelf directory.
@@ -230,27 +259,36 @@ pub fn export_archive_postgres(
 /// `bookshelf_dir` must point at the local object-store root (normally
 /// `<data_dir>/bookshelf`). For S3- or Garage-backed deployments there is no
 /// local tree to copy; replicate the bucket instead.
+///
+/// # Errors
+///
+/// Returns [`MigrateError::Archive`] when `bookshelf_dir` is not a directory,
+/// the PostgreSQL export failures of
+/// [`crate::export_postgres_with_options`], and [`MigrateError::Write`] when
+/// the archive cannot be written.
 pub fn export_archive_postgres_with_options(
     database_url: &str,
     bookshelf_dir: &Path,
     output: &Path,
-    include_secrets: bool,
+    secrets: SecretExport,
 ) -> Result<(), MigrateError> {
-    export_archive_postgres_with_private_keys(
-        database_url,
-        bookshelf_dir,
-        output,
-        include_secrets,
-        None,
-    )
+    export_archive_postgres_with_private_keys(database_url, bookshelf_dir, output, secrets, None)
 }
 
 /// Export a PostgreSQL metadata store with an explicit private-key manifest.
+///
+/// # Errors
+///
+/// Returns [`MigrateError::Archive`] when `bookshelf_dir` is not a directory,
+/// the PostgreSQL export failures of
+/// [`crate::export_postgres_with_options`], [`MigrateError::Read`] when a
+/// manifest file cannot be read, and [`MigrateError::Write`] when the archive
+/// cannot be written.
 pub fn export_archive_postgres_with_private_keys(
     database_url: &str,
     bookshelf_dir: &Path,
     output: &Path,
-    include_secrets: bool,
+    secrets: SecretExport,
     private_keys: Option<&PrivateKeyExportOptions>,
 ) -> Result<(), MigrateError> {
     if !bookshelf_dir.is_dir() {
@@ -274,7 +312,7 @@ pub fn export_archive_postgres_with_private_keys(
         ))
     })?;
     let snapshot = scratch.path().join(ARCHIVE_SNAPSHOT_ENTRY);
-    export_postgres_with_options(database_url, &snapshot, include_secrets)?;
+    export_postgres_with_options(database_url, &snapshot, secrets)?;
     write_archive(output, &snapshot, Some(bookshelf_dir), &private_files)
 }
 
@@ -432,6 +470,13 @@ fn sanitize_private_name(name: &str) -> String {
 ///
 /// The CLI uses this to warn before a partial (`secrets_included: false`)
 /// restore. It does not extract bookshelf or private material.
+///
+/// # Errors
+///
+/// Returns [`MigrateError::Read`] when the archive cannot be opened,
+/// [`MigrateError::Archive`] when it is a truncated or oversized tar stream or
+/// lacks `snapshot.json`, and [`MigrateError::InvalidJson`] when that member is
+/// not a snapshot envelope.
 pub fn archive_secrets_included(input: &Path) -> Result<bool, MigrateError> {
     let file = File::open(input).map_err(|source| MigrateError::Read {
         path: input.to_path_buf(),
@@ -469,11 +514,23 @@ pub fn archive_secrets_included(input: &Path) -> Result<bool, MigrateError> {
 /// The archive is fully validated and extracted to staging first. The database
 /// import then runs in one transaction, and the staged bookshelf replaces the
 /// target `bookshelf/` only after that succeeds.
+///
+/// # Errors
+///
+/// Returns [`MigrateError::Write`] when the data directory or staging area
+/// cannot be created, [`MigrateError::Archive`] for an unreadable, oversized,
+/// unsafe, or incomplete archive, the
+/// [`crate::import_database_with_compression`] failures, and
+/// [`MigrateError::Read`] / [`MigrateError::Write`] from the bookshelf swap.
 pub fn import_archive(data_dir: &Path, input: &Path) -> Result<(), MigrateError> {
     import_archive_with_compression(data_dir, input, Compression::default())
 }
 
 /// Import an archive into a local SQLite data directory.
+///
+/// # Errors
+///
+/// Returns the same variants as [`import_archive`].
 pub fn import_archive_with_compression(
     data_dir: &Path,
     input: &Path,
@@ -489,6 +546,13 @@ pub fn import_archive_with_compression(
 
 /// Import an archive into SQLite and restore any private key/certificate
 /// material under the configured target paths or `secrets_dir`.
+///
+/// # Errors
+///
+/// Returns the [`import_archive`] failures, plus [`MigrateError::Archive`] when
+/// a private destination is unsafe or conflicts with an existing file without
+/// `force`, and [`MigrateError::Read`] / [`MigrateError::Write`] while staging
+/// or committing private files.
 pub fn import_archive_with_private_keys(
     data_dir: &Path,
     input: &Path,
@@ -515,7 +579,7 @@ pub fn import_archive_with_private_keys(
     preflight_bookshelf(
         extracted.bookshelf.as_deref(),
         &bookshelf_target,
-        private_keys.force,
+        private_keys,
     )?;
     let staged_private = stage_private_files(&private_plan)?;
 
@@ -539,7 +603,7 @@ pub fn import_archive_with_private_keys(
         }
     }
 
-    if let Err(error) = commit_staged_private_files(staged_private, private_keys.force) {
+    if let Err(error) = commit_staged_private_files(staged_private, private_keys) {
         if let Some(swap) = bookshelf_swap {
             rollback_bookshelf_swap(swap);
         }
@@ -557,6 +621,14 @@ pub fn import_archive_with_private_keys(
 /// `bookshelf_dir` is the local object-store root to replace. A PostgreSQL
 /// metadata export created from an S3/Garage deployment has no local blobs;
 /// use bucket replication for those deployments.
+///
+/// # Errors
+///
+/// Returns [`MigrateError::Write`] when the parent directory or staging area
+/// cannot be created, [`MigrateError::Archive`] for an unreadable, oversized,
+/// unsafe, or incomplete archive, the
+/// [`crate::import_postgres_with_compression`] failures, and
+/// [`MigrateError::Read`] / [`MigrateError::Write`] from the bookshelf swap.
 pub fn import_archive_postgres(
     database_url: &str,
     bookshelf_dir: &Path,
@@ -571,6 +643,10 @@ pub fn import_archive_postgres(
 }
 
 /// Import an archive into PostgreSQL and restore its bookshelf tree.
+///
+/// # Errors
+///
+/// Returns the same variants as [`import_archive_postgres`].
 pub fn import_archive_postgres_with_compression(
     database_url: &str,
     bookshelf_dir: &Path,
@@ -588,6 +664,13 @@ pub fn import_archive_postgres_with_compression(
 
 /// Import an archive into PostgreSQL and restore private key/certificate
 /// material under the configured target paths or `secrets_dir`.
+///
+/// # Errors
+///
+/// Returns the [`import_archive_postgres`] failures, plus
+/// [`MigrateError::Archive`] when a private destination is unsafe or conflicts
+/// with an existing file without `force`, and [`MigrateError::Read`] /
+/// [`MigrateError::Write`] while staging or committing private files.
 pub fn import_archive_postgres_with_private_keys(
     database_url: &str,
     bookshelf_dir: &Path,
@@ -619,11 +702,7 @@ pub fn import_archive_postgres_with_private_keys(
         .unwrap_or_else(|| Path::new("."));
     let extracted = extract_archive(input, staging.path())?;
     let private_plan = plan_private_files(&extracted.secrets, default_data_dir, private_keys)?;
-    preflight_bookshelf(
-        extracted.bookshelf.as_deref(),
-        bookshelf_dir,
-        private_keys.force,
-    )?;
+    preflight_bookshelf(extracted.bookshelf.as_deref(), bookshelf_dir, private_keys)?;
     let staged_private = stage_private_files(&private_plan)?;
 
     if let Err(error) =
@@ -644,7 +723,7 @@ pub fn import_archive_postgres_with_private_keys(
         }
     }
 
-    if let Err(error) = commit_staged_private_files(staged_private, private_keys.force) {
+    if let Err(error) = commit_staged_private_files(staged_private, private_keys) {
         if let Some(swap) = bookshelf_swap {
             rollback_bookshelf_swap(swap);
         }
@@ -662,6 +741,31 @@ struct ExtractedArchive {
     secrets: Vec<ExtractedPrivateFile>,
 }
 
+/// Staging destinations for the members an archive may carry.
+struct ArchiveStagingPaths {
+    snapshot: PathBuf,
+    bookshelf: PathBuf,
+    secrets: PathBuf,
+    secrets_manifest: PathBuf,
+}
+
+/// An archive member group the extractor tracks for its completeness checks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum ArchiveMember {
+    Snapshot,
+    Bookshelf,
+    Secrets,
+    Manifest,
+}
+
+/// What the extractor has seen so far while walking the archive.
+#[derive(Default)]
+struct ExtractionProgress {
+    seen: HashSet<ArchiveMember>,
+    total_bytes: u64,
+    secret_staging_paths: Vec<PathBuf>,
+}
+
 fn extract_archive(input: &Path, staging: &Path) -> Result<ExtractedArchive, MigrateError> {
     let file = File::open(input).map_err(|source| MigrateError::Read {
         path: input.to_path_buf(),
@@ -669,17 +773,13 @@ fn extract_archive(input: &Path, staging: &Path) -> Result<ExtractedArchive, Mig
     })?;
     let decoder = flate2::read::GzDecoder::new(file);
     let mut archive = tar::Archive::new(decoder);
-
-    let snapshot_path = staging.join(ARCHIVE_SNAPSHOT_ENTRY);
-    let bookshelf_path = staging.join(ARCHIVE_BOOKSHELF_PREFIX);
-    let secrets_path = staging.join(ARCHIVE_SECRETS_PREFIX);
-    let secrets_manifest_path = staging.join(ARCHIVE_SECRETS_MANIFEST);
-    let mut seen_snapshot = false;
-    let mut seen_bookshelf = false;
-    let mut seen_secrets = false;
-    let mut seen_manifest = false;
-    let mut secret_staging_paths = Vec::new();
-    let mut total_bytes = 0_u64;
+    let paths = ArchiveStagingPaths {
+        snapshot: staging.join(ARCHIVE_SNAPSHOT_ENTRY),
+        bookshelf: staging.join(ARCHIVE_BOOKSHELF_PREFIX),
+        secrets: staging.join(ARCHIVE_SECRETS_PREFIX),
+        secrets_manifest: staging.join(ARCHIVE_SECRETS_MANIFEST),
+    };
+    let mut progress = ExtractionProgress::default();
     let mut entry_count = 0_usize;
 
     let entries = archive.entries().map_err(archive_error)?;
@@ -687,267 +787,303 @@ fn extract_archive(input: &Path, staging: &Path) -> Result<ExtractedArchive, Mig
         entry_count += 1;
         check_entry_count(entry_count)?;
         let mut entry = entry.map_err(archive_error)?;
-        let raw_path = entry.path().map_err(archive_error)?.into_owned();
-        let path = safe_archive_path(&raw_path).ok_or_else(|| {
-            MigrateError::Archive(format!(
-                "rejected archive entry {:?}: absolute paths, '..', and empty names are not allowed",
-                raw_path.display()
-            ))
+        let path = allowed_entry_path(&entry)?;
+        extract_entry(&mut entry, &path, staging, &paths, &mut progress)?;
+    }
+
+    finish_extraction(staging, &paths, &progress)
+}
+
+/// Reject an entry whose name or type is outside the archive allowlist.
+fn allowed_entry_path<R: Read>(entry: &tar::Entry<'_, R>) -> Result<PathBuf, MigrateError> {
+    let raw_path = entry.path().map_err(archive_error)?.into_owned();
+    let path = safe_archive_path(&raw_path).ok_or_else(|| {
+        MigrateError::Archive(format!(
+            "rejected archive entry {:?}: absolute paths, '..', and empty names are not allowed",
+            raw_path.display()
+        ))
+    })?;
+    let entry_type = entry.header().entry_type();
+    if !(entry_type.is_file() || entry_type.is_dir()) {
+        return Err(MigrateError::Archive(format!(
+            "rejected archive entry {:?}: only regular files and directories are allowed \
+             (symlinks, hard links, and special files are not)",
+            path.display()
+        )));
+    }
+
+    let is_snapshot = path == Path::new(ARCHIVE_SNAPSHOT_ENTRY);
+    let is_bookshelf_root = path == Path::new(ARCHIVE_BOOKSHELF_PREFIX);
+    let is_bookshelf_member = path.starts_with(ARCHIVE_BOOKSHELF_PREFIX) && !is_bookshelf_root;
+    let is_secrets_root = path == Path::new(ARCHIVE_SECRETS_PREFIX);
+    let is_secrets_files_root = path == Path::new(ARCHIVE_SECRETS_FILES_PREFIX);
+    let is_manifest = path == Path::new(ARCHIVE_SECRETS_MANIFEST);
+    let is_secret_member = path.starts_with(ARCHIVE_SECRETS_FILES_PREFIX) && !is_secrets_files_root;
+    let allowed = is_snapshot
+        || is_bookshelf_root
+        || is_bookshelf_member
+        || is_secrets_root
+        || is_secrets_files_root
+        || is_manifest
+        || is_secret_member;
+    if !allowed {
+        return Err(MigrateError::Archive(format!(
+            "rejected archive entry {:?}: only {ARCHIVE_SNAPSHOT_ENTRY}, \
+             {ARCHIVE_BOOKSHELF_PREFIX}/, and {ARCHIVE_SECRETS_PREFIX}/ are allowed",
+            path.display()
+        )));
+    }
+    Ok(path)
+}
+
+/// Extract one allowlisted archive entry into `staging`.
+fn extract_entry<R: Read>(
+    entry: &mut tar::Entry<'_, R>,
+    path: &Path,
+    staging: &Path,
+    paths: &ArchiveStagingPaths,
+    progress: &mut ExtractionProgress,
+) -> Result<(), MigrateError> {
+    if path == Path::new(ARCHIVE_SNAPSHOT_ENTRY) {
+        return extract_snapshot_entry(entry, path, &paths.snapshot, progress);
+    }
+    if path == Path::new(ARCHIVE_BOOKSHELF_PREFIX) {
+        return extract_bookshelf_root_entry(entry, &paths.bookshelf, progress);
+    }
+    if path.starts_with(ARCHIVE_BOOKSHELF_PREFIX) {
+        return extract_bookshelf_member(entry, path, &paths.bookshelf, progress);
+    }
+    if path == Path::new(ARCHIVE_SECRETS_PREFIX) || path == Path::new(ARCHIVE_SECRETS_FILES_PREFIX)
+    {
+        return extract_secrets_dir_entry(entry, path, staging, &paths.secrets, progress);
+    }
+    if path == Path::new(ARCHIVE_SECRETS_MANIFEST) {
+        return extract_manifest_entry(entry, path, &paths.secrets_manifest, progress);
+    }
+    extract_secret_payload(entry, path, staging, progress)
+}
+
+/// Write one entry to a new file, mapping I/O failures to [`MigrateError::Write`].
+fn write_entry<R: Read>(entry: &mut R, destination: &Path) -> Result<(), MigrateError> {
+    let mut output = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(destination)
+        .map_err(|source| MigrateError::Write {
+            path: destination.to_path_buf(),
+            source,
         })?;
-        let entry_type = entry.header().entry_type();
-        if !(entry_type.is_file() || entry_type.is_dir()) {
-            return Err(MigrateError::Archive(format!(
-                "rejected archive entry {:?}: only regular files and directories are allowed \
-                 (symlinks, hard links, and special files are not)",
-                path.display()
-            )));
-        }
+    std::io::copy(entry, &mut output).map_err(|source| MigrateError::Write {
+        path: destination.to_path_buf(),
+        source,
+    })?;
+    output.flush().map_err(|source| MigrateError::Write {
+        path: destination.to_path_buf(),
+        source,
+    })
+}
 
-        let is_snapshot = path == Path::new(ARCHIVE_SNAPSHOT_ENTRY);
-        let is_bookshelf_root = path == Path::new(ARCHIVE_BOOKSHELF_PREFIX);
-        let is_bookshelf_member = path.starts_with(ARCHIVE_BOOKSHELF_PREFIX) && !is_bookshelf_root;
-        let is_secrets_root = path == Path::new(ARCHIVE_SECRETS_PREFIX);
-        let is_secrets_files_root = path == Path::new(ARCHIVE_SECRETS_FILES_PREFIX);
-        let is_manifest = path == Path::new(ARCHIVE_SECRETS_MANIFEST);
-        let is_secret_member =
-            path.starts_with(ARCHIVE_SECRETS_FILES_PREFIX) && !is_secrets_files_root;
-        let allowed = is_snapshot
-            || is_bookshelf_root
-            || is_bookshelf_member
-            || is_secrets_root
-            || is_secrets_files_root
-            || is_manifest
-            || is_secret_member;
-        if !allowed {
-            return Err(MigrateError::Archive(format!(
-                "rejected archive entry {:?}: only {ARCHIVE_SNAPSHOT_ENTRY}, \
-                 {ARCHIVE_BOOKSHELF_PREFIX}/, and {ARCHIVE_SECRETS_PREFIX}/ are allowed",
-                path.display()
-            )));
-        }
+fn extract_snapshot_entry<R: Read>(
+    entry: &mut tar::Entry<'_, R>,
+    path: &Path,
+    destination: &Path,
+    progress: &mut ExtractionProgress,
+) -> Result<(), MigrateError> {
+    if progress.seen.contains(&ArchiveMember::Snapshot) || entry.header().entry_type().is_dir() {
+        return Err(MigrateError::Archive(
+            "archive contains more than one snapshot.json or a directory named snapshot.json"
+                .into(),
+        ));
+    }
+    progress.seen.insert(ArchiveMember::Snapshot);
+    let size = entry.header().size().map_err(archive_error)?;
+    check_entry_size(size, &mut progress.total_bytes, path)?;
+    write_entry(entry, destination)
+}
 
-        if is_snapshot {
-            if seen_snapshot || entry_type.is_dir() {
-                return Err(MigrateError::Archive(
-                    "archive contains more than one snapshot.json or a directory named snapshot.json"
-                        .into(),
-                ));
-            }
-            seen_snapshot = true;
-            let size = entry.header().size().map_err(archive_error)?;
-            check_entry_size(size, &mut total_bytes, &path)?;
-            let mut output = OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&snapshot_path)
-                .map_err(|source| MigrateError::Write {
-                    path: snapshot_path.clone(),
-                    source,
-                })?;
-            std::io::copy(&mut entry, &mut output).map_err(|source| MigrateError::Write {
-                path: snapshot_path.clone(),
-                source,
-            })?;
-            output.flush().map_err(|source| MigrateError::Write {
-                path: snapshot_path.clone(),
-                source,
-            })?;
-            continue;
-        }
+fn extract_bookshelf_root_entry<R: Read>(
+    entry: &tar::Entry<'_, R>,
+    destination: &Path,
+    progress: &mut ExtractionProgress,
+) -> Result<(), MigrateError> {
+    if !entry.header().entry_type().is_dir() {
+        return Err(MigrateError::Archive(
+            "archive entry bookshelf must be a directory".into(),
+        ));
+    }
+    progress.seen.insert(ArchiveMember::Bookshelf);
+    fs::create_dir_all(destination).map_err(|source| MigrateError::Write {
+        path: destination.to_path_buf(),
+        source,
+    })
+}
 
-        if is_bookshelf_root {
-            if !entry_type.is_dir() {
-                return Err(MigrateError::Archive(
-                    "archive entry bookshelf must be a directory".into(),
-                ));
-            }
-            seen_bookshelf = true;
-            fs::create_dir_all(&bookshelf_path).map_err(|source| MigrateError::Write {
-                path: bookshelf_path.clone(),
-                source,
-            })?;
-            continue;
-        }
-
-        if is_bookshelf_member {
-            let relative = path
-                .strip_prefix(ARCHIVE_BOOKSHELF_PREFIX)
-                .expect("bookshelf member was checked above");
-            let destination = bookshelf_path.join(relative);
-            if entry_type.is_dir() {
-                seen_bookshelf = true;
-                fs::create_dir_all(&destination).map_err(|source| MigrateError::Write {
-                    path: destination,
-                    source,
-                })?;
-            } else {
-                seen_bookshelf = true;
-                let size = entry.header().size().map_err(archive_error)?;
-                check_entry_size(size, &mut total_bytes, &path)?;
-                if let Some(parent) = destination.parent() {
-                    fs::create_dir_all(parent).map_err(|source| MigrateError::Write {
-                        path: parent.to_path_buf(),
-                        source,
-                    })?;
-                }
-                let mut output = OpenOptions::new()
-                    .write(true)
-                    .create_new(true)
-                    .open(&destination)
-                    .map_err(|source| MigrateError::Write {
-                        path: destination.clone(),
-                        source,
-                    })?;
-                std::io::copy(&mut entry, &mut output).map_err(|source| MigrateError::Write {
-                    path: destination.clone(),
-                    source,
-                })?;
-                output.flush().map_err(|source| MigrateError::Write {
-                    path: destination,
-                    source,
-                })?;
-            }
-            continue;
-        }
-
-        if is_secrets_root || is_secrets_files_root {
-            if !entry_type.is_dir() {
-                return Err(MigrateError::Archive(format!(
-                    "archive entry {} must be a directory",
-                    path.display()
-                )));
-            }
-            seen_secrets = true;
-            fs::create_dir_all(&secrets_path).map_err(|source| MigrateError::Write {
-                path: secrets_path.clone(),
-                source,
-            })?;
-            if is_secrets_files_root {
-                fs::create_dir_all(staging.join(ARCHIVE_SECRETS_FILES_PREFIX)).map_err(
-                    |source| MigrateError::Write {
-                        path: staging.join(ARCHIVE_SECRETS_FILES_PREFIX),
-                        source,
-                    },
-                )?;
-            }
-            continue;
-        }
-
-        if is_manifest {
-            if seen_manifest || entry_type.is_dir() {
-                return Err(MigrateError::Archive(
-                    "archive contains more than one secrets/manifest.json or a directory with that name"
-                        .into(),
-                ));
-            }
-            seen_manifest = true;
-            seen_secrets = true;
-            let size = entry.header().size().map_err(archive_error)?;
-            check_entry_size(size, &mut total_bytes, &path)?;
-            if let Some(parent) = secrets_manifest_path.parent() {
-                fs::create_dir_all(parent).map_err(|source| MigrateError::Write {
-                    path: parent.to_path_buf(),
-                    source,
-                })?;
-            }
-            let mut output = OpenOptions::new()
-                .write(true)
-                .create_new(true)
-                .open(&secrets_manifest_path)
-                .map_err(|source| MigrateError::Write {
-                    path: secrets_manifest_path.clone(),
-                    source,
-                })?;
-            std::io::copy(&mut entry, &mut output).map_err(|source| MigrateError::Write {
-                path: secrets_manifest_path.clone(),
-                source,
-            })?;
-            output.flush().map_err(|source| MigrateError::Write {
-                path: secrets_manifest_path.clone(),
-                source,
-            })?;
-            continue;
-        }
-
-        // A private material payload must be a regular file directly under
-        // secrets/files/. Nested directories are not part of the format.
-        if entry_type.is_dir() {
-            return Err(MigrateError::Archive(format!(
-                "archive entry {} must not be a directory",
-                path.display()
-            )));
-        }
-        let relative = path
-            .strip_prefix(ARCHIVE_SECRETS_FILES_PREFIX)
-            .expect("secrets member was checked above");
-        if relative.components().count() != 1 {
-            return Err(MigrateError::Archive(format!(
-                "archive entry {} must be directly under {ARCHIVE_SECRETS_FILES_PREFIX}/",
-                path.display()
-            )));
-        }
-        seen_secrets = true;
+fn extract_bookshelf_member<R: Read>(
+    entry: &mut tar::Entry<'_, R>,
+    path: &Path,
+    bookshelf_path: &Path,
+    progress: &mut ExtractionProgress,
+) -> Result<(), MigrateError> {
+    let relative = path
+        .strip_prefix(ARCHIVE_BOOKSHELF_PREFIX)
+        .expect("bookshelf member was checked above");
+    let destination = bookshelf_path.join(relative);
+    progress.seen.insert(ArchiveMember::Bookshelf);
+    if entry.header().entry_type().is_dir() {
+        fs::create_dir_all(&destination).map_err(|source| MigrateError::Write {
+            path: destination,
+            source,
+        })
+    } else {
         let size = entry.header().size().map_err(archive_error)?;
-        check_entry_size(size, &mut total_bytes, &path)?;
-        let destination = staging.join(&path);
+        check_entry_size(size, &mut progress.total_bytes, path)?;
         if let Some(parent) = destination.parent() {
             fs::create_dir_all(parent).map_err(|source| MigrateError::Write {
                 path: parent.to_path_buf(),
                 source,
             })?;
         }
-        let mut output = OpenOptions::new()
-            .write(true)
-            .create_new(true)
-            .open(&destination)
-            .map_err(|source| MigrateError::Write {
+        write_entry(entry, &destination)
+    }
+}
+
+fn extract_secrets_dir_entry<R: Read>(
+    entry: &tar::Entry<'_, R>,
+    path: &Path,
+    staging: &Path,
+    secrets_path: &Path,
+    progress: &mut ExtractionProgress,
+) -> Result<(), MigrateError> {
+    if !entry.header().entry_type().is_dir() {
+        return Err(MigrateError::Archive(format!(
+            "archive entry {} must be a directory",
+            path.display()
+        )));
+    }
+    progress.seen.insert(ArchiveMember::Secrets);
+    fs::create_dir_all(secrets_path).map_err(|source| MigrateError::Write {
+        path: secrets_path.to_path_buf(),
+        source,
+    })?;
+    if path == Path::new(ARCHIVE_SECRETS_FILES_PREFIX) {
+        let files_root = staging.join(ARCHIVE_SECRETS_FILES_PREFIX);
+        fs::create_dir_all(&files_root).map_err(|source| MigrateError::Write {
+            path: files_root,
+            source,
+        })?;
+    }
+    Ok(())
+}
+
+fn extract_manifest_entry<R: Read>(
+    entry: &mut tar::Entry<'_, R>,
+    path: &Path,
+    destination: &Path,
+    progress: &mut ExtractionProgress,
+) -> Result<(), MigrateError> {
+    if progress.seen.contains(&ArchiveMember::Manifest) || entry.header().entry_type().is_dir() {
+        return Err(MigrateError::Archive(
+            "archive contains more than one secrets/manifest.json or a directory with that name"
+                .into(),
+        ));
+    }
+    progress.seen.insert(ArchiveMember::Manifest);
+    progress.seen.insert(ArchiveMember::Secrets);
+    let size = entry.header().size().map_err(archive_error)?;
+    check_entry_size(size, &mut progress.total_bytes, path)?;
+    if let Some(parent) = destination.parent() {
+        fs::create_dir_all(parent).map_err(|source| MigrateError::Write {
+            path: parent.to_path_buf(),
+            source,
+        })?;
+    }
+    write_entry(entry, destination)
+}
+
+fn extract_secret_payload<R: Read>(
+    entry: &mut tar::Entry<'_, R>,
+    path: &Path,
+    staging: &Path,
+    progress: &mut ExtractionProgress,
+) -> Result<(), MigrateError> {
+    // A private material payload must be a regular file directly under
+    // secrets/files/. Nested directories are not part of the format.
+    if entry.header().entry_type().is_dir() {
+        return Err(MigrateError::Archive(format!(
+            "archive entry {} must not be a directory",
+            path.display()
+        )));
+    }
+    let relative = path
+        .strip_prefix(ARCHIVE_SECRETS_FILES_PREFIX)
+        .expect("secrets member was checked above");
+    if relative.components().count() != 1 {
+        return Err(MigrateError::Archive(format!(
+            "archive entry {} must be directly under {ARCHIVE_SECRETS_FILES_PREFIX}/",
+            path.display()
+        )));
+    }
+    progress.seen.insert(ArchiveMember::Secrets);
+    let size = entry.header().size().map_err(archive_error)?;
+    check_entry_size(size, &mut progress.total_bytes, path)?;
+    let destination = staging.join(path);
+    if let Some(parent) = destination.parent() {
+        fs::create_dir_all(parent).map_err(|source| MigrateError::Write {
+            path: parent.to_path_buf(),
+            source,
+        })?;
+    }
+    write_entry(entry, &destination)?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(&destination, fs::Permissions::from_mode(0o600)).map_err(|source| {
+            MigrateError::Write {
                 path: destination.clone(),
                 source,
-            })?;
-        std::io::copy(&mut entry, &mut output).map_err(|source| MigrateError::Write {
-            path: destination.clone(),
-            source,
+            }
         })?;
-        output.flush().map_err(|source| MigrateError::Write {
-            path: destination.clone(),
-            source,
-        })?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            fs::set_permissions(&destination, fs::Permissions::from_mode(0o600)).map_err(
-                |source| MigrateError::Write {
-                    path: destination.clone(),
-                    source,
-                },
-            )?;
-        }
-        secret_staging_paths.push(destination);
     }
+    progress.secret_staging_paths.push(destination);
+    Ok(())
+}
 
-    if !seen_snapshot || !snapshot_path.is_file() {
+/// Validate the extracted members and return the staging summary.
+fn finish_extraction(
+    staging: &Path,
+    paths: &ArchiveStagingPaths,
+    progress: &ExtractionProgress,
+) -> Result<ExtractedArchive, MigrateError> {
+    if !progress.seen.contains(&ArchiveMember::Snapshot) || !paths.snapshot.is_file() {
         return Err(MigrateError::Archive(format!(
             "archive does not contain a {ARCHIVE_SNAPSHOT_ENTRY} file"
         )));
     }
 
     // Parse and validate before the caller touches the database.
-    read_snapshot(&snapshot_path)?;
+    read_snapshot(&paths.snapshot)?;
 
-    let secrets = if seen_secrets {
-        if !seen_manifest || !secrets_manifest_path.is_file() {
+    let secrets = if progress.seen.contains(&ArchiveMember::Secrets) {
+        if !progress.seen.contains(&ArchiveMember::Manifest) || !paths.secrets_manifest.is_file() {
             return Err(MigrateError::Archive(
                 "archive contains private material without secrets/manifest.json".into(),
             ));
         }
-        read_private_manifest(&secrets_manifest_path, staging, &secret_staging_paths)?
+        read_private_manifest(
+            &paths.secrets_manifest,
+            staging,
+            &progress.secret_staging_paths,
+        )?
     } else {
         Vec::new()
     };
 
     Ok(ExtractedArchive {
-        snapshot_path,
-        bookshelf: seen_bookshelf.then_some(bookshelf_path),
+        snapshot_path: paths.snapshot.clone(),
+        bookshelf: progress
+            .seen
+            .contains(&ArchiveMember::Bookshelf)
+            .then(|| paths.bookshelf.clone()),
         secrets,
     })
 }
@@ -980,83 +1116,11 @@ fn read_private_manifest(
     let mut seen_archive_paths = HashSet::new();
     let mut entries = Vec::new();
     for entry in manifest.entries {
-        let archive_path = safe_archive_path(Path::new(&entry.archive_path)).ok_or_else(|| {
-            MigrateError::Archive(format!(
-                "secrets manifest path {:?} is not a safe relative path",
-                entry.archive_path
-            ))
-        })?;
-        let Some(relative) = archive_path.strip_prefix(ARCHIVE_SECRETS_FILES_PREFIX).ok() else {
-            return Err(MigrateError::Archive(format!(
-                "secrets manifest path {:?} is outside {ARCHIVE_SECRETS_FILES_PREFIX}/",
-                entry.archive_path
-            )));
-        };
-        if relative.components().count() != 1 {
-            return Err(MigrateError::Archive(format!(
-                "secrets manifest path {:?} must be directly under {ARCHIVE_SECRETS_FILES_PREFIX}/",
-                entry.archive_path
-            )));
-        }
-        if !seen_archive_paths.insert(archive_path.clone()) {
-            return Err(MigrateError::Archive(format!(
-                "secrets manifest repeats archive path {:?}",
-                entry.archive_path
-            )));
-        }
-        safe_single_name(&entry.suggested_name).ok_or_else(|| {
-            MigrateError::Archive(format!(
-                "secrets manifest suggested_name {:?} is not a safe file name",
-                entry.suggested_name
-            ))
-        })?;
-        if entry.mode > 0o777 {
-            return Err(MigrateError::Archive(format!(
-                "secrets manifest entry {:?} has invalid mode {:o}",
-                entry.archive_path, entry.mode
-            )));
-        }
-        match entry.kind {
-            PrivateFileKind::DataDir => {
-                let Some(relative_path) = &entry.relative_path else {
-                    return Err(MigrateError::Archive(format!(
-                        "secrets manifest data-dir entry {:?} has no relative_path",
-                        entry.archive_path
-                    )));
-                };
-                let Some(fixed_name) = data_dir_private_relative_path(relative_path) else {
-                    return Err(MigrateError::Archive(format!(
-                        "secrets manifest data-dir path {relative_path:?} is not an allowed \
-                         private filename"
-                    )));
-                };
-                if entry.suggested_name != fixed_name {
-                    return Err(MigrateError::Archive(format!(
-                        "secrets manifest data-dir entry {:?} has suggested_name {:?}; expected {:?}",
-                        entry.archive_path, entry.suggested_name, fixed_name
-                    )));
-                }
-            }
-            PrivateFileKind::TlsCertificate | PrivateFileKind::TlsPrivateKey => {
-                if entry.relative_path.is_some() {
-                    return Err(MigrateError::Archive(format!(
-                        "secrets manifest TLS entry {:?} must not carry a data-dir relative_path",
-                        entry.archive_path
-                    )));
-                }
-            }
-        }
-        let staging_path = staging.join(&archive_path);
-        if !staging_path.is_file() {
-            return Err(MigrateError::Archive(format!(
-                "secrets manifest references missing file {:?}",
-                entry.archive_path
-            )));
-        }
-        entries.push(ExtractedPrivateFile {
+        entries.push(validate_manifest_entry(
             entry,
-            staging_path,
-        });
+            staging,
+            &mut seen_archive_paths,
+        )?);
     }
 
     let expected: HashSet<PathBuf> = entries
@@ -1075,6 +1139,91 @@ fn read_private_manifest(
         }
     }
     Ok(entries)
+}
+
+/// Check one manifest entry against the allowlist and return its staging path.
+fn validate_manifest_entry(
+    entry: SecretsManifestEntry,
+    staging: &Path,
+    seen_archive_paths: &mut HashSet<PathBuf>,
+) -> Result<ExtractedPrivateFile, MigrateError> {
+    let archive_path = safe_archive_path(Path::new(&entry.archive_path)).ok_or_else(|| {
+        MigrateError::Archive(format!(
+            "secrets manifest path {:?} is not a safe relative path",
+            entry.archive_path
+        ))
+    })?;
+    let Some(relative) = archive_path.strip_prefix(ARCHIVE_SECRETS_FILES_PREFIX).ok() else {
+        return Err(MigrateError::Archive(format!(
+            "secrets manifest path {:?} is outside {ARCHIVE_SECRETS_FILES_PREFIX}/",
+            entry.archive_path
+        )));
+    };
+    if relative.components().count() != 1 {
+        return Err(MigrateError::Archive(format!(
+            "secrets manifest path {:?} must be directly under {ARCHIVE_SECRETS_FILES_PREFIX}/",
+            entry.archive_path
+        )));
+    }
+    if !seen_archive_paths.insert(archive_path.clone()) {
+        return Err(MigrateError::Archive(format!(
+            "secrets manifest repeats archive path {:?}",
+            entry.archive_path
+        )));
+    }
+    safe_single_name(&entry.suggested_name).ok_or_else(|| {
+        MigrateError::Archive(format!(
+            "secrets manifest suggested_name {:?} is not a safe file name",
+            entry.suggested_name
+        ))
+    })?;
+    if entry.mode > 0o777 {
+        return Err(MigrateError::Archive(format!(
+            "secrets manifest entry {:?} has invalid mode {:o}",
+            entry.archive_path, entry.mode
+        )));
+    }
+    match entry.kind {
+        PrivateFileKind::DataDir => {
+            let Some(relative_path) = &entry.relative_path else {
+                return Err(MigrateError::Archive(format!(
+                    "secrets manifest data-dir entry {:?} has no relative_path",
+                    entry.archive_path
+                )));
+            };
+            let Some(fixed_name) = data_dir_private_relative_path(relative_path) else {
+                return Err(MigrateError::Archive(format!(
+                    "secrets manifest data-dir path {relative_path:?} is not an allowed \
+                     private filename"
+                )));
+            };
+            if entry.suggested_name != fixed_name {
+                return Err(MigrateError::Archive(format!(
+                    "secrets manifest data-dir entry {:?} has suggested_name {:?}; expected {:?}",
+                    entry.archive_path, entry.suggested_name, fixed_name
+                )));
+            }
+        }
+        PrivateFileKind::TlsCertificate | PrivateFileKind::TlsPrivateKey => {
+            if entry.relative_path.is_some() {
+                return Err(MigrateError::Archive(format!(
+                    "secrets manifest TLS entry {:?} must not carry a data-dir relative_path",
+                    entry.archive_path
+                )));
+            }
+        }
+    }
+    let staging_path = staging.join(&archive_path);
+    if !staging_path.is_file() {
+        return Err(MigrateError::Archive(format!(
+            "secrets manifest references missing file {:?}",
+            entry.archive_path
+        )));
+    }
+    Ok(ExtractedPrivateFile {
+        entry,
+        staging_path,
+    })
 }
 
 /// Return the fixed data-dir filename for an allowed private file.
@@ -1110,119 +1259,13 @@ fn plan_private_files(
     options: &PrivateKeyImportOptions,
 ) -> Result<Vec<PlannedPrivateFile>, MigrateError> {
     let data_dir = options.data_dir.as_deref().unwrap_or(fallback_data_dir);
-    let mut destinations: std::collections::HashMap<PathBuf, PathBuf> =
-        std::collections::HashMap::new();
+    let mut destinations: HashMap<PathBuf, PathBuf> = HashMap::new();
     let mut plan = Vec::new();
 
     for private in extracted {
-        let destination = if let Some(secrets_dir) = &options.secrets_dir {
-            if let Ok(metadata) = fs::symlink_metadata(secrets_dir) {
-                if metadata.file_type().is_symlink() {
-                    return Err(MigrateError::Archive(format!(
-                        "--secrets-dir {} must not be a symlink",
-                        secrets_dir.display()
-                    )));
-                }
-                if !metadata.is_dir() {
-                    return Err(MigrateError::Archive(format!(
-                        "--secrets-dir {} is not a directory",
-                        secrets_dir.display()
-                    )));
-                }
-            }
-            let name = safe_single_name(&private.entry.suggested_name).ok_or_else(|| {
-                MigrateError::Archive("secrets manifest has an unsafe suggested name".into())
-            })?;
-            secrets_dir.join(name)
-        } else {
-            match private.entry.kind {
-                PrivateFileKind::DataDir => {
-                    let relative = private.entry.relative_path.as_deref().ok_or_else(|| {
-                        MigrateError::Archive(format!(
-                            "private data-dir entry {:?} has no relative_path",
-                            private.entry.archive_path
-                        ))
-                    })?;
-                    let fixed_name = data_dir_private_relative_path(relative).ok_or_else(|| {
-                        MigrateError::Archive(format!(
-                            "private data-dir path {relative:?} is not an allowed private filename"
-                        ))
-                    })?;
-                    if private.entry.suggested_name != fixed_name {
-                        return Err(MigrateError::Archive(format!(
-                            "private data-dir entry {:?} has an inconsistent suggested_name",
-                            private.entry.archive_path
-                        )));
-                    }
-                    data_dir.join(fixed_name)
-                }
-                PrivateFileKind::TlsCertificate => {
-                    options.tls_cert_path.clone().ok_or_else(|| {
-                        MigrateError::Archive(
-                            "archive contains a TLS certificate but no target server.tls.cert_path \
-                             was configured; pass --config or use --secrets-dir"
-                                .into(),
-                        )
-                    })?
-                }
-                PrivateFileKind::TlsPrivateKey => {
-                    options.tls_key_path.clone().ok_or_else(|| {
-                        MigrateError::Archive(
-                            "archive contains a TLS private key but no target server.tls.key_path \
-                             was configured; pass --config or use --secrets-dir"
-                                .into(),
-                        )
-                    })?
-                }
-            }
-        };
-
-        if let Some(existing) = destinations.get(&destination) {
-            // A combined cert+key PEM is archived once per kind and both map to
-            // the same configured path. Identical bytes are one restore; two
-            // different files for one destination stay an error.
-            let existing = fs::read(existing).map_err(|source| MigrateError::Read {
-                path: existing.clone(),
-                source,
-            })?;
-            let incoming =
-                fs::read(&private.staging_path).map_err(|source| MigrateError::Read {
-                    path: private.staging_path.clone(),
-                    source,
-                })?;
-            if existing == incoming {
-                continue;
-            }
-            return Err(MigrateError::Archive(format!(
-                "archive maps more than one private file to {}",
-                destination.display()
-            )));
-        }
-        destinations.insert(destination.clone(), private.staging_path.clone());
-        validate_private_destination_parent(&destination)?;
-        match fs::symlink_metadata(&destination) {
-            Ok(metadata) => {
-                if metadata.is_dir() {
-                    return Err(MigrateError::Archive(format!(
-                        "refusing to replace directory {} with a private file",
-                        destination.display()
-                    )));
-                }
-                if !options.force {
-                    return Err(MigrateError::Archive(format!(
-                        "refusing to overwrite existing private file {}; pass --force to replace \
-                         it (this can invalidate existing clients)",
-                        destination.display()
-                    )));
-                }
-            }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
-            Err(error) => {
-                return Err(MigrateError::Read {
-                    path: destination,
-                    source: error,
-                })
-            }
+        let destination = private_destination(private, data_dir, options)?;
+        if !claim_private_destination(private, &destination, options, &mut destinations)? {
+            continue;
         }
         plan.push(PlannedPrivateFile {
             source: private.staging_path.clone(),
@@ -1230,6 +1273,138 @@ fn plan_private_files(
         });
     }
     Ok(plan)
+}
+
+/// Resolve where one archived private file has to be restored.
+fn private_destination(
+    private: &ExtractedPrivateFile,
+    data_dir: &Path,
+    options: &PrivateKeyImportOptions,
+) -> Result<PathBuf, MigrateError> {
+    let Some(secrets_dir) = &options.secrets_dir else {
+        return configured_private_destination(private, data_dir, options);
+    };
+    if let Ok(metadata) = fs::symlink_metadata(secrets_dir) {
+        if metadata.file_type().is_symlink() {
+            return Err(MigrateError::Archive(format!(
+                "--secrets-dir {} must not be a symlink",
+                secrets_dir.display()
+            )));
+        }
+        if !metadata.is_dir() {
+            return Err(MigrateError::Archive(format!(
+                "--secrets-dir {} is not a directory",
+                secrets_dir.display()
+            )));
+        }
+    }
+    let name = safe_single_name(&private.entry.suggested_name).ok_or_else(|| {
+        MigrateError::Archive("secrets manifest has an unsafe suggested name".into())
+    })?;
+    Ok(secrets_dir.join(name))
+}
+
+/// Resolve a private file's configured data-dir or TLS destination.
+fn configured_private_destination(
+    private: &ExtractedPrivateFile,
+    data_dir: &Path,
+    options: &PrivateKeyImportOptions,
+) -> Result<PathBuf, MigrateError> {
+    match private.entry.kind {
+        PrivateFileKind::DataDir => {
+            let relative = private.entry.relative_path.as_deref().ok_or_else(|| {
+                MigrateError::Archive(format!(
+                    "private data-dir entry {:?} has no relative_path",
+                    private.entry.archive_path
+                ))
+            })?;
+            let fixed_name = data_dir_private_relative_path(relative).ok_or_else(|| {
+                MigrateError::Archive(format!(
+                    "private data-dir path {relative:?} is not an allowed private filename"
+                ))
+            })?;
+            if private.entry.suggested_name != fixed_name {
+                return Err(MigrateError::Archive(format!(
+                    "private data-dir entry {:?} has an inconsistent suggested_name",
+                    private.entry.archive_path
+                )));
+            }
+            Ok(data_dir.join(fixed_name))
+        }
+        PrivateFileKind::TlsCertificate => options.tls_cert_path.clone().ok_or_else(|| {
+            MigrateError::Archive(
+                "archive contains a TLS certificate but no target server.tls.cert_path \
+                 was configured; pass --config or use --secrets-dir"
+                    .into(),
+            )
+        }),
+        PrivateFileKind::TlsPrivateKey => options.tls_key_path.clone().ok_or_else(|| {
+            MigrateError::Archive(
+                "archive contains a TLS private key but no target server.tls.key_path \
+                 was configured; pass --config or use --secrets-dir"
+                    .into(),
+            )
+        }),
+    }
+}
+
+/// Reserve a destination, rejecting conflicting or existing private files.
+///
+/// Returns `false` when an identical file is already planned for the same
+/// destination, so the caller skips the duplicate.
+fn claim_private_destination(
+    private: &ExtractedPrivateFile,
+    destination: &Path,
+    options: &PrivateKeyImportOptions,
+    destinations: &mut HashMap<PathBuf, PathBuf>,
+) -> Result<bool, MigrateError> {
+    if let Some(existing) = destinations.get(destination) {
+        // A combined cert+key PEM is archived once per kind and both map to
+        // the same configured path. Identical bytes are one restore; two
+        // different files for one destination stay an error.
+        let existing = fs::read(existing).map_err(|source| MigrateError::Read {
+            path: existing.clone(),
+            source,
+        })?;
+        let incoming = fs::read(&private.staging_path).map_err(|source| MigrateError::Read {
+            path: private.staging_path.clone(),
+            source,
+        })?;
+        if existing == incoming {
+            return Ok(false);
+        }
+        return Err(MigrateError::Archive(format!(
+            "archive maps more than one private file to {}",
+            destination.display()
+        )));
+    }
+    destinations.insert(destination.to_path_buf(), private.staging_path.clone());
+    validate_private_destination_parent(destination)?;
+    match fs::symlink_metadata(destination) {
+        Ok(metadata) => {
+            if metadata.is_dir() {
+                return Err(MigrateError::Archive(format!(
+                    "refusing to replace directory {} with a private file",
+                    destination.display()
+                )));
+            }
+            if !options.force {
+                return Err(MigrateError::Archive(format!(
+                    "refusing to overwrite existing private file {}; pass --force to replace \
+                     it (this can invalidate existing clients)",
+                    destination.display()
+                )));
+            }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        Err(error) => {
+            return Err(MigrateError::Read {
+                path: destination.to_path_buf(),
+                source: error,
+            })
+        }
+    }
+    Ok(true)
 }
 
 fn validate_private_destination_parent(destination: &Path) -> Result<(), MigrateError> {
@@ -1310,7 +1485,7 @@ fn cleanup_staged_private_files(staged: &[StagedPrivateFile]) {
 
 fn commit_staged_private_files(
     staged: Vec<StagedPrivateFile>,
-    force: bool,
+    options: &PrivateKeyImportOptions,
 ) -> Result<(), MigrateError> {
     let mut committed: Vec<StagedPrivateFile> = Vec::new();
     let mut pending = staged.into_iter();
@@ -1327,7 +1502,7 @@ fn commit_staged_private_files(
                         private.destination.display()
                     )));
                 }
-                if !force {
+                if !options.force {
                     cleanup_staged_private_files(&[private.clone()]);
                     cleanup_staged_private_files(&committed);
                     cleanup_staged_private_files(&pending.collect::<Vec<_>>());
@@ -1353,7 +1528,7 @@ fn commit_staged_private_files(
                     cleanup_staged_private_files(&pending.collect::<Vec<_>>());
                     rollback_committed_private_files(&mut committed);
                     return Err(MigrateError::Write {
-                        path: private.destination.clone(),
+                        path: private.destination,
                         source,
                     });
                 }
@@ -1570,58 +1745,8 @@ fn write_archive(
         let mut builder = Builder::new(encoder);
         builder.follow_symlinks(false);
 
-        let snapshot_bytes = fs::read(snapshot).map_err(|source| MigrateError::Read {
-            path: snapshot.to_path_buf(),
-            source,
-        })?;
-        append_bytes(
-            &mut builder,
-            Path::new(ARCHIVE_SNAPSHOT_ENTRY),
-            &snapshot_bytes,
-            0o600,
-        )?;
-
-        if let Some(root) = bookshelf {
-            append_bookshelf(&mut builder, root)?;
-        } else {
-            append_directory(&mut builder, Path::new(ARCHIVE_BOOKSHELF_PREFIX))?;
-        }
-
-        if !private_files.is_empty() {
-            append_directory(&mut builder, Path::new(ARCHIVE_SECRETS_PREFIX))?;
-            append_directory(&mut builder, Path::new(ARCHIVE_SECRETS_FILES_PREFIX))?;
-            let mut entries = Vec::with_capacity(private_files.len());
-            for (index, private) in private_files.iter().enumerate() {
-                let archive_path = format!(
-                    "{ARCHIVE_SECRETS_FILES_PREFIX}/{:04}-{}",
-                    index + 1,
-                    private.suggested_name
-                );
-                append_bytes(&mut builder, Path::new(&archive_path), &private.data, 0o600)?;
-                entries.push(SecretsManifestEntry {
-                    kind: private.kind,
-                    archive_path,
-                    original_path: private.original_path.clone(),
-                    relative_path: private.relative_path.clone(),
-                    suggested_name: private.suggested_name.clone(),
-                    mode: private.mode,
-                });
-            }
-            let manifest = SecretsManifest {
-                format: SECRETS_MANIFEST_FORMAT.to_string(),
-                version: SECRETS_MANIFEST_VERSION,
-                entries,
-            };
-            let manifest_bytes = serde_json::to_vec_pretty(&manifest).map_err(|error| {
-                MigrateError::Archive(format!("failed to serialize secrets manifest: {error}"))
-            })?;
-            append_bytes(
-                &mut builder,
-                Path::new(ARCHIVE_SECRETS_MANIFEST),
-                &manifest_bytes,
-                0o600,
-            )?;
-        }
+        append_store_members(&mut builder, snapshot, bookshelf)?;
+        append_private_members(&mut builder, private_files)?;
 
         let encoder = builder.into_inner().map_err(archive_error)?;
         let mut writer = encoder.finish().map_err(archive_error)?;
@@ -1639,6 +1764,72 @@ fn write_archive(
         let _ = fs::remove_file(&temporary);
     }
     result
+}
+
+fn append_store_members<W: Write>(
+    builder: &mut Builder<W>,
+    snapshot: &Path,
+    bookshelf: Option<&Path>,
+) -> Result<(), MigrateError> {
+    let snapshot_bytes = fs::read(snapshot).map_err(|source| MigrateError::Read {
+        path: snapshot.to_path_buf(),
+        source,
+    })?;
+    append_bytes(
+        builder,
+        Path::new(ARCHIVE_SNAPSHOT_ENTRY),
+        &snapshot_bytes,
+        0o600,
+    )?;
+
+    if let Some(root) = bookshelf {
+        append_bookshelf(builder, root)
+    } else {
+        append_directory(builder, Path::new(ARCHIVE_BOOKSHELF_PREFIX))
+    }
+}
+
+/// Append `secrets/files/*` and the manifest that describes them.
+fn append_private_members<W: Write>(
+    builder: &mut Builder<W>,
+    private_files: &[PrivateFile],
+) -> Result<(), MigrateError> {
+    if private_files.is_empty() {
+        return Ok(());
+    }
+    append_directory(builder, Path::new(ARCHIVE_SECRETS_PREFIX))?;
+    append_directory(builder, Path::new(ARCHIVE_SECRETS_FILES_PREFIX))?;
+    let mut entries = Vec::with_capacity(private_files.len());
+    for (index, private) in private_files.iter().enumerate() {
+        let archive_path = format!(
+            "{ARCHIVE_SECRETS_FILES_PREFIX}/{:04}-{}",
+            index + 1,
+            private.suggested_name
+        );
+        append_bytes(builder, Path::new(&archive_path), &private.data, 0o600)?;
+        entries.push(SecretsManifestEntry {
+            kind: private.kind,
+            archive_path,
+            original_path: private.original_path.clone(),
+            relative_path: private.relative_path.clone(),
+            suggested_name: private.suggested_name.clone(),
+            mode: private.mode,
+        });
+    }
+    let manifest = SecretsManifest {
+        format: SECRETS_MANIFEST_FORMAT.to_string(),
+        version: SECRETS_MANIFEST_VERSION,
+        entries,
+    };
+    let manifest_bytes = serde_json::to_vec_pretty(&manifest).map_err(|error| {
+        MigrateError::Archive(format!("failed to serialize secrets manifest: {error}"))
+    })?;
+    append_bytes(
+        builder,
+        Path::new(ARCHIVE_SECRETS_MANIFEST),
+        &manifest_bytes,
+        0o600,
+    )
 }
 
 fn append_bookshelf<W: Write>(builder: &mut Builder<W>, root: &Path) -> Result<(), MigrateError> {
@@ -1683,14 +1874,14 @@ fn append_directory_contents<W: Write>(
             path: root.to_path_buf(),
             source,
         })?;
-    entries.sort_by_key(|entry| entry.file_name());
+    entries.sort_by_key(std::fs::DirEntry::file_name);
 
     for entry in entries {
         let name = entry.file_name();
         let name = name.to_str().ok_or_else(|| {
             MigrateError::Archive(format!(
-                "bookshelf path {:?} is not valid UTF-8; archive entries must be UTF-8",
-                entry.path()
+                "bookshelf path {} is not valid UTF-8; archive entries must be UTF-8",
+                entry.path().display()
             ))
         })?;
         if name.contains('\\') {
@@ -1752,7 +1943,7 @@ fn append_bytes<W: Write>(
 ) -> Result<(), MigrateError> {
     let mut header = Header::new_gnu();
     header.set_entry_type(tar::EntryType::Regular);
-    header.set_size(data.len() as u64);
+    header.set_size(u64::try_from(data.len()).expect("a byte length always fits in u64"));
     header.set_mode(mode);
     header.set_mtime(now_seconds());
     header.set_cksum();
@@ -1764,7 +1955,7 @@ fn append_bytes<W: Write>(
 fn preflight_bookshelf(
     staged: Option<&Path>,
     target: &Path,
-    force: bool,
+    options: &PrivateKeyImportOptions,
 ) -> Result<(), MigrateError> {
     let Some(staged) = staged else {
         return Ok(());
@@ -1783,7 +1974,7 @@ fn preflight_bookshelf(
             })
         }
     };
-    if target_has_content && !force {
+    if target_has_content && !options.force {
         return Err(MigrateError::Archive(format!(
             "archive bookshelf is empty but target {} is not; pass --force to replace a populated \
              bookshelf with an empty archive",
@@ -1859,15 +2050,13 @@ fn archive_error(error: impl std::fmt::Display) -> MigrateError {
 fn now_seconds() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map(|duration| duration.as_secs())
-        .unwrap_or(0)
+        .map_or(0, |duration| duration.as_secs())
 }
 
 fn now_nanos() -> u128 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .map(|duration| duration.as_nanos())
-        .unwrap_or(0)
+        .map_or(0, |duration| duration.as_nanos())
 }
 
 #[cfg(test)]

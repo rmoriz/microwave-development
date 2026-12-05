@@ -35,14 +35,18 @@ struct MockInner {
 
 impl Mock {
     fn requests(&self) -> Vec<String> {
-        self.inner.requests.lock().unwrap().clone()
+        self.inner
+            .requests
+            .lock()
+            .expect("request log mutex poisoned")
+            .clone()
     }
 
     fn fail(&self, bucket: &str) {
         self.inner
             .failing
             .lock()
-            .unwrap()
+            .expect("failing-bucket mutex poisoned")
             .insert(format!("/{bucket}"));
     }
 
@@ -60,7 +64,7 @@ async fn handler(State(mock): State<Mock>, request: Request) -> StatusCode {
     mock.inner
         .requests
         .lock()
-        .unwrap()
+        .expect("request log mutex poisoned")
         .push(format!("{} {path}", request.method()));
 
     let delay_ms = mock.inner.delay_ms.load(Ordering::SeqCst);
@@ -69,7 +73,13 @@ async fn handler(State(mock): State<Mock>, request: Request) -> StatusCode {
     }
     mock.inner.in_flight.fetch_sub(1, Ordering::SeqCst);
 
-    if mock.inner.failing.lock().unwrap().contains(&path) {
+    if mock
+        .inner
+        .failing
+        .lock()
+        .expect("failing-bucket mutex poisoned")
+        .contains(&path)
+    {
         StatusCode::NOT_FOUND
     } else {
         StatusCode::OK
@@ -77,15 +87,17 @@ async fn handler(State(mock): State<Mock>, request: Request) -> StatusCode {
 }
 
 async fn start_mock(delay_ms: u64) -> (String, Mock) {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("mock S3 listener binds");
+    let address = listener.local_addr().expect("mock S3 listener address");
     let mock = Mock {
         inner: Arc::default(),
     };
     mock.inner.delay_ms.store(delay_ms, Ordering::SeqCst);
     let app = Router::new().fallback(handler).with_state(mock.clone());
     tokio::spawn(async move {
-        axum::serve(listener, app).await.unwrap();
+        axum::serve(listener, app).await.expect("mock S3 serves");
     });
     (format!("http://{address}"), mock)
 }
@@ -95,14 +107,23 @@ fn s3_config(endpoint: &str, bucket: &str) -> S3Config {
 }
 
 fn store(endpoint: &str, bucket: &str) -> Arc<dyn ObjectStore + Send + Sync> {
-    Arc::new(S3ObjectStore::new(s3_config(endpoint, bucket)).unwrap())
+    Arc::new(S3ObjectStore::new(s3_config(endpoint, bucket)).expect("probe test S3 store is valid"))
+}
+
+/// Whether the probe should require every configured bucket to answer.
+#[derive(Clone, Copy)]
+enum BucketCheck {
+    /// Fail the probe when a bucket is missing.
+    Required,
+    /// Do not probe buckets at all.
+    Skipped,
 }
 
 /// Probe on/off has no other configuration job here.
-fn probe_config(verify: bool) -> ObjectStoreConfig {
+fn probe_config(check: BucketCheck) -> ObjectStoreConfig {
     ObjectStoreConfig {
         backend: ObjectStoreBackend::S3,
-        verify_buckets: verify,
+        verify_buckets: matches!(check, BucketCheck::Required),
         ..ObjectStoreConfig::default()
     }
 }
@@ -119,7 +140,7 @@ async fn reachable_buckets_pass_the_probe() {
         .by_org
         .insert("acme".into(), store(&endpoint, "acme-bucket"));
 
-    verify_buckets(&probe_config(true), &snapshot)
+    verify_buckets(&probe_config(BucketCheck::Required), &snapshot)
         .await
         .unwrap();
 
@@ -141,7 +162,7 @@ async fn the_health_bucket_is_probed_when_it_is_the_only_target() {
         ..TenantSnapshot::default()
     };
 
-    verify_buckets(&probe_config(true), &snapshot)
+    verify_buckets(&probe_config(BucketCheck::Required), &snapshot)
         .await
         .unwrap();
 
@@ -159,7 +180,7 @@ async fn a_health_bucket_equal_to_the_default_is_probed_once() {
         ..TenantSnapshot::default()
     };
 
-    verify_buckets(&probe_config(true), &snapshot)
+    verify_buckets(&probe_config(BucketCheck::Required), &snapshot)
         .await
         .unwrap();
 
@@ -178,7 +199,7 @@ async fn a_missing_bucket_rejects_the_snapshot() {
         .by_org
         .insert("broken".into(), store(&endpoint, "typo-bucket"));
 
-    let error = verify_buckets(&probe_config(true), &snapshot)
+    let error = verify_buckets(&probe_config(BucketCheck::Required), &snapshot)
         .await
         .expect_err("a 404 must reject the snapshot");
 
@@ -203,7 +224,7 @@ async fn a_disabled_probe_makes_no_request() {
         .by_org
         .insert("acme".into(), store(&endpoint, "acme"));
 
-    verify_buckets(&probe_config(false), &snapshot)
+    verify_buckets(&probe_config(BucketCheck::Skipped), &snapshot)
         .await
         .unwrap();
 
@@ -221,7 +242,7 @@ async fn twenty_buckets_never_exceed_eight_probes() {
         );
     }
 
-    verify_buckets(&probe_config(true), &snapshot)
+    verify_buckets(&probe_config(BucketCheck::Required), &snapshot)
         .await
         .unwrap();
 
@@ -240,7 +261,7 @@ async fn a_hanging_bucket_is_bounded_to_one_and_a_half_seconds() {
     };
 
     let started = Instant::now();
-    let error = verify_buckets(&probe_config(true), &snapshot)
+    let error = verify_buckets(&probe_config(BucketCheck::Required), &snapshot)
         .await
         .expect_err("a hanging bucket must time out");
     let elapsed = started.elapsed();
@@ -290,5 +311,5 @@ async fn probe_endpoint_rejects_a_blank_bucket_without_a_request() {
         .expect_err("a blank bucket is invalid");
 
     assert!(matches!(error, ObjectStoreError::InvalidConfig(_)));
-    assert!(mock.requests().is_empty());
+    assert_eq!(mock.requests(), Vec::<String>::new());
 }

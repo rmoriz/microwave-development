@@ -7,18 +7,23 @@ use std::str::FromStr;
 /// are normalized to zero.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Version {
+    /// Major component.
     pub major: u64,
+    /// Minor component.
     pub minor: u64,
+    /// Patch component.
     pub patch: u64,
 }
 
 impl Version {
+    /// `0.0.0`, the identity used as the lower bound of an unconstrained match.
     pub const ZERO: Self = Self {
         major: 0,
         minor: 0,
         patch: 0,
     };
 
+    /// Build a version from its three components.
     pub fn new(major: u64, minor: u64, patch: u64) -> Self {
         Self {
             major,
@@ -32,6 +37,12 @@ impl Version {
     /// One to three dot-separated non-negative integers are accepted. Negative
     /// components and non-numeric input are rejected, matching the upstream
     /// database-backed validation.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`VersionError`] when the input is empty, has more than three
+    /// parts, contains a non-numeric or negative component, or a component does
+    /// not fit in a `u64`.
     pub fn parse(input: &str) -> Result<Self, VersionError> {
         let trimmed = input.trim();
         if trimmed.is_empty() {
@@ -74,6 +85,9 @@ impl FromStr for Version {
     }
 }
 
+/// Why a string could not be parsed as a [`Version`].
+///
+/// The message is rendered by the `Display` implementation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct VersionError {
     input: String,
@@ -102,18 +116,28 @@ impl fmt::Display for VersionError {
 impl std::error::Error for VersionError {}
 
 /// A cookbook version constraint operator.
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "the Chef constraint operator set is closed; this workspace matches it exhaustively and adding #[non_exhaustive] would break those matches"
+)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Operator {
+    /// `=`
     Equal,
+    /// `>`
     Greater,
+    /// `<`
     Less,
+    /// `>=`
     GreaterOrEqual,
+    /// `<=`
     LessOrEqual,
     /// Pessimistic constraint (`~>`), using RubyGems-style semantics.
     Pessimistic,
 }
 
 impl Operator {
+    /// The textual operator, as written in a constraint or error document.
     pub fn symbol(self) -> &'static str {
         match self {
             Self::Equal => "=",
@@ -129,7 +153,9 @@ impl Operator {
 /// A parsed cookbook version constraint.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Constraint {
+    /// Comparison the candidate version is tested with.
     pub operator: Operator,
+    /// Version the candidate is compared against.
     pub version: Version,
     /// Number of components supplied for the version. This matters for `~>`:
     /// `~> 2.1` is `< 3.0.0`, while `~> 2.1.1` is `< 2.2.0`.
@@ -139,6 +165,11 @@ pub struct Constraint {
 impl Constraint {
     /// Parse an upstream constraint string such as `>= 1.2.3`, `~> 2.1`, or a
     /// bare version (which implies `=`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ConstraintError`] when the input is empty or its version part
+    /// is not a valid [`Version`].
     pub fn parse(input: &str) -> Result<Self, ConstraintError> {
         let trimmed = input.trim();
         if trimmed.is_empty() {
@@ -185,10 +216,16 @@ impl Constraint {
     }
 
     /// The implicit run-list constraint used for unversioned cookbooks.
+    ///
+    /// # Panics
+    ///
+    /// Panics only if the static `>= 0.0.0` constraint stops parsing, which
+    /// would be a programming error in this module.
     pub fn any() -> Self {
         Self::parse(">= 0.0.0").expect("static constraint is valid")
     }
 
+    /// Whether `candidate` satisfies this constraint.
     pub fn matches(&self, candidate: &Version) -> bool {
         match self.operator {
             Operator::Equal => candidate == &self.version,
@@ -229,6 +266,9 @@ impl fmt::Display for Constraint {
     }
 }
 
+/// Why a string could not be parsed as a [`Constraint`].
+///
+/// The message is rendered by the `Display` implementation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ConstraintError {
     input: String,

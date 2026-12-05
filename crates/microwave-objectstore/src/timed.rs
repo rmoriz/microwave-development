@@ -17,7 +17,20 @@ pub struct TimedObjectStore {
     backend: &'static str,
 }
 
+impl std::fmt::Debug for TimedObjectStore {
+    /// Names the backend kind and the wrapped bucket, not the inner store.
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("TimedObjectStore")
+            .field("backend", &self.backend)
+            .field("bucket", &self.inner.bucket())
+            .finish_non_exhaustive()
+    }
+}
+
 impl TimedObjectStore {
+    /// Wrap `inner` so every blob operation records `backend` and its outcome
+    /// in `metrics`.
     pub fn new(
         inner: Arc<dyn ObjectStore + Send + Sync>,
         metrics: Arc<Metrics>,
@@ -31,13 +44,41 @@ impl TimedObjectStore {
     }
 
     /// Record one finished call. `operation` is the method name.
-    fn record(&self, operation: &'static str, started: Instant, okay: bool) {
+    fn record(&self, operation: &'static str, started: Instant, outcome: Outcome) {
         self.metrics.record_object_store_request(
             self.backend,
             operation,
-            if okay { "ok" } else { "error" },
+            outcome.label(),
             started.elapsed(),
         );
+    }
+}
+
+/// Whether a timed backend call returned successfully.
+#[derive(Clone, Copy)]
+enum Outcome {
+    /// The call returned `Ok`.
+    Ok,
+    /// The call returned `Err`.
+    Error,
+}
+
+impl Outcome {
+    /// Classify a finished call by whether it returned `Ok`.
+    fn of<T, E>(result: &Result<T, E>) -> Self {
+        if result.is_ok() {
+            Self::Ok
+        } else {
+            Self::Error
+        }
+    }
+
+    /// The metric label for this outcome.
+    fn label(self) -> &'static str {
+        match self {
+            Self::Ok => "ok",
+            Self::Error => "error",
+        }
     }
 }
 
@@ -50,14 +91,14 @@ impl ObjectStore for TimedObjectStore {
     ) -> Result<(), ObjectStoreError> {
         let started = Instant::now();
         let result = self.inner.put(organization_id, checksum, data);
-        self.record("put", started, result.is_ok());
+        self.record("put", started, Outcome::of(&result));
         result
     }
 
     fn get(&self, organization_id: &str, checksum: &str) -> Result<Vec<u8>, ObjectStoreError> {
         let started = Instant::now();
         let result = self.inner.get(organization_id, checksum);
-        self.record("get", started, result.is_ok());
+        self.record("get", started, Outcome::of(&result));
         result
     }
 
@@ -68,7 +109,7 @@ impl ObjectStore for TimedObjectStore {
     fn delete(&self, organization_id: &str, checksum: &str) -> Result<bool, ObjectStoreError> {
         let started = Instant::now();
         let result = self.inner.delete(organization_id, checksum);
-        self.record("delete", started, result.is_ok());
+        self.record("delete", started, Outcome::of(&result));
         result
     }
 
@@ -79,7 +120,7 @@ impl ObjectStore for TimedObjectStore {
     ) -> Result<Option<ObjectMetadata>, ObjectStoreError> {
         let started = Instant::now();
         let result = self.inner.metadata(organization_id, checksum);
-        self.record("metadata", started, result.is_ok());
+        self.record("metadata", started, Outcome::of(&result));
         result
     }
 
@@ -95,7 +136,7 @@ impl ObjectStore for TimedObjectStore {
     fn health_check(&self) -> Result<(), ObjectStoreError> {
         let started = Instant::now();
         let result = self.inner.health_check();
-        self.record("health_check", started, result.is_ok());
+        self.record("health_check", started, Outcome::of(&result));
         result
     }
 
@@ -154,7 +195,7 @@ mod tests {
     #[test]
     fn object_store_calls_record_operation_and_outcome() {
         let metrics = Arc::new(Metrics::new());
-        let store = TimedObjectStore::new(Arc::new(FailingStore), metrics.clone(), "local");
+        let store = TimedObjectStore::new(Arc::new(FailingStore), Arc::clone(&metrics), "local");
         let _ = store.get("org", "checksum");
         let entry = &metrics.object_store_series()[0];
         assert_eq!(entry.backend, "local");
@@ -165,7 +206,7 @@ mod tests {
     #[test]
     fn a_successful_call_records_ok() {
         let metrics = Arc::new(Metrics::new());
-        let store = TimedObjectStore::new(Arc::new(FailingStore), metrics.clone(), "s3");
+        let store = TimedObjectStore::new(Arc::new(FailingStore), Arc::clone(&metrics), "s3");
         store.put("org", "checksum", b"data").unwrap();
         let entry = &metrics.object_store_series()[0];
         assert_eq!(entry.backend, "s3");
@@ -176,7 +217,7 @@ mod tests {
     #[test]
     fn metadata_reaches_the_inner_default() {
         let metrics = Arc::new(Metrics::new());
-        let store = TimedObjectStore::new(Arc::new(FailingStore), metrics.clone(), "local");
+        let store = TimedObjectStore::new(Arc::new(FailingStore), Arc::clone(&metrics), "local");
         assert!(store.metadata("org", "checksum").unwrap().is_none());
         let entry = &metrics.object_store_series()[0];
         assert_eq!(entry.backend, "local");
@@ -187,7 +228,7 @@ mod tests {
     #[test]
     fn health_check_reaches_the_inner_default() {
         let metrics = Arc::new(Metrics::new());
-        let store = TimedObjectStore::new(Arc::new(FailingStore), metrics.clone(), "local");
+        let store = TimedObjectStore::new(Arc::new(FailingStore), Arc::clone(&metrics), "local");
         store.health_check().unwrap();
         let entry = &metrics.object_store_series()[0];
         assert_eq!(entry.backend, "local");
@@ -198,12 +239,15 @@ mod tests {
     #[test]
     fn cheap_calls_do_not_record() {
         let metrics = Arc::new(Metrics::new());
-        let store = TimedObjectStore::new(Arc::new(FailingStore), metrics.clone(), "local");
+        let store = TimedObjectStore::new(Arc::new(FailingStore), Arc::clone(&metrics), "local");
         assert!(!store.exists("org", "checksum"));
         assert_eq!(
             store.presigned_url("GET", "org", "checksum").unwrap(),
             "http://example.test/blob"
         );
-        assert!(metrics.object_store_series().is_empty());
+        assert_eq!(
+            metrics.object_store_series(),
+            Vec::<microwave_metrics::ObjectStoreSeries>::new()
+        );
     }
 }

@@ -12,10 +12,16 @@ use crate::backend::{
     KvRepository, MembershipRepository, NewNodeRun, NodeRunFilter, OAuthRepository,
     ObjectRepository, PolicyRepository, ReportRepository, SandboxRepository, SecretsRepository,
 };
-use crate::cookbooks::StoredCookbookVersion;
-use crate::identity::{ActorKey, ActorType, Client, Org, Principal, User, UserPatch, UserProfile};
+use crate::cookbooks::{Frozen, StoredCookbookVersion};
+use crate::identity::{
+    ActorKey, ActorType, Admin, Client, Org, Principal, RecoveryAuthentication, User, UserPatch,
+    UserProfile, Validator,
+};
+use crate::maintenance::MaintenanceMode;
 use crate::membership::Invitation;
-use crate::oauth::{OAuthAccessGrant, OAuthAccessToken, OAuthApplication};
+use crate::oauth::{
+    Confidential, OAuthAccessGrant, OAuthAccessToken, OAuthApplication, RefreshToken,
+};
 use crate::objects::{NewNode, StoredDataBagItem, StoredNode, StoredObject};
 use crate::policies::{
     StoredPolicy, StoredPolicyGroup, StoredPolicyGroupAssociation, StoredPolicyRevision,
@@ -59,7 +65,7 @@ impl IdentityRepository for SqliteStore {
         hash_type: &str,
         password_hash: &str,
         password_salt: &str,
-        admin: bool,
+        admin: Admin,
     ) -> Result<User, StoreError> {
         self.create_user(
             username,
@@ -78,7 +84,7 @@ impl IdentityRepository for SqliteStore {
         hash_type: &str,
         password_hash: &str,
         password_salt: &str,
-        admin: bool,
+        admin: Admin,
         profile: &UserProfile,
     ) -> Result<User, StoreError> {
         self.create_user_with_profile(
@@ -157,7 +163,7 @@ impl IdentityRepository for SqliteStore {
     async fn set_recovery_authentication_enabled(
         &self,
         username: &str,
-        enabled: bool,
+        enabled: RecoveryAuthentication,
     ) -> Result<(), StoreError> {
         self.set_recovery_authentication_enabled(username, enabled)
     }
@@ -170,8 +176,8 @@ impl IdentityRepository for SqliteStore {
         &self,
         org_id: &str,
         name: &str,
-        validator: bool,
-        admin: bool,
+        validator: Validator,
+        admin: Admin,
     ) -> Result<Client, StoreError> {
         self.create_client(org_id, name, validator, admin)
     }
@@ -180,8 +186,8 @@ impl IdentityRepository for SqliteStore {
         &self,
         org_id: &str,
         name: &str,
-        validator: bool,
-        admin: bool,
+        validator: Validator,
+        admin: Admin,
         creator_authz_id: Option<&str>,
     ) -> Result<Client, StoreError> {
         self.create_client_with_acl(org_id, name, validator, admin, creator_authz_id)
@@ -191,8 +197,8 @@ impl IdentityRepository for SqliteStore {
         &self,
         org_id: &str,
         name: &str,
-        validator: bool,
-        admin: bool,
+        validator: Validator,
+        admin: Admin,
         creator_authz_id: Option<&str>,
         public_key: Option<&str>,
     ) -> Result<Client, StoreError> {
@@ -900,7 +906,7 @@ impl CookbookRepository for SqliteStore {
         version: &str,
         manifest: &str,
         checksums: &[String],
-        frozen: bool,
+        frozen: Frozen,
         creator_authz_id: &str,
     ) -> Result<StoredCookbookVersion, StoreError> {
         self.create_cookbook_version(
@@ -937,7 +943,7 @@ impl CookbookRepository for SqliteStore {
         version: &str,
         manifest: &str,
         checksums: &[String],
-        frozen: bool,
+        frozen: Frozen,
         updater_authz_id: &str,
     ) -> Result<(StoredCookbookVersion, Vec<String>), StoreError> {
         self.update_cookbook_version(
@@ -1256,7 +1262,7 @@ impl OAuthRepository for SqliteStore {
         name: &str,
         redirect_uri: &str,
         scopes: &str,
-        confidential: bool,
+        confidential: Confidential,
     ) -> Result<OAuthApplication, StoreError> {
         self.create_oauth_application(name, redirect_uri, scopes, confidential)
     }
@@ -1333,7 +1339,7 @@ impl OAuthRepository for SqliteStore {
         application_id: i64,
         scopes: &str,
         expires_in: Option<i64>,
-        include_refresh_token: bool,
+        include_refresh_token: RefreshToken,
     ) -> Result<OAuthAccessToken, StoreError> {
         self.create_oauth_access_token(
             resource_owner_id,
@@ -1447,7 +1453,7 @@ impl KvRepository for SqliteStore {
         self.maintenance_enabled()
     }
 
-    async fn set_maintenance_enabled(&self, enabled: bool) -> Result<(), StoreError> {
+    async fn set_maintenance_enabled(&self, enabled: MaintenanceMode) -> Result<(), StoreError> {
         self.set_maintenance_enabled(enabled)
     }
 }
@@ -1582,14 +1588,14 @@ impl crate::QuotaRepository for SqliteStore {
     fn set_quotas(&self, policy: QuotaPolicy) {
         self.quotas
             .write()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .replace(policy);
     }
 
     fn set_org_quotas(&self, org_id: &str, quotas: Option<OrgQuotas>) {
         self.quotas
             .write()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .set_org(org_id, quotas);
     }
 
@@ -1647,7 +1653,9 @@ mod health_tests {
         let held = store.connection_handle();
         let (started_tx, started_rx) = mpsc::channel();
         let holder = std::thread::spawn(move || {
-            let _guard = held.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            let _guard = held
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             started_tx.send(()).unwrap();
             std::thread::sleep(Duration::from_millis(500));
         });
@@ -1677,7 +1685,9 @@ mod health_tests {
         let held = store.connection_handle();
         let (started_tx, started_rx) = mpsc::channel();
         let holder = std::thread::spawn(move || {
-            let _guard = held.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+            let _guard = held
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
             started_tx.send(()).unwrap();
             std::thread::sleep(Duration::from_secs(1));
         });

@@ -9,13 +9,13 @@ use microwave_store::{ActorType, StoreError};
 use std::path::Path;
 
 /// Options shared by `add-client-key` and `add-user-key`.
-pub struct AddKeyOptions<'a> {
-    pub key_name: Option<&'a str>,
-    pub expiration_date: &'a str,
-    pub public_key_path: Option<&'a Path>,
+pub(crate) struct AddKeyOptions<'a> {
+    pub(crate) key_name: Option<&'a str>,
+    pub(crate) expiration_date: &'a str,
+    pub(crate) public_key_path: Option<&'a Path>,
 }
 
-pub fn add_client_key(
+pub(crate) fn add_client_key(
     context: &Context,
     org_name: &str,
     client_name: &str,
@@ -36,7 +36,7 @@ pub fn add_client_key(
     )
 }
 
-pub fn add_user_key(
+pub(crate) fn add_user_key(
     context: &Context,
     username: &str,
     options: &AddKeyOptions<'_>,
@@ -53,6 +53,10 @@ pub fn add_user_key(
     )
 }
 
+#[expect(
+    clippy::print_stdout,
+    reason = "the created key name and its one-time private key are the output"
+)]
 fn add_key(
     store: &StoreHandle,
     actor_id: &str,
@@ -62,35 +66,32 @@ fn add_key(
 ) -> Result<(), CtlError> {
     let expires_at = parse_expiration(options.expiration_date)?;
 
-    let (public_key, private_key) = match options.public_key_path {
-        Some(path) => {
-            let public_key = std::fs::read_to_string(path).map_err(|error| {
-                CtlError::message(format!(
-                    "failed to read public key {}: {error}",
-                    path.display()
-                ))
-            })?;
-            let public_key = public_key.trim().to_string();
-            // `parse_public_key_pem` enforces the 2048-bit floor on the
-            // private-key path only, so check the imported public half here.
-            let bits = microwave_crypto::public_key_bits(&public_key).map_err(|error| {
-                CtlError::message(format!(
-                    "public key at {} is not a usable PEM public key: {error}",
-                    path.display()
-                ))
-            })?;
-            if bits < 2048 {
-                return Err(CtlError::message(format!(
-                    "public key at {} is only {bits} bits; Chef keys must be at least 2048",
-                    path.display()
-                )));
-            }
-            (public_key, None)
+    let (public_key, private_key) = if let Some(path) = options.public_key_path {
+        let public_key = std::fs::read_to_string(path).map_err(|error| {
+            CtlError::message(format!(
+                "failed to read public key {}: {error}",
+                path.display()
+            ))
+        })?;
+        let public_key = public_key.trim().to_string();
+        // `parse_public_key_pem` enforces the 2048-bit floor on the
+        // private-key path only, so check the imported public half here.
+        let bits = microwave_crypto::public_key_bits(&public_key).map_err(|error| {
+            CtlError::message(format!(
+                "public key at {} is not a usable PEM public key: {error}",
+                path.display()
+            ))
+        })?;
+        if bits < 2048 {
+            return Err(CtlError::message(format!(
+                "public key at {} is only {bits} bits; Chef keys must be at least 2048",
+                path.display()
+            )));
         }
-        None => {
-            let (private_key, public_key) = generate_rsa_keypair()?;
-            (public_key, Some(private_key))
-        }
+        (public_key, None)
+    } else {
+        let (private_key, public_key) = generate_rsa_keypair()?;
+        (public_key, Some(private_key))
     };
 
     let key_name = match options.key_name {
@@ -119,11 +120,11 @@ fn add_key(
     Ok(())
 }
 
-pub fn list_client_keys(
+pub(crate) fn list_client_keys(
     context: &Context,
     org_name: &str,
     client_name: &str,
-    verbose: bool,
+    detail: KeyDetail,
 ) -> Result<(), CtlError> {
     let store = context.open_metadata_store()?;
     let org = find_org(&store, org_name)?;
@@ -131,19 +132,27 @@ pub fn list_client_keys(
         .run(store.store().find_client(&org.id, client_name))?
         .ok_or_else(|| StoreError::NotFound(format!("client {client_name}")))?;
     let keys = store.run(store.store().list_actor_keys(&client.id, ActorType::Client))?;
-    print_keys(&keys, verbose);
+    print_keys(&keys, detail);
     Ok(())
 }
 
-pub fn list_user_keys(context: &Context, username: &str, verbose: bool) -> Result<(), CtlError> {
+pub(crate) fn list_user_keys(
+    context: &Context,
+    username: &str,
+    detail: KeyDetail,
+) -> Result<(), CtlError> {
     let store = context.open_metadata_store()?;
     let user = find_user(&store, username)?;
     let keys = store.run(store.store().list_actor_keys(&user.id, ActorType::User))?;
-    print_keys(&keys, verbose);
+    print_keys(&keys, detail);
     Ok(())
 }
 
-pub fn delete_client_key(
+#[expect(
+    clippy::print_stdout,
+    reason = "the deleted key name is the command's output"
+)]
+pub(crate) fn delete_client_key(
     context: &Context,
     org_name: &str,
     client_name: &str,
@@ -163,7 +172,15 @@ pub fn delete_client_key(
     Ok(())
 }
 
-pub fn delete_user_key(context: &Context, username: &str, key_name: &str) -> Result<(), CtlError> {
+#[expect(
+    clippy::print_stdout,
+    reason = "the deleted key name is the command's output"
+)]
+pub(crate) fn delete_user_key(
+    context: &Context,
+    username: &str,
+    key_name: &str,
+) -> Result<(), CtlError> {
     let store = context.open_metadata_store()?;
     let user = find_user(&store, username)?;
     store.run(
@@ -175,11 +192,34 @@ pub fn delete_user_key(context: &Context, username: &str, key_name: &str) -> Res
     Ok(())
 }
 
-fn print_keys(keys: &[microwave_store::ActorKey], verbose: bool) {
+/// How much of each key a `list-*-keys` command prints.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum KeyDetail {
+    /// Key name and expired state only.
+    Summary,
+    /// Also print the expiration date and the public key.
+    Verbose,
+}
+
+impl From<bool> for KeyDetail {
+    fn from(verbose: bool) -> Self {
+        if verbose {
+            Self::Verbose
+        } else {
+            Self::Summary
+        }
+    }
+}
+
+#[expect(
+    clippy::print_stdout,
+    reason = "the key listing is the command's output"
+)]
+fn print_keys(keys: &[microwave_store::ActorKey], detail: KeyDetail) {
     for key in keys {
         println!("name: {}", key.key_name);
         println!("expired: {}", key.expired);
-        if verbose {
+        if detail == KeyDetail::Verbose {
             println!("expiration_date: {}", key.expires_at);
             println!("public_key:");
             println!("{}", key.public_key.trim());

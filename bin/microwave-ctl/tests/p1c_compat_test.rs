@@ -8,7 +8,7 @@ use std::path::Path;
 use std::process::Output;
 
 fn ctl(dir: &Path) -> Command {
-    let mut command = Command::cargo_bin("microwave-ctl").unwrap();
+    let mut command = Command::cargo_bin("microwave-ctl").expect("locate microwave-ctl binary");
     command
         .env_remove("MW_CONFIG")
         .env_remove("MW_DATABASE__DRIVER")
@@ -21,7 +21,7 @@ fn ctl(dir: &Path) -> Command {
 }
 
 fn run(dir: &Path, args: &[&str]) -> Output {
-    ctl(dir).args(args).output().unwrap()
+    ctl(dir).args(args).output().expect("run microwave-ctl")
 }
 
 fn stdout(output: &Output) -> String {

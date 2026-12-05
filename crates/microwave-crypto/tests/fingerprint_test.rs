@@ -1,3 +1,4 @@
+//! Public key fingerprint format and stability.
 use microwave_crypto::{generate_rsa_keypair, public_key_fingerprint};
 
 #[test]

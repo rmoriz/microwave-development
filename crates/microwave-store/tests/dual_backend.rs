@@ -13,8 +13,9 @@
 use microwave_config::OrgQuotas;
 use microwave_metrics::Metrics;
 use microwave_store::{
-    ActorType, GroupMembers, MetadataStore, NewNode, NewNodeRun, NodeRunFilter, Org, Permission,
-    QuotaKind, QuotaPolicy, SqliteStore, StoreError, UserPatch, UserProfile,
+    ActorType, Admin, Confidential, Frozen, GroupMembers, MaintenanceMode, MetadataStore, NewNode,
+    NewNodeRun, NodeRunFilter, Org, Permission, QuotaKind, QuotaPolicy, RecoveryAuthentication,
+    RefreshToken, SqliteStore, StoreError, UserPatch, UserProfile, Validator,
 };
 use std::sync::{Arc, Once, OnceLock};
 use uuid::Uuid;
@@ -23,6 +24,10 @@ use uuid::Uuid;
 // Backend selection
 // ---------------------------------------------------------------------------
 
+#[expect(
+    clippy::print_stderr,
+    reason = "a skipped PostgreSQL half of the matrix must announce itself on stderr"
+)]
 fn test_postgres_url() -> Option<String> {
     let Some(value) = std::env::var_os("MICROWAVE_TEST_POSTGRES_URL") else {
         static WARN: Once = Once::new();
@@ -77,6 +82,10 @@ impl TestStore {
     }
 }
 
+#[expect(
+    clippy::unused_async,
+    reason = "the matrix macro awaits every backend constructor uniformly, so the SQLite half stays async"
+)]
 async fn sqlite_store() -> Option<TestStore> {
     Some(TestStore {
         metadata: Arc::new(SqliteStore::open_in_memory().expect("open in-memory SQLite store")),
@@ -240,7 +249,7 @@ async fn create_user<S: MetadataStore + ?Sized>(store: &S, prefix: &str) -> micr
             "bcrypt",
             "$2b$12$matrix",
             "salt",
-            false,
+            Admin::No,
         )
         .await
         .expect("create matrix user")
@@ -250,10 +259,15 @@ async fn create_user<S: MetadataStore + ?Sized>(store: &S, prefix: &str) -> micr
 // Suites
 // ---------------------------------------------------------------------------
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "each suite is one linear dual-backend scenario sharing a single org fixture and its cleanup; \
+              splitting the flow across helpers would hide the order the store calls are asserted in"
+)]
 mod suite {
     use super::*;
 
-    pub async fn org_deletion(store: &Arc<dyn MetadataStore>) -> Vec<String> {
+    pub(crate) async fn org_deletion(store: &Arc<dyn MetadataStore>) -> Vec<String> {
         let name = unique("delete-org");
         let org = store
             .create_org(&name, "Delete Organization")
@@ -281,44 +295,69 @@ mod suite {
             .add_user_to_org(&org.id, &member.id)
             .await
             .expect("add member to deleted org");
-        assert!(store
-            .find_group(&org.id, &member.id)
-            .await
-            .expect("find member USAG")
-            .is_some());
+        assert!(
+            store
+                .find_group(&org.id, &member.id)
+                .await
+                .expect("find member USAG")
+                .is_some(),
+            "assertion failed: {}",
+            stringify!(store.find_group(&org.id, &member.id).await.is_some())
+        );
         store
             .add_group_child(&read_access.authz_id, &child.authz_id)
             .await
             .expect("join read access group to org group");
 
-        assert!(store
-            .find_global_group(&read_access_name)
-            .await
-            .expect("find read access group")
-            .is_some());
-        assert!(!store
-            .get_acl_entries(&read_access.authz_id)
-            .await
-            .expect("read access group ACL rows")
-            .is_empty());
+        assert!(
+            store
+                .find_global_group(&read_access_name)
+                .await
+                .expect("find read access group")
+                .is_some(),
+            "assertion failed: {}",
+            stringify!(store.find_global_group(&read_access_name).await.is_some())
+        );
+        assert_ne!(
+            store
+                .get_acl_entries(&read_access.authz_id)
+                .await
+                .expect("read access group ACL rows"),
+            Vec::new(),
+            "inequality assertion failed: {} vs {}",
+            stringify!(store.get_acl_entries(&read_access.authz_id).await),
+            stringify!(Vec::new())
+        );
 
         store.delete_org(&org.id).await.expect("delete org");
 
-        assert!(store
-            .find_org(&name)
-            .await
-            .expect("find deleted org")
-            .is_none());
-        assert!(store
-            .find_group(&org.id, &member.id)
-            .await
-            .expect("find deleted member USAG")
-            .is_none());
-        assert!(store
-            .find_global_group(&read_access_name)
-            .await
-            .expect("find deleted read access group")
-            .is_none());
+        assert!(
+            store
+                .find_org(&name)
+                .await
+                .expect("find deleted org")
+                .is_none(),
+            "assertion failed: {}",
+            stringify!(store.find_org(&name).await.is_none())
+        );
+        assert!(
+            store
+                .find_group(&org.id, &member.id)
+                .await
+                .expect("find deleted member USAG")
+                .is_none(),
+            "assertion failed: {}",
+            stringify!(store.find_group(&org.id, &member.id).await.is_none())
+        );
+        assert!(
+            store
+                .find_global_group(&read_access_name)
+                .await
+                .expect("find deleted read access group")
+                .is_none(),
+            "assertion failed: {}",
+            stringify!(store.find_global_group(&read_access_name).await.is_none())
+        );
         match store.get_acl_entries(&read_access.authz_id).await {
             Ok(entries) => assert!(
                 entries.is_empty(),
@@ -338,24 +377,61 @@ mod suite {
         Vec::new()
     }
 
-    pub async fn identity(store: &Arc<dyn MetadataStore>) -> Vec<String> {
+    pub(crate) async fn identity(store: &Arc<dyn MetadataStore>) -> Vec<String> {
         let fixture = fixture(store.as_ref()).await;
         let org = &fixture.org;
 
-        assert_eq!(store.find_org(&org.name).await.unwrap().as_ref(), Some(org));
         assert_eq!(
-            store.find_org_by_id(&org.id).await.unwrap().as_ref(),
-            Some(org)
+            store.find_org(&org.name).await.expect("find_org").as_ref(),
+            Some(org),
+            "equality assertion failed: {} vs {}",
+            stringify!(store.find_org(&org.name).await.as_ref()),
+            stringify!(Some(org))
         );
-        assert!(store.list_orgs().await.unwrap().contains(org));
+        assert_eq!(
+            store
+                .find_org_by_id(&org.id)
+                .await
+                .expect("find_org_by_id")
+                .as_ref(),
+            Some(org),
+            "equality assertion failed: {} vs {}",
+            stringify!(store.find_org_by_id(&org.id).await.as_ref()),
+            stringify!(Some(org))
+        );
+        assert!(
+            store.list_orgs().await.expect("list_orgs").contains(org),
+            "assertion failed: {}",
+            stringify!(store.list_orgs().await.contains(org))
+        );
 
         let updated_org = store
             .update_org(&org.name, "Matrix Organization Updated")
             .await
             .expect("update org");
-        assert_eq!(updated_org.id, org.id);
-        assert_eq!(updated_org.full_name, "Matrix Organization Updated");
-        assert!(store.list_orgs().await.unwrap().contains(&updated_org));
+        assert_eq!(
+            updated_org.id,
+            org.id,
+            "equality assertion failed: {} vs {}",
+            stringify!(updated_org.id),
+            stringify!(org.id)
+        );
+        assert_eq!(
+            updated_org.full_name,
+            "Matrix Organization Updated",
+            "equality assertion failed: {} vs {}",
+            stringify!(updated_org.full_name),
+            stringify!("Matrix Organization Updated")
+        );
+        assert!(
+            store
+                .list_orgs()
+                .await
+                .expect("list_orgs")
+                .contains(&updated_org),
+            "assertion failed: {}",
+            stringify!(store.list_orgs().await.contains(&updated_org))
+        );
 
         let profile = UserProfile {
             display_name: Some("Matrix User".into()),
@@ -373,39 +449,113 @@ mod suite {
                 "bcrypt",
                 "$2b$12$matrix",
                 "salt",
-                false,
+                Admin::No,
                 &profile,
             )
             .await
             .expect("create user with profile");
-        assert!(is_32_hex(&user.id));
-        assert!(is_32_hex(&user.authz_id));
-        assert_eq!(user.email.as_deref(), Some(email.as_str()));
-        assert_eq!(user.display_name.as_deref(), Some("Matrix User"));
-        assert_eq!(user.first_name.as_deref(), Some("Matrix"));
-        assert_eq!(user.middle_name.as_deref(), Some(""));
-        assert_eq!(user.last_name.as_deref(), Some("User"));
-        assert!(!user.admin);
+        assert!(
+            is_32_hex(&user.id),
+            "assertion failed: {}",
+            stringify!(is_32_hex(&user.id))
+        );
+        assert!(
+            is_32_hex(&user.authz_id),
+            "assertion failed: {}",
+            stringify!(is_32_hex(&user.authz_id))
+        );
+        assert_eq!(
+            user.email.as_deref(),
+            Some(email.as_str()),
+            "equality assertion failed: {} vs {}",
+            stringify!(user.email.as_deref()),
+            stringify!(Some(email.as_str()))
+        );
+        assert_eq!(
+            user.display_name.as_deref(),
+            Some("Matrix User"),
+            "equality assertion failed: {} vs {}",
+            stringify!(user.display_name.as_deref()),
+            stringify!(Some("Matrix User"))
+        );
+        assert_eq!(
+            user.first_name.as_deref(),
+            Some("Matrix"),
+            "equality assertion failed: {} vs {}",
+            stringify!(user.first_name.as_deref()),
+            stringify!(Some("Matrix"))
+        );
+        assert_eq!(
+            user.middle_name.as_deref(),
+            Some(""),
+            "equality assertion failed: {} vs {}",
+            stringify!(user.middle_name.as_deref()),
+            stringify!(Some(""))
+        );
+        assert_eq!(
+            user.last_name.as_deref(),
+            Some("User"),
+            "equality assertion failed: {} vs {}",
+            stringify!(user.last_name.as_deref()),
+            stringify!(Some("User"))
+        );
+        assert!(!user.admin, "assertion failed: {}", stringify!(!user.admin));
 
         assert_eq!(
-            store.find_user(&username).await.unwrap().as_ref(),
-            Some(&user)
+            store
+                .find_user(&username)
+                .await
+                .expect("find_user")
+                .as_ref(),
+            Some(&user),
+            "equality assertion failed: {} vs {}",
+            stringify!(store.find_user(&username).await.as_ref()),
+            stringify!(Some(&user))
         );
         assert_eq!(
-            store.find_user_by_id(&user.id).await.unwrap().as_ref(),
-            Some(&user)
+            store
+                .find_user_by_id(&user.id)
+                .await
+                .expect("find_user_by_id")
+                .as_ref(),
+            Some(&user),
+            "equality assertion failed: {} vs {}",
+            stringify!(store.find_user_by_id(&user.id).await.as_ref()),
+            stringify!(Some(&user))
         );
-        assert!(store.list_users().await.unwrap().contains(&user));
-        assert!(store
-            .list_users_filtered(Some(&email.to_uppercase()), None)
-            .await
-            .unwrap()
-            .contains(&user));
-        assert!(store
-            .list_users_filtered(None, profile.external_authentication_uid.as_deref(),)
-            .await
-            .unwrap()
-            .contains(&user));
+        assert!(
+            store
+                .list_users()
+                .await
+                .expect("list_users")
+                .contains(&user),
+            "assertion failed: {}",
+            stringify!(store.list_users().await.contains(&user))
+        );
+        assert!(
+            store
+                .list_users_filtered(Some(&email.to_uppercase()), None)
+                .await
+                .expect("list_users_filtered")
+                .contains(&user),
+            "assertion failed: {}",
+            stringify!(store
+                .list_users_filtered(Some(&email.to_uppercase()), None)
+                .await
+                .contains(&user))
+        );
+        assert!(
+            store
+                .list_users_filtered(None, profile.external_authentication_uid.as_deref(),)
+                .await
+                .expect("list_users_filtered")
+                .contains(&user),
+            "assertion failed: {}",
+            stringify!(store
+                .list_users_filtered(None, profile.external_authentication_uid.as_deref(),)
+                .await
+                .contains(&user))
+        );
 
         // Emails are unique case-insensitively.
         let duplicate = store
@@ -415,16 +565,24 @@ mod suite {
                 "bcrypt",
                 "$2b$12$other",
                 "salt",
-                false,
+                Admin::No,
             )
             .await;
-        assert!(matches!(duplicate, Err(StoreError::Conflict(_))));
+        assert!(
+            matches!(duplicate, Err(StoreError::Conflict(_))),
+            "assertion failed: {}",
+            stringify!(matches!(duplicate, Err(StoreError::Conflict(_))))
+        );
 
         let peer = create_user(store.as_ref(), "peer").await;
-        assert!(!store
-            .users_share_org(&user.id, &peer.id)
-            .await
-            .expect("users do not share an org yet"));
+        assert!(
+            !store
+                .users_share_org(&user.id, &peer.id)
+                .await
+                .expect("users do not share an org yet"),
+            "assertion failed: {}",
+            stringify!(!store.users_share_org(&user.id, &peer.id).await)
+        );
         store
             .add_user_to_org(&org.id, &user.id)
             .await
@@ -433,10 +591,14 @@ mod suite {
             .add_user_to_org(&org.id, &peer.id)
             .await
             .expect("add peer to matrix org");
-        assert!(store
-            .users_share_org(&user.id, &peer.id)
-            .await
-            .expect("users share an org"));
+        assert!(
+            store
+                .users_share_org(&user.id, &peer.id)
+                .await
+                .expect("users share an org"),
+            "assertion failed: {}",
+            stringify!(store.users_share_org(&user.id, &peer.id).await)
+        );
 
         // Full update path used by the API's PUT handler.
         let peer_email = format!("{}@example.test", unique("peer-updated"));
@@ -449,10 +611,28 @@ mod suite {
             )
             .await
             .expect("update peer");
-        assert_eq!(peer.email.as_deref(), Some(peer_email.as_str()));
-        assert_eq!(peer.password_hash, "$2b$12$updated");
-        assert_eq!(peer.password_salt, "updated-salt");
-        assert!(peer.admin);
+        assert_eq!(
+            peer.email.as_deref(),
+            Some(peer_email.as_str()),
+            "equality assertion failed: {} vs {}",
+            stringify!(peer.email.as_deref()),
+            stringify!(Some(peer_email.as_str()))
+        );
+        assert_eq!(
+            peer.password_hash,
+            "$2b$12$updated",
+            "equality assertion failed: {} vs {}",
+            stringify!(peer.password_hash),
+            stringify!("$2b$12$updated")
+        );
+        assert_eq!(
+            peer.password_salt,
+            "updated-salt",
+            "equality assertion failed: {} vs {}",
+            stringify!(peer.password_salt),
+            stringify!("updated-salt")
+        );
+        assert!(peer.admin, "assertion failed: {}", stringify!(peer.admin));
 
         // Patch path: rename, profile fields, external UID and admin flag.
         let renamed_name = unique("user-renamed");
@@ -471,27 +651,81 @@ mod suite {
             )
             .await
             .expect("patch user");
-        assert_eq!(patched.username, renamed_name);
-        assert_eq!(patched.display_name.as_deref(), Some("Renamed User"));
-        assert_eq!(patched.first_name, None);
-        assert_eq!(patched.last_name.as_deref(), Some("User"));
+        assert_eq!(
+            patched.username,
+            renamed_name,
+            "equality assertion failed: {} vs {}",
+            stringify!(patched.username),
+            stringify!(renamed_name)
+        );
+        assert_eq!(
+            patched.display_name.as_deref(),
+            Some("Renamed User"),
+            "equality assertion failed: {} vs {}",
+            stringify!(patched.display_name.as_deref()),
+            stringify!(Some("Renamed User"))
+        );
+        assert_eq!(
+            patched.first_name,
+            None,
+            "equality assertion failed: {} vs {}",
+            stringify!(patched.first_name),
+            stringify!(None)
+        );
+        assert_eq!(
+            patched.last_name.as_deref(),
+            Some("User"),
+            "equality assertion failed: {} vs {}",
+            stringify!(patched.last_name.as_deref()),
+            stringify!(Some("User"))
+        );
         assert_eq!(
             patched.external_authentication_uid.as_deref(),
-            Some("matrix-uid")
+            Some("matrix-uid"),
+            "equality assertion failed: {} vs {}",
+            stringify!(patched.external_authentication_uid.as_deref()),
+            stringify!(Some("matrix-uid"))
         );
-        assert!(patched.admin);
-        assert!(store.find_user(&username).await.unwrap().is_none());
+        assert!(
+            patched.admin,
+            "assertion failed: {}",
+            stringify!(patched.admin)
+        );
+        assert!(
+            store
+                .find_user(&username)
+                .await
+                .expect("find_user")
+                .is_none(),
+            "assertion failed: {}",
+            stringify!(store.find_user(&username).await.is_none())
+        );
         assert_eq!(
-            store.find_user(&renamed_name).await.unwrap().as_ref(),
-            Some(&patched)
+            store
+                .find_user(&renamed_name)
+                .await
+                .expect("find_user")
+                .as_ref(),
+            Some(&patched),
+            "equality assertion failed: {} vs {}",
+            stringify!(store.find_user(&renamed_name).await.as_ref()),
+            stringify!(Some(&patched))
         );
 
         store
-            .set_recovery_authentication_enabled(&renamed_name, true)
+            .set_recovery_authentication_enabled(&renamed_name, RecoveryAuthentication::Enabled)
             .await
             .expect("enable recovery authentication");
-        let recovered = store.find_user(&renamed_name).await.unwrap().unwrap();
-        assert!(recovered.recovery_authentication_enabled);
+        let recovered = store
+            .find_user(&renamed_name)
+            .await
+            .expect("find renamed user")
+            .expect("renamed user exists");
+        assert!(
+            recovered.recovery_authentication_enabled,
+            "assertion failed: {}",
+            stringify!(recovered.recovery_authentication_enabled)
+        );
 
         // Every user ACL includes server-admins for create/read/update/delete
         // (but not grant), matching the SQLite account-service default.
@@ -513,14 +747,26 @@ mod suite {
                 entry.groups.contains(&"::server-admins".to_string()),
                 "server-admins missing from {permission:?}: {entry:?}"
             );
-            assert!(entry.users.contains(&patched.username));
+            assert!(
+                entry.users.contains(&patched.username),
+                "assertion failed: {}",
+                stringify!(entry.users.contains(&patched.username))
+            );
         }
         let grant = user_acl
             .iter()
             .find(|entry| entry.permission == Permission::Grant)
             .expect("user grant entry");
-        assert!(!grant.groups.contains(&"::server-admins".to_string()));
-        assert!(grant.users.contains(&patched.username));
+        assert!(
+            !grant.groups.contains(&"::server-admins".to_string()),
+            "assertion failed: {}",
+            stringify!(!grant.groups.contains(&"::server-admins".to_string()))
+        );
+        assert!(
+            grant.users.contains(&patched.username),
+            "assertion failed: {}",
+            stringify!(grant.users.contains(&patched.username))
+        );
 
         // Keys are shared by all actor types.
         let user_key = store
@@ -533,14 +779,24 @@ mod suite {
             )
             .await
             .expect("create deploy key");
-        assert!(user_key.expired);
+        assert!(
+            user_key.expired,
+            "assertion failed: {}",
+            stringify!(user_key.expired)
+        );
         assert_eq!(
             store
                 .find_actor_key(&patched.id, ActorType::User, "deploy")
                 .await
-                .unwrap()
+                .expect("find_actor_key")
                 .as_ref(),
-            Some(&user_key)
+            Some(&user_key),
+            "equality assertion failed: {} vs {}",
+            stringify!(store
+                .find_actor_key(&patched.id, ActorType::User, "deploy")
+                .await
+                .as_ref()),
+            stringify!(Some(&user_key))
         );
         let renamed_key = store
             .update_actor_key(
@@ -553,22 +809,42 @@ mod suite {
             )
             .await
             .expect("rename and rotate key");
-        assert_eq!(renamed_key.key_name, "deploy-2");
-        assert!(!renamed_key.expired);
-        assert!(renamed_key.public_key.contains("rotated"));
+        assert_eq!(
+            renamed_key.key_name,
+            "deploy-2",
+            "equality assertion failed: {} vs {}",
+            stringify!(renamed_key.key_name),
+            stringify!("deploy-2")
+        );
+        assert!(
+            !renamed_key.expired,
+            "assertion failed: {}",
+            stringify!(!renamed_key.expired)
+        );
+        assert!(
+            renamed_key.public_key.contains("rotated"),
+            "assertion failed: {}",
+            stringify!(renamed_key.public_key.contains("rotated"))
+        );
         assert_eq!(
             store
                 .list_actor_keys(&patched.id, ActorType::User)
                 .await
-                .unwrap(),
-            vec![renamed_key.clone()]
+                .expect("list_actor_keys"),
+            vec![renamed_key.clone()],
+            "equality assertion failed: {} vs {}",
+            stringify!(store.list_actor_keys(&patched.id, ActorType::User).await),
+            stringify!(vec![renamed_key.clone()])
         );
         assert_eq!(
             store
                 .find_actor_keys(&patched.id, ActorType::User)
                 .await
-                .unwrap(),
-            vec![renamed_key.clone()]
+                .expect("find_actor_keys"),
+            vec![renamed_key.clone()],
+            "equality assertion failed: {} vs {}",
+            stringify!(store.find_actor_keys(&patched.id, ActorType::User).await),
+            stringify!(vec![renamed_key.clone()])
         );
 
         let default_key = store
@@ -579,7 +855,13 @@ mod suite {
             )
             .await
             .expect("create default user key");
-        assert_eq!(default_key.key_name, "default");
+        assert_eq!(
+            default_key.key_name,
+            "default",
+            "equality assertion failed: {} vs {}",
+            stringify!(default_key.key_name),
+            stringify!("default")
+        );
         let rotated_default = store
             .update_or_create_default_key(
                 &patched.id,
@@ -588,39 +870,70 @@ mod suite {
             )
             .await
             .expect("rotate default user key");
-        assert!(rotated_default.public_key.contains("default-rotated"));
+        assert!(
+            rotated_default.public_key.contains("default-rotated"),
+            "assertion failed: {}",
+            stringify!(rotated_default.public_key.contains("default-rotated"))
+        );
 
         // Clients have their own key namespace and ACL-bearing authz id.
         let client_name = unique("client");
         let client = store
-            .create_client(&org.id, &client_name, true, false)
+            .create_client(&org.id, &client_name, Validator::Yes, Admin::No)
             .await
             .expect("create client");
-        assert!(is_32_hex(&client.authz_id));
-        assert!(client.validator);
-        assert!(!client.admin);
+        assert!(
+            is_32_hex(&client.authz_id),
+            "assertion failed: {}",
+            stringify!(is_32_hex(&client.authz_id))
+        );
+        assert!(
+            client.validator,
+            "assertion failed: {}",
+            stringify!(client.validator)
+        );
+        assert!(
+            !client.admin,
+            "assertion failed: {}",
+            stringify!(!client.admin)
+        );
         assert_eq!(
             store
                 .find_client(&org.id, &client_name)
                 .await
-                .unwrap()
+                .expect("find_client")
                 .as_ref(),
-            Some(&client)
+            Some(&client),
+            "equality assertion failed: {} vs {}",
+            stringify!(store.find_client(&org.id, &client_name).await.as_ref()),
+            stringify!(Some(&client))
         );
-        assert!(store.list_clients(&org.id).await.unwrap().contains(&client));
+        assert!(
+            store
+                .list_clients(&org.id)
+                .await
+                .expect("list_clients")
+                .contains(&client),
+            "assertion failed: {}",
+            stringify!(store.list_clients(&org.id).await.contains(&client))
+        );
 
         let acl_client_name = unique("acl-client");
         let acl_client = store
             .create_client_with_acl(
                 &org.id,
                 &acl_client_name,
-                false,
-                false,
+                Validator::No,
+                Admin::No,
                 Some(&patched.authz_id),
             )
             .await
             .expect("create client with ACL");
-        assert!(!acl_client.validator);
+        assert!(
+            !acl_client.validator,
+            "assertion failed: {}",
+            stringify!(!acl_client.validator)
+        );
         let acl = store
             .get_acl_entries(&acl_client.authz_id)
             .await
@@ -629,9 +942,21 @@ mod suite {
             .iter()
             .find(|entry| entry.permission == Permission::Read)
             .expect("client read entry");
-        assert_eq!(read.users, vec![patched.username.clone()]);
+        assert_eq!(
+            read.users,
+            vec![patched.username.clone()],
+            "equality assertion failed: {} vs {}",
+            stringify!(read.users),
+            stringify!(vec![patched.username.clone()])
+        );
         // Non-validator clients also grant themselves every permission.
-        assert_eq!(read.clients, vec![acl_client_name.clone()]);
+        assert_eq!(
+            read.clients,
+            vec![acl_client_name.clone()],
+            "equality assertion failed: {} vs {}",
+            stringify!(read.clients),
+            stringify!(vec![acl_client_name.clone()])
+        );
 
         let renamed_client_name = unique("client-renamed");
         let renamed_client = store
@@ -644,13 +969,27 @@ mod suite {
             )
             .await
             .expect("rename client");
-        assert_eq!(renamed_client.name, renamed_client_name);
-        assert!(!renamed_client.validator);
-        assert!(store
-            .find_client(&org.id, &client_name)
-            .await
-            .unwrap()
-            .is_none());
+        assert_eq!(
+            renamed_client.name,
+            renamed_client_name,
+            "equality assertion failed: {} vs {}",
+            stringify!(renamed_client.name),
+            stringify!(renamed_client_name)
+        );
+        assert!(
+            !renamed_client.validator,
+            "assertion failed: {}",
+            stringify!(!renamed_client.validator)
+        );
+        assert!(
+            store
+                .find_client(&org.id, &client_name)
+                .await
+                .expect("find_client")
+                .is_none(),
+            "assertion failed: {}",
+            stringify!(store.find_client(&org.id, &client_name).await.is_none())
+        );
 
         let client_key = store
             .update_or_create_default_key(
@@ -660,15 +999,33 @@ mod suite {
             )
             .await
             .expect("create client key");
-        assert_eq!(client_key.actor_id, renamed_client.id);
-        assert_eq!(client_key.key_name, "default");
+        assert_eq!(
+            client_key.actor_id,
+            renamed_client.id,
+            "equality assertion failed: {} vs {}",
+            stringify!(client_key.actor_id),
+            stringify!(renamed_client.id)
+        );
+        assert_eq!(
+            client_key.key_name,
+            "default",
+            "equality assertion failed: {} vs {}",
+            stringify!(client_key.key_name),
+            stringify!("default")
+        );
         assert_eq!(
             store
                 .list_actor_keys(&renamed_client.id, ActorType::Client)
                 .await
-                .unwrap()
+                .expect("list_actor_keys")
                 .len(),
-            1
+            1,
+            "equality assertion failed: {} vs {}",
+            stringify!(store
+                .list_actor_keys(&renamed_client.id, ActorType::Client)
+                .await
+                .len()),
+            stringify!(1)
         );
 
         // Principals resolve users and org-scoped clients by name.
@@ -676,34 +1033,91 @@ mod suite {
             .find_principals(Some(&org.id), &renamed_name)
             .await
             .expect("find user principal");
-        assert_eq!(principals.len(), 1);
-        assert_eq!(principals[0].actor_type, ActorType::User);
-        assert_eq!(principals[0].actor_id, patched.id);
-        assert_eq!(principals[0].org_id.as_deref(), Some(org.id.as_str()));
+        assert_eq!(
+            principals.len(),
+            1,
+            "equality assertion failed: {} vs {}",
+            stringify!(principals.len()),
+            stringify!(1)
+        );
+        assert_eq!(
+            principals[0].actor_type,
+            ActorType::User,
+            "equality assertion failed: {} vs {}",
+            stringify!(principals[0].actor_type),
+            stringify!(ActorType::User)
+        );
+        assert_eq!(
+            principals[0].actor_id,
+            patched.id,
+            "equality assertion failed: {} vs {}",
+            stringify!(principals[0].actor_id),
+            stringify!(patched.id)
+        );
+        assert_eq!(
+            principals[0].org_id.as_deref(),
+            Some(org.id.as_str()),
+            "equality assertion failed: {} vs {}",
+            stringify!(principals[0].org_id.as_deref()),
+            stringify!(Some(org.id.as_str()))
+        );
         let principal_keys = store
             .find_principal_keys(&principals[0])
             .await
             .expect("find principal keys");
-        assert!(principal_keys.contains(&renamed_key));
-        assert!(principal_keys.iter().any(|key| key.key_name == "default"));
+        assert!(
+            principal_keys.contains(&renamed_key),
+            "assertion failed: {}",
+            stringify!(principal_keys.contains(&renamed_key))
+        );
+        assert!(
+            principal_keys.iter().any(|key| key.key_name == "default"),
+            "assertion failed: {}",
+            stringify!(principal_keys.iter().any(|key| key.key_name == "default"))
+        );
 
         let client_principals = store
             .find_principals(Some(&org.id), &renamed_client_name)
             .await
             .expect("find client principal");
-        assert_eq!(client_principals.len(), 1);
-        assert_eq!(client_principals[0].actor_type, ActorType::Client);
-        assert_eq!(client_principals[0].authz_id, renamed_client.authz_id);
+        assert_eq!(
+            client_principals.len(),
+            1,
+            "equality assertion failed: {} vs {}",
+            stringify!(client_principals.len()),
+            stringify!(1)
+        );
+        assert_eq!(
+            client_principals[0].actor_type,
+            ActorType::Client,
+            "equality assertion failed: {} vs {}",
+            stringify!(client_principals[0].actor_type),
+            stringify!(ActorType::Client)
+        );
+        assert_eq!(
+            client_principals[0].authz_id,
+            renamed_client.authz_id,
+            "equality assertion failed: {} vs {}",
+            stringify!(client_principals[0].authz_id),
+            stringify!(renamed_client.authz_id)
+        );
 
         store
             .delete_actor_key(&patched.id, ActorType::User, "deploy-2")
             .await
             .expect("delete deploy key");
-        assert!(store
-            .find_actor_key(&patched.id, ActorType::User, "deploy-2")
-            .await
-            .unwrap()
-            .is_none());
+        assert!(
+            store
+                .find_actor_key(&patched.id, ActorType::User, "deploy-2")
+                .await
+                .expect("find_actor_key")
+                .is_none(),
+            "assertion failed: {}",
+            stringify!(store
+                .find_actor_key(&patched.id, ActorType::User, "deploy-2")
+                .await
+                .is_none())
+        );
 
         store
             .delete_client(&org.id, &renamed_client_name)
@@ -713,11 +1127,18 @@ mod suite {
             .delete_client(&org.id, &acl_client_name)
             .await
             .expect("delete ACL client");
-        assert!(store
-            .find_client(&org.id, &renamed_client_name)
-            .await
-            .unwrap()
-            .is_none());
+        assert!(
+            store
+                .find_client(&org.id, &renamed_client_name)
+                .await
+                .expect("find_client")
+                .is_none(),
+            "assertion failed: {}",
+            stringify!(store
+                .find_client(&org.id, &renamed_client_name)
+                .await
+                .is_none())
+        );
         store.delete_user(&renamed_name).await.expect("delete user");
         store
             .delete_user(&peer.username)
@@ -727,7 +1148,7 @@ mod suite {
         Vec::new()
     }
 
-    pub async fn users_inherit_container_acl(store: &Arc<dyn MetadataStore>) -> Vec<String> {
+    pub(crate) async fn users_inherit_container_acl(store: &Arc<dyn MetadataStore>) -> Vec<String> {
         let name = unique("inherited-user");
         let user = store
             .create_user(
@@ -736,7 +1157,7 @@ mod suite {
                 "bcrypt",
                 "h",
                 "s",
-                false,
+                Admin::No,
             )
             .await
             .expect("create user");
@@ -766,7 +1187,7 @@ mod suite {
         Vec::new()
     }
 
-    pub async fn global_containers(store: &Arc<dyn MetadataStore>) -> Vec<String> {
+    pub(crate) async fn global_containers(store: &Arc<dyn MetadataStore>) -> Vec<String> {
         let users = store
             .ensure_global_container("users")
             .await
@@ -827,13 +1248,21 @@ mod suite {
             .into_iter()
             .map(|container| container.name)
             .collect();
-        assert!(names.contains(&"users".to_string()));
-        assert!(names.contains(&"organizations".to_string()));
+        assert!(
+            names.contains(&"users".to_string()),
+            "assertion failed: {}",
+            stringify!(names.contains(&"users".to_string()))
+        );
+        assert!(
+            names.contains(&"organizations".to_string()),
+            "assertion failed: {}",
+            stringify!(names.contains(&"organizations".to_string()))
+        );
 
         Vec::new()
     }
 
-    pub async fn authz(store: &Arc<dyn MetadataStore>) -> Vec<String> {
+    pub(crate) async fn authz(store: &Arc<dyn MetadataStore>) -> Vec<String> {
         let fixture = fixture(store.as_ref()).await;
         let org = &fixture.org;
 
@@ -846,7 +1275,11 @@ mod suite {
             .await
             .expect("create raw container");
         for id in [&actor, &object, &raw_group, &raw_container] {
-            assert!(is_32_hex(id));
+            assert!(
+                is_32_hex(id),
+                "assertion failed: {}",
+                stringify!(is_32_hex(id))
+            );
         }
 
         // Group CRUD, including create-with-ACL, rename and delete.
@@ -859,22 +1292,43 @@ mod suite {
             store
                 .find_group(&org.id, &group_name)
                 .await
-                .unwrap()
+                .expect("find_group")
                 .as_ref(),
-            Some(&group)
+            Some(&group),
+            "equality assertion failed: {} vs {}",
+            stringify!(store.find_group(&org.id, &group_name).await.as_ref()),
+            stringify!(Some(&group))
         );
-        assert!(store.list_groups(&org.id).await.unwrap().contains(&group));
+        assert!(
+            store
+                .list_groups(&org.id)
+                .await
+                .expect("list_groups")
+                .contains(&group),
+            "assertion failed: {}",
+            stringify!(store.list_groups(&org.id).await.contains(&group))
+        );
         let renamed_group_name = unique("group-renamed");
         let renamed_group = store
             .rename_group(&org.id, &group_name, &renamed_group_name)
             .await
             .expect("rename group");
-        assert_eq!(renamed_group.name, renamed_group_name);
-        assert!(store
-            .find_group(&org.id, &group_name)
-            .await
-            .unwrap()
-            .is_none());
+        assert_eq!(
+            renamed_group.name,
+            renamed_group_name,
+            "equality assertion failed: {} vs {}",
+            stringify!(renamed_group.name),
+            stringify!(renamed_group_name)
+        );
+        assert!(
+            store
+                .find_group(&org.id, &group_name)
+                .await
+                .expect("find_group")
+                .is_none(),
+            "assertion failed: {}",
+            stringify!(store.find_group(&org.id, &group_name).await.is_none())
+        );
 
         // Container CRUD.
         let container_name = unique("container");
@@ -886,15 +1340,25 @@ mod suite {
             store
                 .find_container(&org.id, &container_name)
                 .await
-                .unwrap()
+                .expect("find_container")
                 .as_ref(),
-            Some(&container)
+            Some(&container),
+            "equality assertion failed: {} vs {}",
+            stringify!(store
+                .find_container(&org.id, &container_name)
+                .await
+                .as_ref()),
+            stringify!(Some(&container))
         );
-        assert!(store
-            .list_containers(&org.id)
-            .await
-            .unwrap()
-            .contains(&container));
+        assert!(
+            store
+                .list_containers(&org.id)
+                .await
+                .expect("list_containers")
+                .contains(&container),
+            "assertion failed: {}",
+            stringify!(store.list_containers(&org.id).await.contains(&container))
+        );
 
         // ACL target with no inherited permission of its own.
         let target_name = unique("acl-target");
@@ -905,10 +1369,14 @@ mod suite {
         let user = create_user(store.as_ref(), "acl-user").await;
         let client_name = unique("acl-client");
         let client = store
-            .create_client(&org.id, &client_name, false, false)
+            .create_client(&org.id, &client_name, Validator::No, Admin::No)
             .await
             .expect("create ACL client");
-        assert!(is_32_hex(&client.authz_id));
+        assert!(
+            is_32_hex(&client.authz_id),
+            "assertion failed: {}",
+            stringify!(is_32_hex(&client.authz_id))
+        );
         let child_name = unique("child-group");
         let child = store
             .create_group_for_org(&org.id, &child_name)
@@ -932,33 +1400,76 @@ mod suite {
             )
             .await
             .expect("grant read to actor and child group");
-        assert!(store
-            .check_permission(&actor, &target.authz_id, Permission::Read)
-            .await
-            .expect("recursive read check"));
-        assert!(!store
-            .check_permission(&actor, &target.authz_id, Permission::Update)
-            .await
-            .expect("denied update check"));
-        assert!(matches!(
+        assert!(
             store
-                .ensure_acyclic(&child.authz_id, &renamed_group.authz_id)
-                .await,
-            Err(StoreError::Invalid(_))
-        ));
+                .check_permission(&actor, &target.authz_id, Permission::Read)
+                .await
+                .expect("recursive read check"),
+            "assertion failed: {}",
+            stringify!(
+                store
+                    .check_permission(&actor, &target.authz_id, Permission::Read)
+                    .await
+            )
+        );
+        assert!(
+            !store
+                .check_permission(&actor, &target.authz_id, Permission::Update)
+                .await
+                .expect("denied update check"),
+            "assertion failed: {}",
+            stringify!(
+                !store
+                    .check_permission(&actor, &target.authz_id, Permission::Update)
+                    .await
+            )
+        );
+        assert!(
+            matches!(
+                store
+                    .ensure_acyclic(&child.authz_id, &renamed_group.authz_id)
+                    .await,
+                Err(StoreError::Invalid(_))
+            ),
+            "assertion failed: {}",
+            stringify!(matches!(
+                store
+                    .ensure_acyclic(&child.authz_id, &renamed_group.authz_id)
+                    .await,
+                Err(StoreError::Invalid(_))
+            ))
+        );
 
         let entries = store
             .get_acl_entries(&target.authz_id)
             .await
             .expect("read ACL entries");
-        assert_eq!(entries.len(), Permission::ALL.len());
+        assert_eq!(
+            entries.len(),
+            Permission::ALL.len(),
+            "equality assertion failed: {} vs {}",
+            stringify!(entries.len()),
+            stringify!(Permission::ALL.len())
+        );
         let read = entries
             .iter()
             .find(|entry| entry.permission == Permission::Read)
             .expect("read entry");
-        assert_eq!(read.groups, vec![child_name.clone()]);
+        assert_eq!(
+            read.groups,
+            vec![child_name.clone()],
+            "equality assertion failed: {} vs {}",
+            stringify!(read.groups),
+            stringify!(vec![child_name.clone()])
+        );
         let acl = store.get_acl(&target.authz_id).await.expect("read ACL");
-        assert_eq!(acl.len(), Permission::ALL.len());
+        assert_eq!(
+            acl.len(),
+            Permission::ALL.len(),
+            "equality assertion failed: {} vs {}",
+            stringify!(acl.len()),
+            stringify!(Permission::ALL.len())
+        );
 
         // Replace a single permission from names.
         store
@@ -970,25 +1481,55 @@ mod suite {
             )
             .await
             .expect("set update ACL from names");
-        assert!(store
-            .check_permission(&user.authz_id, &target.authz_id, Permission::Update)
-            .await
-            .expect("direct user update"));
-        assert!(store
-            .check_permission(&actor, &target.authz_id, Permission::Update)
-            .await
-            .expect("group update"));
-        assert!(matches!(
+        assert!(
             store
-                .set_acl_for_permission(
-                    &target.authz_id,
-                    Permission::Update,
-                    &[unique("missing-user")],
-                    &[],
-                )
-                .await,
-            Err(StoreError::Invalid(_))
-        ));
+                .check_permission(&user.authz_id, &target.authz_id, Permission::Update)
+                .await
+                .expect("direct user update"),
+            "assertion failed: {}",
+            stringify!(
+                store
+                    .check_permission(&user.authz_id, &target.authz_id, Permission::Update)
+                    .await
+            )
+        );
+        assert!(
+            store
+                .check_permission(&actor, &target.authz_id, Permission::Update)
+                .await
+                .expect("group update"),
+            "assertion failed: {}",
+            stringify!(
+                store
+                    .check_permission(&actor, &target.authz_id, Permission::Update)
+                    .await
+            )
+        );
+        assert!(
+            matches!(
+                store
+                    .set_acl_for_permission(
+                        &target.authz_id,
+                        Permission::Update,
+                        &[unique("missing-user")],
+                        &[],
+                    )
+                    .await,
+                Err(StoreError::Invalid(_))
+            ),
+            "assertion failed: {}",
+            stringify!(matches!(
+                store
+                    .set_acl_for_permission(
+                        &target.authz_id,
+                        Permission::Update,
+                        &[unique("missing-user")],
+                        &[],
+                    )
+                    .await,
+                Err(StoreError::Invalid(_))
+            ))
+        );
 
         // Split user/client/group replacement.
         store
@@ -1009,9 +1550,27 @@ mod suite {
             .iter()
             .find(|entry| entry.permission == Permission::Delete)
             .expect("delete entry");
-        assert_eq!(delete.users, vec![user.username.clone()]);
-        assert_eq!(delete.clients, vec![client_name.clone()]);
-        assert_eq!(delete.groups, vec![child_name.clone()]);
+        assert_eq!(
+            delete.users,
+            vec![user.username.clone()],
+            "equality assertion failed: {} vs {}",
+            stringify!(delete.users),
+            stringify!(vec![user.username.clone()])
+        );
+        assert_eq!(
+            delete.clients,
+            vec![client_name.clone()],
+            "equality assertion failed: {} vs {}",
+            stringify!(delete.clients),
+            stringify!(vec![client_name.clone()])
+        );
+        assert_eq!(
+            delete.groups,
+            vec![child_name.clone()],
+            "equality assertion failed: {} vs {}",
+            stringify!(delete.groups),
+            stringify!(vec![child_name.clone()])
+        );
 
         // Grant-all is visible for every permission.
         let grant_target = store
@@ -1023,10 +1582,17 @@ mod suite {
             .await
             .expect("grant all");
         for permission in Permission::ALL {
-            assert!(store
-                .check_permission(&user.authz_id, &grant_target.authz_id, permission)
-                .await
-                .unwrap_or_else(|error| panic!("check {permission:?}: {error}")));
+            assert!(
+                store
+                    .check_permission(&user.authz_id, &grant_target.authz_id, permission)
+                    .await
+                    .unwrap_or_else(|error| panic!("check {permission:?}: {error}")),
+                "assertion failed: {}",
+                stringify!(store
+                    .check_permission(&user.authz_id, &grant_target.authz_id, permission)
+                    .await
+                    .unwrap_or_else(|error| panic!("check {permission:?}: {error}")))
+            );
         }
 
         // Replace group membership by name.
@@ -1049,7 +1615,18 @@ mod suite {
                 users: vec![user.username.clone()],
                 clients: vec![client_name.clone()],
                 groups: vec![child_name.clone()],
-            }
+            },
+            "equality assertion failed: {} vs {}",
+            stringify!(
+                store
+                    .list_group_members(&org.id, &renamed_group.authz_id)
+                    .await
+            ),
+            stringify!(GroupMembers {
+                users: vec![user.username.clone()],
+                clients: vec![client_name.clone()],
+                groups: vec![child_name.clone()],
+            })
         );
 
         // Global groups are addressable as `::name` and nested into org groups.
@@ -1085,9 +1662,12 @@ mod suite {
             store
                 .find_global_group(&global.name)
                 .await
-                .unwrap()
+                .expect("find_global_group")
                 .as_ref(),
-            Some(&global)
+            Some(&global),
+            "equality assertion failed: {} vs {}",
+            stringify!(store.find_global_group(&global.name).await.as_ref()),
+            stringify!(Some(&global))
         );
         store
             .add_group_member(&global.authz_id, &actor)
@@ -1103,10 +1683,18 @@ mod suite {
             )
             .await
             .expect("grant create to global group");
-        assert!(store
-            .check_permission(&actor, &target.authz_id, Permission::Create)
-            .await
-            .expect("global group create check"));
+        assert!(
+            store
+                .check_permission(&actor, &target.authz_id, Permission::Create)
+                .await
+                .expect("global group create check"),
+            "assertion failed: {}",
+            stringify!(
+                store
+                    .check_permission(&actor, &target.authz_id, Permission::Create)
+                    .await
+            )
+        );
         let entries = store
             .get_acl_entries(&target.authz_id)
             .await
@@ -1115,17 +1703,31 @@ mod suite {
             .iter()
             .find(|entry| entry.permission == Permission::Create)
             .expect("create entry");
-        assert_eq!(create.groups, vec![global_acl_name.clone()]);
+        assert_eq!(
+            create.groups,
+            vec![global_acl_name.clone()],
+            "equality assertion failed: {} vs {}",
+            stringify!(create.groups),
+            stringify!(vec![global_acl_name.clone()])
+        );
         store
             .add_group_child(&renamed_group.authz_id, &global.authz_id)
             .await
             .expect("nest global group");
-        assert!(store
-            .list_group_members(&org.id, &renamed_group.authz_id)
-            .await
-            .expect("list nested global group")
-            .groups
-            .contains(&global_acl_name));
+        assert!(
+            store
+                .list_group_members(&org.id, &renamed_group.authz_id)
+                .await
+                .expect("list nested global group")
+                .groups
+                .contains(&global_acl_name),
+            "assertion failed: {}",
+            stringify!(store
+                .list_group_members(&org.id, &renamed_group.authz_id)
+                .await
+                .groups
+                .contains(&global_acl_name))
+        );
 
         // ACL target lookup covers org-scoped object types.
         assert_eq!(
@@ -1133,13 +1735,27 @@ mod suite {
                 .find_acl_target(&org.id, "containers", &target_name)
                 .await
                 .expect("find container ACL target"),
-            Some(target.authz_id.clone())
+            Some(target.authz_id.clone()),
+            "equality assertion failed: {} vs {}",
+            stringify!(
+                store
+                    .find_acl_target(&org.id, "containers", &target_name)
+                    .await
+            ),
+            stringify!(Some(target.authz_id.clone()))
         );
-        assert!(store
-            .find_acl_target(&org.id, "nodes", &unique("missing"))
-            .await
-            .expect("missing ACL target")
-            .is_none());
+        assert!(
+            store
+                .find_acl_target(&org.id, "nodes", &unique("missing"))
+                .await
+                .expect("missing ACL target")
+                .is_none(),
+            "assertion failed: {}",
+            stringify!(store
+                .find_acl_target(&org.id, "nodes", &unique("missing"))
+                .await
+                .is_none())
+        );
 
         // Direct (non-invitation) association also lands in the users group
         // and receives the org read ACE when the read group exists.
@@ -1153,20 +1769,32 @@ mod suite {
             .associate_user_org(&org.id, &direct.id)
             .await
             .expect("associate user directly");
-        assert!(store
-            .is_user_in_org(&org.id, &direct.id)
-            .await
-            .expect("direct association"));
+        assert!(
+            store
+                .is_user_in_org(&org.id, &direct.id)
+                .await
+                .expect("direct association"),
+            "assertion failed: {}",
+            stringify!(store.is_user_in_org(&org.id, &direct.id).await)
+        );
         let direct_acl = store
             .get_acl_entries(&direct.authz_id)
             .await
             .expect("direct user ACL");
-        assert!(direct_acl
-            .iter()
-            .find(|entry| entry.permission == Permission::Read)
-            .expect("direct read entry")
-            .groups
-            .contains(&format!("::{read_group}")));
+        assert!(
+            direct_acl
+                .iter()
+                .find(|entry| entry.permission == Permission::Read)
+                .expect("direct read entry")
+                .groups
+                .contains(&format!("::{read_group}")),
+            "assertion failed: {}",
+            stringify!(direct_acl
+                .iter()
+                .find(|entry| entry.permission == Permission::Read)
+                .groups
+                .contains(&format!("::{read_group}")))
+        );
 
         // Adding opposite edges concurrently must not produce a cycle. Both
         // callers lock/check/insert in one transaction; exactly one succeeds
@@ -1219,16 +1847,30 @@ mod suite {
             .delete_group(&org.id, &child_name)
             .await
             .expect("delete child group");
-        assert!(store
-            .find_container(&org.id, &container_name)
-            .await
-            .unwrap()
-            .is_none());
-        assert!(store
-            .find_group(&org.id, &renamed_group_name)
-            .await
-            .unwrap()
-            .is_none());
+        assert!(
+            store
+                .find_container(&org.id, &container_name)
+                .await
+                .expect("find_container")
+                .is_none(),
+            "assertion failed: {}",
+            stringify!(store
+                .find_container(&org.id, &container_name)
+                .await
+                .is_none())
+        );
+        assert!(
+            store
+                .find_group(&org.id, &renamed_group_name)
+                .await
+                .expect("find_group")
+                .is_none(),
+            "assertion failed: {}",
+            stringify!(store
+                .find_group(&org.id, &renamed_group_name)
+                .await
+                .is_none())
+        );
         store
             .delete_client(&org.id, &client_name)
             .await
@@ -1245,7 +1887,7 @@ mod suite {
         vec![concurrent_group, global.name, read_group]
     }
 
-    pub async fn objects(store: &Arc<dyn MetadataStore>) -> Vec<String> {
+    pub(crate) async fn objects(store: &Arc<dyn MetadataStore>) -> Vec<String> {
         let fixture = fixture(store.as_ref()).await;
         let org = &fixture.org;
         let creator = &fixture.creator_authz_id;
@@ -1266,37 +1908,82 @@ mod suite {
             )
             .await
             .expect("create node");
-        assert!(is_32_hex(&node.id));
-        assert!(is_32_hex(&node.authz_id));
-        assert_eq!(
-            store.find_node(&org.id, &node_name).await.unwrap().as_ref(),
-            Some(&node)
+        assert!(
+            is_32_hex(&node.id),
+            "assertion failed: {}",
+            stringify!(is_32_hex(&node.id))
         );
-        assert!(store.list_nodes(&org.id).await.unwrap().contains(&node));
+        assert!(
+            is_32_hex(&node.authz_id),
+            "assertion failed: {}",
+            stringify!(is_32_hex(&node.authz_id))
+        );
+        assert_eq!(
+            store
+                .find_node(&org.id, &node_name)
+                .await
+                .expect("find_node")
+                .as_ref(),
+            Some(&node),
+            "equality assertion failed: {} vs {}",
+            stringify!(store.find_node(&org.id, &node_name).await.as_ref()),
+            stringify!(Some(&node))
+        );
+        assert!(
+            store
+                .list_nodes(&org.id)
+                .await
+                .expect("list_nodes")
+                .contains(&node),
+            "assertion failed: {}",
+            stringify!(store.list_nodes(&org.id).await.contains(&node))
+        );
         assert_eq!(
             store
                 .list_nodes(&org.id)
                 .await
                 .expect("list org nodes")
                 .len(),
-            1
+            1,
+            "equality assertion failed: {} vs {}",
+            stringify!(store.list_nodes(&org.id).await.len()),
+            stringify!(1)
         );
-        assert!(matches!(
-            store
-                .create_node(
-                    &org.id,
-                    NewNode {
-                        name: &node_name,
-                        body: &node_body,
-                        environment: "_default",
-                        policy_name: None,
-                        policy_group: None,
-                        creator_authz_id: creator,
-                    },
-                )
-                .await,
-            Err(StoreError::Conflict(_))
-        ));
+        assert!(
+            matches!(
+                store
+                    .create_node(
+                        &org.id,
+                        NewNode {
+                            name: &node_name,
+                            body: &node_body,
+                            environment: "_default",
+                            policy_name: None,
+                            policy_group: None,
+                            creator_authz_id: creator,
+                        },
+                    )
+                    .await,
+                Err(StoreError::Conflict(_))
+            ),
+            "assertion failed: {}",
+            stringify!(matches!(
+                store
+                    .create_node(
+                        &org.id,
+                        NewNode {
+                            name: &node_name,
+                            body: &node_body,
+                            environment: "_default",
+                            policy_name: None,
+                            policy_group: None,
+                            creator_authz_id: creator,
+                        },
+                    )
+                    .await,
+                Err(StoreError::Conflict(_))
+            ))
+        );
 
         let updated_body = format!(r#"{{"name":"{node_name}","run_list":["role[web]"]}}"#);
         let updated_node = store
@@ -1310,28 +1997,63 @@ mod suite {
             )
             .await
             .expect("update node");
-        assert_eq!(updated_node.environment, "production");
-        assert_eq!(updated_node.policy_name.as_deref(), Some("base"));
-        assert_eq!(updated_node.policy_group.as_deref(), Some("prod"));
-        assert_eq!(updated_node.serialized_object, updated_body);
+        assert_eq!(
+            updated_node.environment,
+            "production",
+            "equality assertion failed: {} vs {}",
+            stringify!(updated_node.environment),
+            stringify!("production")
+        );
+        assert_eq!(
+            updated_node.policy_name.as_deref(),
+            Some("base"),
+            "equality assertion failed: {} vs {}",
+            stringify!(updated_node.policy_name.as_deref()),
+            stringify!(Some("base"))
+        );
+        assert_eq!(
+            updated_node.policy_group.as_deref(),
+            Some("prod"),
+            "equality assertion failed: {} vs {}",
+            stringify!(updated_node.policy_group.as_deref()),
+            stringify!(Some("prod"))
+        );
+        assert_eq!(
+            updated_node.serialized_object,
+            updated_body,
+            "equality assertion failed: {} vs {}",
+            stringify!(updated_node.serialized_object),
+            stringify!(updated_body)
+        );
         assert_eq!(
             store
                 .list_nodes_in_environment(&org.id, "production")
                 .await
                 .expect("list nodes by environment"),
-            vec![updated_node.clone()]
+            vec![updated_node.clone()],
+            "equality assertion failed: {} vs {}",
+            stringify!(store.list_nodes_in_environment(&org.id, "production").await),
+            stringify!(vec![updated_node.clone()])
         );
-        assert!(store
-            .list_nodes_in_environment(&org.id, "_default")
-            .await
-            .unwrap()
-            .is_empty());
+        assert_eq!(
+            store
+                .list_nodes_in_environment(&org.id, "_default")
+                .await
+                .expect("list_nodes_in_environment"),
+            Vec::new(),
+            "equality assertion failed: {} vs {}",
+            stringify!(store.list_nodes_in_environment(&org.id, "_default").await),
+            stringify!(Vec::new())
+        );
         assert_eq!(
             store
                 .find_acl_target(&org.id, "nodes", &node_name)
                 .await
                 .expect("node ACL target"),
-            Some(updated_node.authz_id.clone())
+            Some(updated_node.authz_id.clone()),
+            "equality assertion failed: {} vs {}",
+            stringify!(store.find_acl_target(&org.id, "nodes", &node_name).await),
+            stringify!(Some(updated_node.authz_id.clone()))
         );
 
         let role_name = unique("role");
@@ -1341,22 +2063,46 @@ mod suite {
             .await
             .expect("create role");
         assert_eq!(
-            store.find_role(&org.id, &role_name).await.unwrap().as_ref(),
-            Some(&role)
+            store
+                .find_role(&org.id, &role_name)
+                .await
+                .expect("find_role")
+                .as_ref(),
+            Some(&role),
+            "equality assertion failed: {} vs {}",
+            stringify!(store.find_role(&org.id, &role_name).await.as_ref()),
+            stringify!(Some(&role))
         );
-        assert!(store.list_roles(&org.id).await.unwrap().contains(&role));
+        assert!(
+            store
+                .list_roles(&org.id)
+                .await
+                .expect("list_roles")
+                .contains(&role),
+            "assertion failed: {}",
+            stringify!(store.list_roles(&org.id).await.contains(&role))
+        );
         let role_updated = format!(r#"{{"name":"{role_name}","run_list":["recipe[apache]"]}}"#);
         let role = store
             .update_role(&org.id, &role_name, &role_updated)
             .await
             .expect("update role");
-        assert_eq!(role.serialized_object, role_updated);
+        assert_eq!(
+            role.serialized_object,
+            role_updated,
+            "equality assertion failed: {} vs {}",
+            stringify!(role.serialized_object),
+            stringify!(role_updated)
+        );
         assert_eq!(
             store
                 .find_acl_target(&org.id, "roles", &role_name)
                 .await
-                .unwrap(),
-            Some(role.authz_id.clone())
+                .expect("find_acl_target"),
+            Some(role.authz_id.clone()),
+            "equality assertion failed: {} vs {}",
+            stringify!(store.find_acl_target(&org.id, "roles", &role_name).await),
+            stringify!(Some(role.authz_id.clone()))
         );
 
         let environment_name = unique("env");
@@ -1369,28 +2115,54 @@ mod suite {
             store
                 .find_environment(&org.id, &environment_name)
                 .await
-                .unwrap()
+                .expect("find_environment")
                 .as_ref(),
-            Some(&environment)
+            Some(&environment),
+            "equality assertion failed: {} vs {}",
+            stringify!(store
+                .find_environment(&org.id, &environment_name)
+                .await
+                .as_ref()),
+            stringify!(Some(&environment))
         );
-        assert!(store
-            .list_environments(&org.id)
-            .await
-            .unwrap()
-            .contains(&environment));
+        assert!(
+            store
+                .list_environments(&org.id)
+                .await
+                .expect("list_environments")
+                .contains(&environment),
+            "assertion failed: {}",
+            stringify!(store
+                .list_environments(&org.id)
+                .await
+                .contains(&environment))
+        );
         let environment_updated =
             format!(r#"{{"name":"{environment_name}","description":"matrix"}}"#);
         let environment = store
             .update_environment(&org.id, &environment_name, &environment_updated)
             .await
             .expect("update environment");
-        assert_eq!(environment.serialized_object, environment_updated);
+        assert_eq!(
+            environment.serialized_object,
+            environment_updated,
+            "equality assertion failed: {} vs {}",
+            stringify!(environment.serialized_object),
+            stringify!(environment_updated)
+        );
         assert_eq!(
             store
                 .find_acl_target(&org.id, "environments", &environment_name)
                 .await
-                .unwrap(),
-            Some(environment.authz_id.clone())
+                .expect("find_acl_target"),
+            Some(environment.authz_id.clone()),
+            "equality assertion failed: {} vs {}",
+            stringify!(
+                store
+                    .find_acl_target(&org.id, "environments", &environment_name)
+                    .await
+            ),
+            stringify!(Some(environment.authz_id.clone()))
         );
 
         let bag_name = unique("bag");
@@ -1402,17 +2174,31 @@ mod suite {
             store
                 .find_data_bag(&org.id, &bag_name)
                 .await
-                .unwrap()
+                .expect("find_data_bag")
                 .as_ref(),
-            Some(&bag)
+            Some(&bag),
+            "equality assertion failed: {} vs {}",
+            stringify!(store.find_data_bag(&org.id, &bag_name).await.as_ref()),
+            stringify!(Some(&bag))
         );
-        assert!(store.list_data_bags(&org.id).await.unwrap().contains(&bag));
+        assert!(
+            store
+                .list_data_bags(&org.id)
+                .await
+                .expect("list_data_bags")
+                .contains(&bag),
+            "assertion failed: {}",
+            stringify!(store.list_data_bags(&org.id).await.contains(&bag))
+        );
         assert_eq!(
             store
                 .find_acl_target(&org.id, "data", &bag_name)
                 .await
-                .unwrap(),
-            Some(bag.authz_id.clone())
+                .expect("find_acl_target"),
+            Some(bag.authz_id.clone()),
+            "equality assertion failed: {} vs {}",
+            stringify!(store.find_acl_target(&org.id, "data", &bag_name).await),
+            stringify!(Some(bag.authz_id.clone()))
         );
 
         let item_name = unique("item");
@@ -1429,30 +2215,55 @@ mod suite {
             store
                 .find_data_bag_item(&org.id, &bag_name, &item_name)
                 .await
-                .unwrap()
+                .expect("find_data_bag_item")
                 .as_ref(),
-            Some(&item)
+            Some(&item),
+            "equality assertion failed: {} vs {}",
+            stringify!(store
+                .find_data_bag_item(&org.id, &bag_name, &item_name)
+                .await
+                .as_ref()),
+            stringify!(Some(&item))
         );
         assert_eq!(
-            store.list_data_bag_items(&org.id, &bag_name).await.unwrap(),
-            vec![item.clone()]
+            store
+                .list_data_bag_items(&org.id, &bag_name)
+                .await
+                .expect("list_data_bag_items"),
+            vec![item.clone()],
+            "equality assertion failed: {} vs {}",
+            stringify!(store.list_data_bag_items(&org.id, &bag_name).await),
+            stringify!(vec![item.clone()])
         );
         let item_updated = format!(r#"{{"id":"{item_name}","password":"rotated"}}"#);
         let item = store
             .update_data_bag_item(&org.id, &bag_name, &item_name, &item_updated)
             .await
             .expect("update data bag item");
-        assert_eq!(item.serialized_object, item_updated);
+        assert_eq!(
+            item.serialized_object,
+            item_updated,
+            "equality assertion failed: {} vs {}",
+            stringify!(item.serialized_object),
+            stringify!(item_updated)
+        );
 
         store
             .delete_data_bag_item(&org.id, &bag_name, &item_name)
             .await
             .expect("delete data bag item");
-        assert!(store
-            .find_data_bag_item(&org.id, &bag_name, &item_name)
-            .await
-            .unwrap()
-            .is_none());
+        assert!(
+            store
+                .find_data_bag_item(&org.id, &bag_name, &item_name)
+                .await
+                .expect("find_data_bag_item")
+                .is_none(),
+            "assertion failed: {}",
+            stringify!(store
+                .find_data_bag_item(&org.id, &bag_name, &item_name)
+                .await
+                .is_none())
+        );
         store
             .delete_data_bag(&org.id, &bag_name)
             .await
@@ -1469,19 +2280,44 @@ mod suite {
             .delete_node(&org.id, &node_name)
             .await
             .expect("delete node");
-        assert!(store
-            .find_node(&org.id, &node_name)
-            .await
-            .unwrap()
-            .is_none());
-        assert!(store.list_data_bags(&org.id).await.unwrap().is_empty());
-        assert!(store.list_roles(&org.id).await.unwrap().is_empty());
-        assert!(store.list_environments(&org.id).await.unwrap().is_empty());
+        assert!(
+            store
+                .find_node(&org.id, &node_name)
+                .await
+                .expect("find_node")
+                .is_none(),
+            "assertion failed: {}",
+            stringify!(store.find_node(&org.id, &node_name).await.is_none())
+        );
+        assert_eq!(
+            store.list_data_bags(&org.id).await.expect("list_data_bags"),
+            Vec::new(),
+            "equality assertion failed: {} vs {}",
+            stringify!(store.list_data_bags(&org.id).await),
+            stringify!(Vec::new())
+        );
+        assert_eq!(
+            store.list_roles(&org.id).await.expect("list_roles"),
+            Vec::new(),
+            "equality assertion failed: {} vs {}",
+            stringify!(store.list_roles(&org.id).await),
+            stringify!(Vec::new())
+        );
+        assert_eq!(
+            store
+                .list_environments(&org.id)
+                .await
+                .expect("list_environments"),
+            Vec::new(),
+            "equality assertion failed: {} vs {}",
+            stringify!(store.list_environments(&org.id).await),
+            stringify!(Vec::new())
+        );
         cleanup_org(store.as_ref(), &org.id).await;
         Vec::new()
     }
 
-    pub async fn environment_constraints(store: &Arc<dyn MetadataStore>) -> Vec<String> {
+    pub(crate) async fn environment_constraints(store: &Arc<dyn MetadataStore>) -> Vec<String> {
         let fixture = fixture(store.as_ref()).await;
         let org_id = &fixture.org.id;
         let creator = &fixture.creator_authz_id;
@@ -1494,14 +2330,23 @@ mod suite {
             .expect("create constrained environment");
         assert_eq!(
             environment.cookbook_constraints.as_deref(),
-            Some(r#"{"apache":">= 1.2.0"}"#)
+            Some(r#"{"apache":">= 1.2.0"}"#),
+            "equality assertion failed: {} vs {}",
+            stringify!(environment.cookbook_constraints.as_deref()),
+            stringify!(Some(r#"{"apache":">= 1.2.0"}"#))
         );
         let found = store
             .find_environment(org_id, &name)
             .await
             .expect("find constrained environment")
             .expect("constrained environment exists");
-        assert_eq!(found.cookbook_constraints, environment.cookbook_constraints);
+        assert_eq!(
+            found.cookbook_constraints,
+            environment.cookbook_constraints,
+            "equality assertion failed: {} vs {}",
+            stringify!(found.cookbook_constraints),
+            stringify!(environment.cookbook_constraints)
+        );
 
         // The shared named-object SQL selects a literal NULL for these, so the
         // read path must map it to `None` rather than fail or return a value.
@@ -1520,7 +2365,13 @@ mod suite {
             .await
             .expect("find role")
             .expect("role exists");
-        assert_eq!(role.cookbook_constraints, None);
+        assert_eq!(
+            role.cookbook_constraints,
+            None,
+            "equality assertion failed: {} vs {}",
+            stringify!(role.cookbook_constraints),
+            stringify!(None)
+        );
         let bag_name = unique("constrained-bag");
         store
             .create_data_bag(org_id, &bag_name, creator)
@@ -1531,7 +2382,13 @@ mod suite {
             .await
             .expect("find data bag")
             .expect("data bag exists");
-        assert_eq!(bag.cookbook_constraints, None);
+        assert_eq!(
+            bag.cookbook_constraints,
+            None,
+            "equality assertion failed: {} vs {}",
+            stringify!(bag.cookbook_constraints),
+            stringify!(None)
+        );
 
         let updated_body = format!(
             r#"{{"name":"{name}","cookbook_versions":{{"apache":"= 1.4.0","nginx":"~> 2.4"}}}}"#
@@ -1547,7 +2404,10 @@ mod suite {
             .expect("updated environment exists");
         assert_eq!(
             updated.cookbook_constraints.as_deref(),
-            Some(r#"{"apache":"= 1.4.0","nginx":"~> 2.4"}"#)
+            Some(r#"{"apache":"= 1.4.0","nginx":"~> 2.4"}"#),
+            "equality assertion failed: {} vs {}",
+            stringify!(updated.cookbook_constraints.as_deref()),
+            stringify!(Some(r#"{"apache":"= 1.4.0","nginx":"~> 2.4"}"#))
         );
 
         // Dropping the constraint on update clears the column instead of
@@ -1562,7 +2422,13 @@ mod suite {
             .await
             .expect("reload cleared environment")
             .expect("cleared environment exists");
-        assert_eq!(cleared.cookbook_constraints, None);
+        assert_eq!(
+            cleared.cookbook_constraints,
+            None,
+            "equality assertion failed: {} vs {}",
+            stringify!(cleared.cookbook_constraints),
+            stringify!(None)
+        );
 
         store
             .delete_role(org_id, &role_name)
@@ -1580,7 +2446,7 @@ mod suite {
         Vec::new()
     }
 
-    pub async fn cookbooks(store: &Arc<dyn MetadataStore>) -> Vec<String> {
+    pub(crate) async fn cookbooks(store: &Arc<dyn MetadataStore>) -> Vec<String> {
         let fixture = fixture(store.as_ref()).await;
         let org = &fixture.org;
         let creator = &fixture.creator_authz_id;
@@ -1596,18 +2462,43 @@ mod suite {
             .create_sandbox(&org.id, &checksums)
             .await
             .expect("create sandbox");
-        assert!(is_32_hex(&sandbox_id));
-        assert_eq!(checks.len(), 2);
-        assert!(checks.iter().all(|check| check.needs_upload));
-        assert!(store
-            .sandbox_exists(&org.id, &sandbox_id)
-            .await
-            .expect("sandbox exists"));
-        assert!(store
-            .sandbox_created_at(&org.id, &sandbox_id)
-            .await
-            .expect("sandbox created at")
-            .is_some());
+        assert!(
+            is_32_hex(&sandbox_id),
+            "assertion failed: {}",
+            stringify!(is_32_hex(&sandbox_id))
+        );
+        assert_eq!(
+            checks.len(),
+            2,
+            "equality assertion failed: {} vs {}",
+            stringify!(checks.len()),
+            stringify!(2)
+        );
+        assert!(
+            checks.iter().all(|check| check.needs_upload),
+            "assertion failed: {}",
+            stringify!(checks.iter().all(|check| check.needs_upload))
+        );
+        assert!(
+            store
+                .sandbox_exists(&org.id, &sandbox_id)
+                .await
+                .expect("sandbox exists"),
+            "assertion failed: {}",
+            stringify!(store.sandbox_exists(&org.id, &sandbox_id).await)
+        );
+        assert!(
+            store
+                .sandbox_created_at(&org.id, &sandbox_id)
+                .await
+                .expect("sandbox created at")
+                .is_some(),
+            "assertion failed: {}",
+            stringify!(store
+                .sandbox_created_at(&org.id, &sandbox_id)
+                .await
+                .is_some())
+        );
         let mut sorted = checksums.clone();
         sorted.sort();
         assert_eq!(
@@ -1615,55 +2506,92 @@ mod suite {
                 .sandbox_checksums(&org.id, &sandbox_id)
                 .await
                 .expect("sandbox checksums"),
-            sorted
+            sorted,
+            "equality assertion failed: {} vs {}",
+            stringify!(store.sandbox_checksums(&org.id, &sandbox_id).await),
+            stringify!(sorted)
         );
-        assert!(!store
-            .checksum_exists(&org.id, &first)
-            .await
-            .expect("checksum not committed"));
+        assert!(
+            !store
+                .checksum_exists(&org.id, &first)
+                .await
+                .expect("checksum not committed"),
+            "assertion failed: {}",
+            stringify!(!store.checksum_exists(&org.id, &first).await)
+        );
         store
             .commit_sandbox(&org.id, &sandbox_id)
             .await
             .expect("commit sandbox");
-        assert!(!store
-            .sandbox_exists(&org.id, &sandbox_id)
-            .await
-            .expect("sandbox consumed"));
-        for checksum in &checksums {
-            assert!(store
-                .checksum_exists(&org.id, checksum)
+        assert!(
+            !store
+                .sandbox_exists(&org.id, &sandbox_id)
                 .await
-                .expect("checksum committed"));
+                .expect("sandbox consumed"),
+            "assertion failed: {}",
+            stringify!(!store.sandbox_exists(&org.id, &sandbox_id).await)
+        );
+        for checksum in &checksums {
+            assert!(
+                store
+                    .checksum_exists(&org.id, checksum)
+                    .await
+                    .expect("checksum committed"),
+                "assertion failed: {}",
+                stringify!(store.checksum_exists(&org.id, checksum).await)
+            );
             assert_eq!(
                 store
                     .find_checksum(&org.id, checksum)
                     .await
                     .expect("find checksum")
                     .as_deref(),
-                Some(checksum.as_str())
+                Some(checksum.as_str()),
+                "equality assertion failed: {} vs {}",
+                stringify!(store.find_checksum(&org.id, checksum).await.as_deref()),
+                stringify!(Some(checksum.as_str()))
             );
         }
         let (_, recheck) = store
             .create_sandbox(&org.id, &checksums)
             .await
             .expect("create second sandbox");
-        assert!(recheck.iter().all(|check| !check.needs_upload));
+        assert!(
+            recheck.iter().all(|check| !check.needs_upload),
+            "assertion failed: {}",
+            stringify!(recheck.iter().all(|check| !check.needs_upload))
+        );
 
         // Empty sandboxes are real and can be committed.
         let (empty_sandbox, empty_checks) = store
             .create_sandbox(&org.id, &[])
             .await
             .expect("create empty sandbox");
-        assert!(empty_checks.is_empty());
-        assert!(store
-            .sandbox_exists(&org.id, &empty_sandbox)
-            .await
-            .expect("empty sandbox exists"));
-        assert!(store
-            .sandbox_checksums(&org.id, &empty_sandbox)
-            .await
-            .expect("empty sandbox checksums")
-            .is_empty());
+        assert_eq!(
+            empty_checks,
+            Vec::new(),
+            "equality assertion failed: {} vs {}",
+            stringify!(empty_checks),
+            stringify!(Vec::new())
+        );
+        assert!(
+            store
+                .sandbox_exists(&org.id, &empty_sandbox)
+                .await
+                .expect("empty sandbox exists"),
+            "assertion failed: {}",
+            stringify!(store.sandbox_exists(&org.id, &empty_sandbox).await)
+        );
+        assert_eq!(
+            store
+                .sandbox_checksums(&org.id, &empty_sandbox)
+                .await
+                .expect("empty sandbox checksums"),
+            Vec::<std::string::String>::new(),
+            "equality assertion failed: {} vs {}",
+            stringify!(store.sandbox_checksums(&org.id, &empty_sandbox).await),
+            stringify!(Vec::new())
+        );
         store
             .commit_sandbox(&org.id, &empty_sandbox)
             .await
@@ -1677,45 +2605,93 @@ mod suite {
                 "1.0.0",
                 &manifest,
                 &checksums,
-                true,
+                Frozen::Yes,
                 creator,
             )
             .await
             .expect("create cookbook version");
-        assert!(is_32_hex(&version.id));
-        assert!(is_32_hex(&version.authz_id));
-        assert!(version.frozen);
-        assert_eq!(version.checksums, checksums);
-        assert!(version.meta_deps.is_none());
+        assert!(
+            is_32_hex(&version.id),
+            "assertion failed: {}",
+            stringify!(is_32_hex(&version.id))
+        );
+        assert!(
+            is_32_hex(&version.authz_id),
+            "assertion failed: {}",
+            stringify!(is_32_hex(&version.authz_id))
+        );
+        assert!(
+            version.frozen,
+            "assertion failed: {}",
+            stringify!(version.frozen)
+        );
+        assert_eq!(
+            version.checksums,
+            checksums,
+            "equality assertion failed: {} vs {}",
+            stringify!(version.checksums),
+            stringify!(checksums)
+        );
+        assert!(
+            version.meta_deps.is_none(),
+            "assertion failed: {}",
+            stringify!(version.meta_deps.is_none())
+        );
         assert_eq!(
             store
                 .find_cookbook_version(&org.id, &cookbook_name, "1.0.0")
                 .await
-                .unwrap()
+                .expect("find_cookbook_version")
                 .as_ref(),
-            Some(&version)
+            Some(&version),
+            "equality assertion failed: {} vs {}",
+            stringify!(store
+                .find_cookbook_version(&org.id, &cookbook_name, "1.0.0")
+                .await
+                .as_ref()),
+            stringify!(Some(&version))
         );
         assert_eq!(
             store
                 .list_cookbook_versions(&org.id)
                 .await
                 .expect("list cookbook versions"),
-            vec![version.clone()]
+            vec![version.clone()],
+            "equality assertion failed: {} vs {}",
+            stringify!(store.list_cookbook_versions(&org.id).await),
+            stringify!(vec![version.clone()])
         );
-        assert!(matches!(
-            store
-                .create_cookbook_version(
-                    &org.id,
-                    &cookbook_name,
-                    "1.0.0",
-                    &manifest,
-                    &checksums,
-                    false,
-                    creator,
-                )
-                .await,
-            Err(StoreError::Conflict(_))
-        ));
+        assert!(
+            matches!(
+                store
+                    .create_cookbook_version(
+                        &org.id,
+                        &cookbook_name,
+                        "1.0.0",
+                        &manifest,
+                        &checksums,
+                        Frozen::No,
+                        creator,
+                    )
+                    .await,
+                Err(StoreError::Conflict(_))
+            ),
+            "assertion failed: {}",
+            stringify!(matches!(
+                store
+                    .create_cookbook_version(
+                        &org.id,
+                        &cookbook_name,
+                        "1.0.0",
+                        &manifest,
+                        &checksums,
+                        false,
+                        creator,
+                    )
+                    .await,
+                Err(StoreError::Conflict(_))
+            ))
+        );
 
         let updated_manifest = format!(
             r#"{{"name":"{cookbook_name}","version":"1.0.0","description":"updated",
@@ -1728,25 +2704,56 @@ mod suite {
                 "1.0.0",
                 &updated_manifest,
                 &checksums,
-                true,
+                Frozen::Yes,
                 creator,
             )
             .await
             .expect("update cookbook version");
-        assert_eq!(updated.manifest, updated_manifest);
+        assert_eq!(
+            updated.manifest,
+            updated_manifest,
+            "equality assertion failed: {} vs {}",
+            stringify!(updated.manifest),
+            stringify!(updated_manifest)
+        );
         assert_eq!(
             updated.meta_deps.as_deref(),
-            Some(r#"{"nginx":">= 0.0.0"}"#)
+            Some(r#"{"nginx":">= 0.0.0"}"#),
+            "equality assertion failed: {} vs {}",
+            stringify!(updated.meta_deps.as_deref()),
+            stringify!(Some(r#"{"nginx":">= 0.0.0"}"#))
         );
-        assert!(updated.frozen);
-        assert!(purged.is_empty());
+        assert!(
+            updated.frozen,
+            "assertion failed: {}",
+            stringify!(updated.frozen)
+        );
+        assert_eq!(
+            purged,
+            Vec::<std::string::String>::new(),
+            "equality assertion failed: {} vs {}",
+            stringify!(purged),
+            stringify!(Vec::new())
+        );
         let found = store
             .find_cookbook_version(&org.id, &cookbook_name, "1.0.0")
             .await
-            .unwrap()
-            .unwrap();
-        assert_eq!(found.manifest, updated_manifest);
-        assert_eq!(found.meta_deps.as_deref(), Some(r#"{"nginx":">= 0.0.0"}"#));
+            .expect("find_cookbook_version")
+            .expect("value");
+        assert_eq!(
+            found.manifest,
+            updated_manifest,
+            "equality assertion failed: {} vs {}",
+            stringify!(found.manifest),
+            stringify!(updated_manifest)
+        );
+        assert_eq!(
+            found.meta_deps.as_deref(),
+            Some(r#"{"nginx":">= 0.0.0"}"#),
+            "equality assertion failed: {} vs {}",
+            stringify!(found.meta_deps.as_deref()),
+            stringify!(Some(r#"{"nginx":">= 0.0.0"}"#))
+        );
 
         // A second version that keeps sharing the first checksum.
         let second_manifest = format!(
@@ -1760,62 +2767,116 @@ mod suite {
                 "2.0.0",
                 &second_manifest,
                 std::slice::from_ref(&first),
-                false,
+                Frozen::No,
                 creator,
             )
             .await
             .expect("create second cookbook version");
         assert_eq!(
             second_version.meta_deps.as_deref(),
-            Some(r#"{"nghttp2":"~> 1.0"}"#)
+            Some(r#"{"nghttp2":"~> 1.0"}"#),
+            "equality assertion failed: {} vs {}",
+            stringify!(second_version.meta_deps.as_deref()),
+            stringify!(Some(r#"{"nghttp2":"~> 1.0"}"#))
         );
         assert_eq!(
             store
                 .find_cookbook_version(&org.id, &cookbook_name, "2.0.0")
                 .await
-                .unwrap()
+                .expect("find_cookbook_version")
                 .as_ref(),
-            Some(&second_version)
+            Some(&second_version),
+            "equality assertion failed: {} vs {}",
+            stringify!(store
+                .find_cookbook_version(&org.id, &cookbook_name, "2.0.0")
+                .await
+                .as_ref()),
+            stringify!(Some(&second_version))
         );
 
         let (deleted, purged) = store
             .delete_cookbook_version(&org.id, &cookbook_name, "1.0.0")
             .await
             .expect("delete first cookbook version");
-        assert_eq!(deleted.id, version.id);
+        assert_eq!(
+            deleted.id,
+            version.id,
+            "equality assertion failed: {} vs {}",
+            stringify!(deleted.id),
+            stringify!(version.id)
+        );
         // The first checksum is still referenced by 2.0.0; the second is not.
-        assert_eq!(purged, vec![second.clone()]);
-        assert!(store
-            .checksum_exists(&org.id, &first)
-            .await
-            .expect("shared checksum retained"));
-        assert!(!store
-            .checksum_exists(&org.id, &second)
-            .await
-            .expect("unreferenced checksum purged"));
+        assert_eq!(
+            purged,
+            vec![second.clone()],
+            "equality assertion failed: {} vs {}",
+            stringify!(purged),
+            stringify!(vec![second.clone()])
+        );
+        assert!(
+            store
+                .checksum_exists(&org.id, &first)
+                .await
+                .expect("shared checksum retained"),
+            "assertion failed: {}",
+            stringify!(store.checksum_exists(&org.id, &first).await)
+        );
+        assert!(
+            !store
+                .checksum_exists(&org.id, &second)
+                .await
+                .expect("unreferenced checksum purged"),
+            "assertion failed: {}",
+            stringify!(!store.checksum_exists(&org.id, &second).await)
+        );
 
         let (deleted, purged) = store
             .delete_cookbook_version(&org.id, &cookbook_name, "2.0.0")
             .await
             .expect("delete second cookbook version");
-        assert_eq!(deleted.id, second_version.id);
-        assert_eq!(purged, vec![first.clone()]);
-        assert!(!store
-            .checksum_exists(&org.id, &first)
-            .await
-            .expect("last checksum purged"));
-        assert!(matches!(
-            store
-                .delete_cookbook_version(&org.id, &cookbook_name, "2.0.0")
-                .await,
-            Err(StoreError::NotFound(_))
-        ));
+        assert_eq!(
+            deleted.id,
+            second_version.id,
+            "equality assertion failed: {} vs {}",
+            stringify!(deleted.id),
+            stringify!(second_version.id)
+        );
+        assert_eq!(
+            purged,
+            vec![first.clone()],
+            "equality assertion failed: {} vs {}",
+            stringify!(purged),
+            stringify!(vec![first.clone()])
+        );
+        assert!(
+            !store
+                .checksum_exists(&org.id, &first)
+                .await
+                .expect("last checksum purged"),
+            "assertion failed: {}",
+            stringify!(!store.checksum_exists(&org.id, &first).await)
+        );
+        assert!(
+            matches!(
+                store
+                    .delete_cookbook_version(&org.id, &cookbook_name, "2.0.0")
+                    .await,
+                Err(StoreError::NotFound(_))
+            ),
+            "assertion failed: {}",
+            stringify!(matches!(
+                store
+                    .delete_cookbook_version(&org.id, &cookbook_name, "2.0.0")
+                    .await,
+                Err(StoreError::NotFound(_))
+            ))
+        );
 
         cleanup_org(store.as_ref(), &org.id).await;
         Vec::new()
     }
 
-    pub async fn policies(store: &Arc<dyn MetadataStore>) -> Vec<String> {
+    pub(crate) async fn policies(store: &Arc<dyn MetadataStore>) -> Vec<String> {
         let fixture = fixture(store.as_ref()).await;
         let org = &fixture.org;
         let creator = &fixture.creator_authz_id;
@@ -1831,73 +2892,141 @@ mod suite {
             .create_policy_revision(&org.id, &policy_name, "1.0.0", &first_body, creator)
             .await
             .expect("create policy revision");
-        assert!(is_32_hex(&revision.id));
-        assert!(is_32_hex(&revision.policy_authz_id));
-        assert_eq!(revision.serialized_object, first_body);
+        assert!(
+            is_32_hex(&revision.id),
+            "assertion failed: {}",
+            stringify!(is_32_hex(&revision.id))
+        );
+        assert!(
+            is_32_hex(&revision.policy_authz_id),
+            "assertion failed: {}",
+            stringify!(is_32_hex(&revision.policy_authz_id))
+        );
+        assert_eq!(
+            revision.serialized_object,
+            first_body,
+            "equality assertion failed: {} vs {}",
+            stringify!(revision.serialized_object),
+            stringify!(first_body)
+        );
         assert_eq!(
             store
                 .find_policy_revision(&org.id, &policy_name, "1.0.0")
                 .await
-                .unwrap()
+                .expect("find_policy_revision")
                 .as_ref(),
-            Some(&revision)
+            Some(&revision),
+            "equality assertion failed: {} vs {}",
+            stringify!(store
+                .find_policy_revision(&org.id, &policy_name, "1.0.0")
+                .await
+                .as_ref()),
+            stringify!(Some(&revision))
         );
-        assert!(store
-            .find_policy(&org.id, &policy_name)
-            .await
-            .expect("find policy")
-            .is_some());
-        assert!(store
-            .list_policies(&org.id)
-            .await
-            .expect("list policies")
-            .iter()
-            .any(|policy| policy.name == policy_name));
+        assert!(
+            store
+                .find_policy(&org.id, &policy_name)
+                .await
+                .expect("find policy")
+                .is_some(),
+            "assertion failed: {}",
+            stringify!(store.find_policy(&org.id, &policy_name).await.is_some())
+        );
+        assert!(
+            store
+                .list_policies(&org.id)
+                .await
+                .expect("list policies")
+                .iter()
+                .any(|policy| policy.name == policy_name),
+            "assertion failed: {}",
+            stringify!(store
+                .list_policies(&org.id)
+                .await
+                .iter()
+                .any(|policy| policy.name == policy_name))
+        );
         assert_eq!(
             store
                 .list_policy_revisions(&org.id, &policy_name)
                 .await
                 .expect("list policy revisions"),
-            vec![revision.clone()]
+            vec![revision.clone()],
+            "equality assertion failed: {} vs {}",
+            stringify!(store.list_policy_revisions(&org.id, &policy_name).await),
+            stringify!(vec![revision.clone()])
         );
-        assert!(store
-            .list_all_policy_revisions(&org.id)
-            .await
-            .expect("list all revisions")
-            .contains(&revision));
+        assert!(
+            store
+                .list_all_policy_revisions(&org.id)
+                .await
+                .expect("list all revisions")
+                .contains(&revision),
+            "assertion failed: {}",
+            stringify!(store
+                .list_all_policy_revisions(&org.id)
+                .await
+                .contains(&revision))
+        );
 
         let second_revision = store
             .create_policy_revision(&org.id, &policy_name, "2.0.0", &second_body, creator)
             .await
             .expect("create second policy revision");
-        assert!(is_32_hex(&second_revision.id));
+        assert!(
+            is_32_hex(&second_revision.id),
+            "assertion failed: {}",
+            stringify!(is_32_hex(&second_revision.id))
+        );
         assert_eq!(
             store
                 .list_policy_revisions(&org.id, &policy_name)
                 .await
                 .expect("list two revisions")
                 .len(),
-            2
+            2,
+            "equality assertion failed: {} vs {}",
+            stringify!(store
+                .list_policy_revisions(&org.id, &policy_name)
+                .await
+                .len()),
+            stringify!(2)
         );
 
         let policy_group = store
             .create_policy_group(&org.id, &group_name, &group_body, creator)
             .await
             .expect("create policy group");
-        assert_eq!(policy_group.serialized_object, group_body);
+        assert_eq!(
+            policy_group.serialized_object,
+            group_body,
+            "equality assertion failed: {} vs {}",
+            stringify!(policy_group.serialized_object),
+            stringify!(group_body)
+        );
         assert_eq!(
             store
                 .find_policy_group(&org.id, &group_name)
                 .await
-                .unwrap()
+                .expect("find_policy_group")
                 .as_ref(),
-            Some(&policy_group)
+            Some(&policy_group),
+            "equality assertion failed: {} vs {}",
+            stringify!(store.find_policy_group(&org.id, &group_name).await.as_ref()),
+            stringify!(Some(&policy_group))
         );
-        assert!(store
-            .list_policy_groups(&org.id)
-            .await
-            .expect("list policy groups")
-            .contains(&policy_group));
+        assert!(
+            store
+                .list_policy_groups(&org.id)
+                .await
+                .expect("list policy groups")
+                .contains(&policy_group),
+            "assertion failed: {}",
+            stringify!(store
+                .list_policy_groups(&org.id)
+                .await
+                .contains(&policy_group))
+        );
 
         let (association, created) = store
             .associate_policy_revision(
@@ -1911,32 +3040,76 @@ mod suite {
             )
             .await
             .expect("associate policy revision");
-        assert!(created);
-        assert_eq!(association.policy_group_name, group_name);
-        assert_eq!(association.policy_name, policy_name);
-        assert_eq!(association.revision_id, "1.0.0");
-        assert_eq!(association.serialized_object, first_body);
+        assert!(created, "assertion failed: {}", stringify!(created));
+        assert_eq!(
+            association.policy_group_name,
+            group_name,
+            "equality assertion failed: {} vs {}",
+            stringify!(association.policy_group_name),
+            stringify!(group_name)
+        );
+        assert_eq!(
+            association.policy_name,
+            policy_name,
+            "equality assertion failed: {} vs {}",
+            stringify!(association.policy_name),
+            stringify!(policy_name)
+        );
+        assert_eq!(
+            association.revision_id,
+            "1.0.0",
+            "equality assertion failed: {} vs {}",
+            stringify!(association.revision_id),
+            stringify!("1.0.0")
+        );
+        assert_eq!(
+            association.serialized_object,
+            first_body,
+            "equality assertion failed: {} vs {}",
+            stringify!(association.serialized_object),
+            stringify!(first_body)
+        );
         assert_eq!(
             store
                 .find_policy_group_association(&org.id, &group_name, &policy_name)
                 .await
-                .unwrap()
+                .expect("find_policy_group_association")
                 .as_ref(),
-            Some(&association)
+            Some(&association),
+            "equality assertion failed: {} vs {}",
+            stringify!(store
+                .find_policy_group_association(&org.id, &group_name, &policy_name)
+                .await
+                .as_ref()),
+            stringify!(Some(&association))
         );
         assert_eq!(
             store
                 .list_policy_group_associations(&org.id, &group_name)
                 .await
                 .expect("list associations"),
-            vec![association.clone()]
+            vec![association.clone()],
+            "equality assertion failed: {} vs {}",
+            stringify!(
+                store
+                    .list_policy_group_associations(&org.id, &group_name)
+                    .await
+            ),
+            stringify!(vec![association.clone()])
         );
         assert_eq!(
             store
                 .list_policy_groups_for_revision(&org.id, &policy_name, "1.0.0")
                 .await
                 .expect("groups for revision"),
-            vec![group_name.clone()]
+            vec![group_name.clone()],
+            "equality assertion failed: {} vs {}",
+            stringify!(
+                store
+                    .list_policy_groups_for_revision(&org.id, &policy_name, "1.0.0")
+                    .await
+            ),
+            stringify!(vec![group_name.clone()])
         );
 
         // Re-association moves the group and reports `created = false`.
@@ -1952,31 +3125,66 @@ mod suite {
             )
             .await
             .expect("re-associate policy revision");
-        assert!(!created);
-        assert_eq!(reassociated.id, association.id);
-        assert_eq!(reassociated.revision_id, "2.0.0");
+        assert!(!created, "assertion failed: {}", stringify!(!created));
+        assert_eq!(
+            reassociated.id,
+            association.id,
+            "equality assertion failed: {} vs {}",
+            stringify!(reassociated.id),
+            stringify!(association.id)
+        );
+        assert_eq!(
+            reassociated.revision_id,
+            "2.0.0",
+            "equality assertion failed: {} vs {}",
+            stringify!(reassociated.revision_id),
+            stringify!("2.0.0")
+        );
         assert_eq!(
             store
                 .list_policy_groups_for_revision(&org.id, &policy_name, "2.0.0")
                 .await
                 .expect("groups for second revision"),
-            vec![group_name.clone()]
+            vec![group_name.clone()],
+            "equality assertion failed: {} vs {}",
+            stringify!(
+                store
+                    .list_policy_groups_for_revision(&org.id, &policy_name, "2.0.0")
+                    .await
+            ),
+            stringify!(vec![group_name.clone()])
         );
-        assert!(store
-            .list_policy_groups_for_revision(&org.id, &policy_name, "1.0.0")
-            .await
-            .expect("groups for first revision")
-            .is_empty());
+        assert_eq!(
+            store
+                .list_policy_groups_for_revision(&org.id, &policy_name, "1.0.0")
+                .await
+                .expect("groups for first revision"),
+            Vec::<std::string::String>::new(),
+            "equality assertion failed: {} vs {}",
+            stringify!(
+                store
+                    .list_policy_groups_for_revision(&org.id, &policy_name, "1.0.0")
+                    .await
+            ),
+            stringify!(Vec::new())
+        );
 
         store
             .delete_policy_group_association(&org.id, &group_name, &policy_name)
             .await
             .expect("delete association");
-        assert!(store
-            .find_policy_group_association(&org.id, &group_name, &policy_name)
-            .await
-            .unwrap()
-            .is_none());
+        assert!(
+            store
+                .find_policy_group_association(&org.id, &group_name, &policy_name)
+                .await
+                .expect("find_policy_group_association")
+                .is_none(),
+            "assertion failed: {}",
+            stringify!(store
+                .find_policy_group_association(&org.id, &group_name, &policy_name)
+                .await
+                .is_none())
+        );
         store
             .delete_policy_group(&org.id, &group_name)
             .await
@@ -1985,37 +3193,62 @@ mod suite {
             .delete_policy_revision(&org.id, &policy_name, "2.0.0")
             .await
             .expect("delete second revision");
-        assert!(store
-            .find_policy_revision(&org.id, &policy_name, "2.0.0")
-            .await
-            .unwrap()
-            .is_none());
+        assert!(
+            store
+                .find_policy_revision(&org.id, &policy_name, "2.0.0")
+                .await
+                .expect("find_policy_revision")
+                .is_none(),
+            "assertion failed: {}",
+            stringify!(store
+                .find_policy_revision(&org.id, &policy_name, "2.0.0")
+                .await
+                .is_none())
+        );
         store
             .delete_policy(&org.id, &policy_name)
             .await
             .expect("delete policy");
-        assert!(store
-            .find_policy(&org.id, &policy_name)
-            .await
-            .unwrap()
-            .is_none());
-        assert!(store
-            .list_policy_revisions(&org.id, &policy_name)
-            .await
-            .expect("revisions removed with policy")
-            .is_empty());
-        assert!(matches!(
+        assert!(
             store
-                .delete_policy_revision(&org.id, &policy_name, "1.0.0")
-                .await,
-            Err(StoreError::NotFound(_))
-        ));
+                .find_policy(&org.id, &policy_name)
+                .await
+                .expect("find_policy")
+                .is_none(),
+            "assertion failed: {}",
+            stringify!(store.find_policy(&org.id, &policy_name).await.is_none())
+        );
+        assert_eq!(
+            store
+                .list_policy_revisions(&org.id, &policy_name)
+                .await
+                .expect("revisions removed with policy"),
+            Vec::new(),
+            "equality assertion failed: {} vs {}",
+            stringify!(store.list_policy_revisions(&org.id, &policy_name).await),
+            stringify!(Vec::new())
+        );
+        assert!(
+            matches!(
+                store
+                    .delete_policy_revision(&org.id, &policy_name, "1.0.0")
+                    .await,
+                Err(StoreError::NotFound(_))
+            ),
+            "assertion failed: {}",
+            stringify!(matches!(
+                store
+                    .delete_policy_revision(&org.id, &policy_name, "1.0.0")
+                    .await,
+                Err(StoreError::NotFound(_))
+            ))
+        );
 
         cleanup_org(store.as_ref(), &org.id).await;
         Vec::new()
     }
 
-    pub async fn artifacts(store: &Arc<dyn MetadataStore>) -> Vec<String> {
+    pub(crate) async fn artifacts(store: &Arc<dyn MetadataStore>) -> Vec<String> {
         let fixture = fixture(store.as_ref()).await;
         let org = &fixture.org;
         let creator = &fixture.creator_authz_id;
@@ -2044,17 +3277,45 @@ mod suite {
             )
             .await
             .expect("create artifact version");
-        assert!(is_32_hex(&first.authz_id));
-        assert_eq!(first.identifier, "1.0.0");
-        assert_eq!(first.created_by, *creator);
-        assert_eq!(first.checksums, checksums);
+        assert!(
+            is_32_hex(&first.authz_id),
+            "assertion failed: {}",
+            stringify!(is_32_hex(&first.authz_id))
+        );
+        assert_eq!(
+            first.identifier,
+            "1.0.0",
+            "equality assertion failed: {} vs {}",
+            stringify!(first.identifier),
+            stringify!("1.0.0")
+        );
+        assert_eq!(
+            first.created_by,
+            *creator,
+            "equality assertion failed: {} vs {}",
+            stringify!(first.created_by),
+            stringify!(*creator)
+        );
+        assert_eq!(
+            first.checksums,
+            checksums,
+            "equality assertion failed: {} vs {}",
+            stringify!(first.checksums),
+            stringify!(checksums)
+        );
         assert_eq!(
             store
                 .find_cookbook_artifact_version(&org.id, &name, "1.0.0")
                 .await
-                .unwrap()
+                .expect("find_cookbook_artifact_version")
                 .as_ref(),
-            Some(&first)
+            Some(&first),
+            "equality assertion failed: {} vs {}",
+            stringify!(store
+                .find_cookbook_artifact_version(&org.id, &name, "1.0.0")
+                .await
+                .as_ref()),
+            stringify!(Some(&first))
         );
         assert_eq!(
             store
@@ -2063,7 +3324,15 @@ mod suite {
                 .expect("find artifact")
                 .expect("artifact exists")
                 .identifiers,
-            vec!["1.0.0".to_string()]
+            vec!["1.0.0".to_string()],
+            "equality assertion failed: {} vs {}",
+            stringify!(
+                store
+                    .find_cookbook_artifact(&org.id, &name)
+                    .await
+                    .identifiers
+            ),
+            stringify!(vec!["1.0.0".to_string()])
         );
 
         let second_manifest = format!(r#"{{"name":"{name}","version":"2.0.0"}}"#);
@@ -2085,34 +3354,78 @@ mod suite {
                 .expect("find artifact with two versions")
                 .expect("artifact exists")
                 .identifiers,
-            vec!["1.0.0".to_string(), "2.0.0".to_string()]
+            vec!["1.0.0".to_string(), "2.0.0".to_string()],
+            "equality assertion failed: {} vs {}",
+            stringify!(
+                store
+                    .find_cookbook_artifact(&org.id, &name)
+                    .await
+                    .identifiers
+            ),
+            stringify!(vec!["1.0.0".to_string(), "2.0.0".to_string()])
         );
-        assert!(store
-            .list_cookbook_artifacts(&org.id)
-            .await
-            .expect("list artifacts")
-            .iter()
-            .any(|artifact| artifact.name == name));
-        assert!(matches!(
+        assert!(
             store
-                .create_cookbook_artifact_version(
-                    &org.id,
-                    &name,
-                    "1.0.0",
-                    &first_manifest,
-                    &[],
-                    creator,
-                )
-                .await,
-            Err(StoreError::Conflict(_))
-        ));
+                .list_cookbook_artifacts(&org.id)
+                .await
+                .expect("list artifacts")
+                .iter()
+                .any(|artifact| artifact.name == name),
+            "assertion failed: {}",
+            stringify!(store
+                .list_cookbook_artifacts(&org.id)
+                .await
+                .iter()
+                .any(|artifact| artifact.name == name))
+        );
+        assert!(
+            matches!(
+                store
+                    .create_cookbook_artifact_version(
+                        &org.id,
+                        &name,
+                        "1.0.0",
+                        &first_manifest,
+                        &[],
+                        creator,
+                    )
+                    .await,
+                Err(StoreError::Conflict(_))
+            ),
+            "assertion failed: {}",
+            stringify!(matches!(
+                store
+                    .create_cookbook_artifact_version(
+                        &org.id,
+                        &name,
+                        "1.0.0",
+                        &first_manifest,
+                        &[],
+                        creator,
+                    )
+                    .await,
+                Err(StoreError::Conflict(_))
+            ))
+        );
 
         let (deleted, purged) = store
             .delete_cookbook_artifact_version(&org.id, &name, "1.0.0")
             .await
             .expect("delete first artifact version");
-        assert_eq!(deleted.id, first.id);
-        assert_eq!(purged, checksums);
+        assert_eq!(
+            deleted.id,
+            first.id,
+            "equality assertion failed: {} vs {}",
+            stringify!(deleted.id),
+            stringify!(first.id)
+        );
+        assert_eq!(
+            purged,
+            checksums,
+            "equality assertion failed: {} vs {}",
+            stringify!(purged),
+            stringify!(checksums)
+        );
         assert_eq!(
             store
                 .find_cookbook_artifact(&org.id, &name)
@@ -2120,36 +3433,73 @@ mod suite {
                 .expect("find remaining artifact")
                 .expect("artifact remains")
                 .identifiers,
-            vec!["2.0.0".to_string()]
+            vec!["2.0.0".to_string()],
+            "equality assertion failed: {} vs {}",
+            stringify!(
+                store
+                    .find_cookbook_artifact(&org.id, &name)
+                    .await
+                    .identifiers
+            ),
+            stringify!(vec!["2.0.0".to_string()])
         );
-        assert!(!store
-            .checksum_exists(&org.id, &artifact_checksum)
-            .await
-            .expect("artifact checksum purged"));
+        assert!(
+            !store
+                .checksum_exists(&org.id, &artifact_checksum)
+                .await
+                .expect("artifact checksum purged"),
+            "assertion failed: {}",
+            stringify!(!store.checksum_exists(&org.id, &artifact_checksum).await)
+        );
 
         let (deleted, purged) = store
             .delete_cookbook_artifact_version(&org.id, &name, "2.0.0")
             .await
             .expect("delete last artifact version");
-        assert_eq!(deleted.id, second.id);
-        assert!(purged.is_empty());
-        assert!(store
-            .find_cookbook_artifact(&org.id, &name)
-            .await
-            .expect("artifact removed")
-            .is_none());
-        assert!(matches!(
+        assert_eq!(
+            deleted.id,
+            second.id,
+            "equality assertion failed: {} vs {}",
+            stringify!(deleted.id),
+            stringify!(second.id)
+        );
+        assert_eq!(
+            purged,
+            Vec::<std::string::String>::new(),
+            "equality assertion failed: {} vs {}",
+            stringify!(purged),
+            stringify!(Vec::new())
+        );
+        assert!(
             store
-                .delete_cookbook_artifact_version(&org.id, &name, "2.0.0")
-                .await,
-            Err(StoreError::NotFound(_))
-        ));
+                .find_cookbook_artifact(&org.id, &name)
+                .await
+                .expect("artifact removed")
+                .is_none(),
+            "assertion failed: {}",
+            stringify!(store.find_cookbook_artifact(&org.id, &name).await.is_none())
+        );
+        assert!(
+            matches!(
+                store
+                    .delete_cookbook_artifact_version(&org.id, &name, "2.0.0")
+                    .await,
+                Err(StoreError::NotFound(_))
+            ),
+            "assertion failed: {}",
+            stringify!(matches!(
+                store
+                    .delete_cookbook_artifact_version(&org.id, &name, "2.0.0")
+                    .await,
+                Err(StoreError::NotFound(_))
+            ))
+        );
 
         cleanup_org(store.as_ref(), &org.id).await;
         Vec::new()
     }
 
-    pub async fn membership(store: &Arc<dyn MetadataStore>) -> Vec<String> {
+    pub(crate) async fn membership(store: &Arc<dyn MetadataStore>) -> Vec<String> {
         let fixture = fixture(store.as_ref()).await;
         let org = &fixture.org;
         let users_group = store
@@ -2176,38 +3526,73 @@ mod suite {
             .add_user_to_org(&org.id, &user.id)
             .await
             .expect("add member to org");
-        assert!(store
-            .is_user_in_org(&org.id, &user.id)
-            .await
-            .expect("member in org"));
-        assert!(store
-            .user_in_group(&users_group.authz_id, &user.authz_id)
-            .await
-            .expect("member in users group"));
+        assert!(
+            store
+                .is_user_in_org(&org.id, &user.id)
+                .await
+                .expect("member in org"),
+            "assertion failed: {}",
+            stringify!(store.is_user_in_org(&org.id, &user.id).await)
+        );
+        assert!(
+            store
+                .user_in_group(&users_group.authz_id, &user.authz_id)
+                .await
+                .expect("member in users group"),
+            "assertion failed: {}",
+            stringify!(
+                store
+                    .user_in_group(&users_group.authz_id, &user.authz_id)
+                    .await
+            )
+        );
         let usag = store
             .find_group(&org.id, &user.id)
             .await
             .expect("find user-specific group")
             .expect("user-specific group exists");
-        assert!(store
-            .user_in_group(&usag.authz_id, &user.authz_id)
-            .await
-            .expect("member in own user-specific group"));
+        assert!(
+            store
+                .user_in_group(&usag.authz_id, &user.authz_id)
+                .await
+                .expect("member in own user-specific group"),
+            "assertion failed: {}",
+            stringify!(store.user_in_group(&usag.authz_id, &user.authz_id).await)
+        );
         let users_members = store
             .list_group_members(&org.id, &users_group.authz_id)
             .await
             .expect("list users group members");
-        assert!(users_members.users.is_empty());
-        assert_eq!(users_members.groups, vec![user.id.clone()]);
+        assert_eq!(
+            users_members.users,
+            Vec::<std::string::String>::new(),
+            "equality assertion failed: {} vs {}",
+            stringify!(users_members.users),
+            stringify!(Vec::new())
+        );
+        assert_eq!(
+            users_members.groups,
+            vec![user.id.clone()],
+            "equality assertion failed: {} vs {}",
+            stringify!(users_members.groups),
+            stringify!(vec![user.id.clone()])
+        );
         assert_eq!(
             store.list_org_users(&org.id).await.expect("list org users"),
-            vec![user.clone()]
+            vec![user.clone()],
+            "equality assertion failed: {} vs {}",
+            stringify!(store.list_org_users(&org.id).await),
+            stringify!(vec![user.clone()])
         );
-        assert!(store
-            .list_user_orgs(&user.id)
-            .await
-            .expect("list user orgs")
-            .contains(org));
+        assert!(
+            store
+                .list_user_orgs(&user.id)
+                .await
+                .expect("list user orgs")
+                .contains(org),
+            "assertion failed: {}",
+            stringify!(store.list_user_orgs(&user.id).await.contains(org))
+        );
         let read_ace = store
             .get_acl_entries(&user.authz_id)
             .await
@@ -2215,26 +3600,47 @@ mod suite {
             .into_iter()
             .find(|entry| entry.permission == Permission::Read)
             .expect("read ACE");
-        assert!(read_ace.groups.contains(&format!("::{read_group}")));
+        assert!(
+            read_ace.groups.contains(&format!("::{read_group}")),
+            "assertion failed: {}",
+            stringify!(read_ace.groups.contains(&format!("::{read_group}")))
+        );
 
-        assert!(!store
-            .is_org_admin_for_user(&user.authz_id, &user.id)
-            .await
-            .expect("not an org admin"));
+        assert!(
+            !store
+                .is_org_admin_for_user(&user.authz_id, &user.id)
+                .await
+                .expect("not an org admin"),
+            "assertion failed: {}",
+            stringify!(!store.is_org_admin_for_user(&user.authz_id, &user.id).await)
+        );
         store
             .add_group_member(&admins_group.authz_id, &user.authz_id)
             .await
             .expect("add member to admins");
-        assert!(store
-            .is_org_admin_for_user(&user.authz_id, &user.id)
-            .await
-            .expect("org admin"));
-        assert!(matches!(
+        assert!(
             store
-                .remove_user_from_org(&org.id, &user.id, &user.username)
-                .await,
-            Err(StoreError::Forbidden(_))
-        ));
+                .is_org_admin_for_user(&user.authz_id, &user.id)
+                .await
+                .expect("org admin"),
+            "assertion failed: {}",
+            stringify!(store.is_org_admin_for_user(&user.authz_id, &user.id).await)
+        );
+        assert!(
+            matches!(
+                store
+                    .remove_user_from_org(&org.id, &user.id, &user.username)
+                    .await,
+                Err(StoreError::Forbidden(_))
+            ),
+            "assertion failed: {}",
+            stringify!(matches!(
+                store
+                    .remove_user_from_org(&org.id, &user.id, &user.username)
+                    .await,
+                Err(StoreError::Forbidden(_))
+            ))
+        );
         store
             .remove_group_member(&admins_group.authz_id, &user.authz_id)
             .await
@@ -2254,43 +3660,85 @@ mod suite {
             .remove_user_from_org(&org.id, &user.id, &user.username)
             .await
             .expect("remove member from org");
-        assert!(!store
-            .is_user_in_org(&org.id, &user.id)
-            .await
-            .expect("member left org"));
-        assert!(!store
-            .user_in_group(&users_group.authz_id, &user.authz_id)
-            .await
-            .expect("member left users group"));
-        assert!(store
-            .find_group(&org.id, &user.id)
-            .await
-            .expect("find removed user-specific group")
-            .is_none());
-        assert!(store
-            .list_group_members(&org.id, &users_group.authz_id)
-            .await
-            .expect("list users group after removal")
-            .groups
-            .is_empty());
+        assert!(
+            !store
+                .is_user_in_org(&org.id, &user.id)
+                .await
+                .expect("member left org"),
+            "assertion failed: {}",
+            stringify!(!store.is_user_in_org(&org.id, &user.id).await)
+        );
+        assert!(
+            !store
+                .user_in_group(&users_group.authz_id, &user.authz_id)
+                .await
+                .expect("member left users group"),
+            "assertion failed: {}",
+            stringify!(
+                !store
+                    .user_in_group(&users_group.authz_id, &user.authz_id)
+                    .await
+            )
+        );
+        assert!(
+            store
+                .find_group(&org.id, &user.id)
+                .await
+                .expect("find removed user-specific group")
+                .is_none(),
+            "assertion failed: {}",
+            stringify!(store.find_group(&org.id, &user.id).await.is_none())
+        );
+        assert_eq!(
+            store
+                .list_group_members(&org.id, &users_group.authz_id)
+                .await
+                .expect("list users group after removal")
+                .groups,
+            Vec::<std::string::String>::new(),
+            "equality assertion failed: {} vs {}",
+            stringify!(
+                store
+                    .list_group_members(&org.id, &users_group.authz_id)
+                    .await
+                    .groups
+            ),
+            stringify!(Vec::new())
+        );
         let after_removal = store
             .get_acl_entries(&user.authz_id)
             .await
             .expect("member ACL after removal");
-        assert!(!after_removal
-            .iter()
-            .find(|entry| entry.permission == Permission::Read)
-            .expect("read ACE after removal")
-            .groups
-            .contains(&format!("::{read_group}")));
+        assert!(
+            !after_removal
+                .iter()
+                .find(|entry| entry.permission == Permission::Read)
+                .expect("read ACE after removal")
+                .groups
+                .contains(&format!("::{read_group}")),
+            "assertion failed: {}",
+            stringify!(!after_removal
+                .iter()
+                .find(|entry| entry.permission == Permission::Read)
+                .groups
+                .contains(&format!("::{read_group}")))
+        );
         let update_users = &after_removal
             .iter()
             .find(|entry| entry.permission == Permission::Update)
             .expect("update ACE after removal")
             .users;
         // The user's own ACE survives removal; the unrelated grant is kept too.
-        assert!(update_users.contains(&user.username));
-        assert!(update_users.contains(&other.username));
+        assert!(
+            update_users.contains(&user.username),
+            "assertion failed: {}",
+            stringify!(update_users.contains(&user.username))
+        );
+        assert!(
+            update_users.contains(&other.username),
+            "assertion failed: {}",
+            stringify!(update_users.contains(&other.username))
+        );
 
         // Invitations: accept associates and consumes.
         let invite = store
@@ -2302,68 +3750,114 @@ mod suite {
                 .find_invitation(&invite.id)
                 .await
                 .expect("find invite"),
-            Some(invite.clone())
+            Some(invite.clone()),
+            "equality assertion failed: {} vs {}",
+            stringify!(store.find_invitation(&invite.id).await),
+            stringify!(Some(invite.clone()))
         );
         assert_eq!(
             store
                 .list_org_invitations(&org.id)
                 .await
                 .expect("list org invitations"),
-            vec![invite.clone()]
+            vec![invite.clone()],
+            "equality assertion failed: {} vs {}",
+            stringify!(store.list_org_invitations(&org.id).await),
+            stringify!(vec![invite.clone()])
         );
         assert_eq!(
             store
                 .list_user_invitations(&other.id)
                 .await
                 .expect("list user invitations"),
-            vec![invite.clone()]
+            vec![invite.clone()],
+            "equality assertion failed: {} vs {}",
+            stringify!(store.list_user_invitations(&other.id).await),
+            stringify!(vec![invite.clone()])
         );
         assert_eq!(
             store
                 .count_user_invitations(&other.id)
                 .await
                 .expect("count invitations"),
-            1
+            1,
+            "equality assertion failed: {} vs {}",
+            stringify!(store.count_user_invitations(&other.id).await),
+            stringify!(1)
         );
         assert_eq!(
             store
                 .accept_invitation(&invite.id)
                 .await
                 .expect("accept invitation"),
-            invite
+            invite,
+            "equality assertion failed: {} vs {}",
+            stringify!(store.accept_invitation(&invite.id).await),
+            stringify!(invite)
         );
-        assert!(store
-            .is_user_in_org(&org.id, &other.id)
-            .await
-            .expect("invitee associated"));
-        assert!(store
-            .user_in_group(&users_group.authz_id, &other.authz_id)
-            .await
-            .expect("invitee in users group"));
-        assert!(store
-            .find_group(&org.id, &other.id)
-            .await
-            .expect("find invitee user-specific group")
-            .is_some());
+        assert!(
+            store
+                .is_user_in_org(&org.id, &other.id)
+                .await
+                .expect("invitee associated"),
+            "assertion failed: {}",
+            stringify!(store.is_user_in_org(&org.id, &other.id).await)
+        );
+        assert!(
+            store
+                .user_in_group(&users_group.authz_id, &other.authz_id)
+                .await
+                .expect("invitee in users group"),
+            "assertion failed: {}",
+            stringify!(
+                store
+                    .user_in_group(&users_group.authz_id, &other.authz_id)
+                    .await
+            )
+        );
+        assert!(
+            store
+                .find_group(&org.id, &other.id)
+                .await
+                .expect("find invitee user-specific group")
+                .is_some(),
+            "assertion failed: {}",
+            stringify!(store.find_group(&org.id, &other.id).await.is_some())
+        );
         assert_eq!(
             store
                 .list_group_members(&org.id, &users_group.authz_id)
                 .await
                 .expect("list users group after invite")
                 .groups,
-            vec![other.id.clone()]
+            vec![other.id.clone()],
+            "equality assertion failed: {} vs {}",
+            stringify!(
+                store
+                    .list_group_members(&org.id, &users_group.authz_id)
+                    .await
+                    .groups
+            ),
+            stringify!(vec![other.id.clone()])
         );
         assert_eq!(
             store
                 .count_user_invitations(&other.id)
                 .await
                 .expect("invitation consumed"),
-            0
+            0,
+            "equality assertion failed: {} vs {}",
+            stringify!(store.count_user_invitations(&other.id).await),
+            stringify!(0)
         );
-        assert!(!store
-            .users_share_org(&user.id, &other.id)
-            .await
-            .expect("removed member no longer shares the org"));
+        assert!(
+            !store
+                .users_share_org(&user.id, &other.id)
+                .await
+                .expect("removed member no longer shares the org"),
+            "assertion failed: {}",
+            stringify!(!store.users_share_org(&user.id, &other.id).await)
+        );
 
         // Reject leaves no association.
         let rejected = store
@@ -2375,17 +3869,28 @@ mod suite {
                 .reject_invitation(&rejected.id)
                 .await
                 .expect("reject invitation"),
-            rejected
+            rejected,
+            "equality assertion failed: {} vs {}",
+            stringify!(store.reject_invitation(&rejected.id).await),
+            stringify!(rejected)
         );
-        assert!(!store
-            .is_user_in_org(&org.id, &third.id)
-            .await
-            .expect("rejected user not associated"));
-        assert!(store
-            .find_invitation(&rejected.id)
-            .await
-            .expect("rejected invitation consumed")
-            .is_none());
+        assert!(
+            !store
+                .is_user_in_org(&org.id, &third.id)
+                .await
+                .expect("rejected user not associated"),
+            "assertion failed: {}",
+            stringify!(!store.is_user_in_org(&org.id, &third.id).await)
+        );
+        assert!(
+            store
+                .find_invitation(&rejected.id)
+                .await
+                .expect("rejected invitation consumed")
+                .is_none(),
+            "assertion failed: {}",
+            stringify!(store.find_invitation(&rejected.id).await.is_none())
+        );
 
         // Explicit delete and missing-invitation errors.
         let deleted = store
@@ -2396,15 +3901,26 @@ mod suite {
             .delete_invitation(&deleted.id)
             .await
             .expect("delete invitation");
-        assert!(store
-            .find_invitation(&deleted.id)
-            .await
-            .expect("deleted invitation")
-            .is_none());
-        assert!(matches!(
-            store.delete_invitation(&deleted.id).await,
-            Err(StoreError::NotFound(_))
-        ));
+        assert!(
+            store
+                .find_invitation(&deleted.id)
+                .await
+                .expect("deleted invitation")
+                .is_none(),
+            "assertion failed: {}",
+            stringify!(store.find_invitation(&deleted.id).await.is_none())
+        );
+        assert!(
+            matches!(
+                store.delete_invitation(&deleted.id).await,
+                Err(StoreError::NotFound(_))
+            ),
+            "assertion failed: {}",
+            stringify!(matches!(
+                store.delete_invitation(&deleted.id).await,
+                Err(StoreError::NotFound(_))
+            ))
+        );
 
         // Direct association helper also grants the read ACE.
         let direct = create_user(store.as_ref(), "direct-member").await;
@@ -2412,19 +3928,33 @@ mod suite {
             .associate_user_org(&org.id, &direct.id)
             .await
             .expect("associate user directly");
-        assert!(store
-            .is_user_in_org(&org.id, &direct.id)
-            .await
-            .expect("direct association"));
-        assert!(store
-            .get_acl_entries(&direct.authz_id)
-            .await
-            .expect("direct member ACL")
-            .iter()
-            .find(|entry| entry.permission == Permission::Read)
-            .expect("direct read ACE")
-            .groups
-            .contains(&format!("::{read_group}")));
+        assert!(
+            store
+                .is_user_in_org(&org.id, &direct.id)
+                .await
+                .expect("direct association"),
+            "assertion failed: {}",
+            stringify!(store.is_user_in_org(&org.id, &direct.id).await)
+        );
+        assert!(
+            store
+                .get_acl_entries(&direct.authz_id)
+                .await
+                .expect("direct member ACL")
+                .iter()
+                .find(|entry| entry.permission == Permission::Read)
+                .expect("direct read ACE")
+                .groups
+                .contains(&format!("::{read_group}")),
+            "assertion failed: {}",
+            stringify!(store
+                .get_acl_entries(&direct.authz_id)
+                .await
+                .iter()
+                .find(|entry| entry.permission == Permission::Read)
+                .groups
+                .contains(&format!("::{read_group}")))
+        );
 
         cleanup_org(store.as_ref(), &org.id).await;
         for username in [
@@ -2441,14 +3971,14 @@ mod suite {
         vec![read_group]
     }
 
-    pub async fn oauth_atomicity(store: &Arc<dyn MetadataStore>) -> Vec<String> {
+    pub(crate) async fn oauth_atomicity(store: &Arc<dyn MetadataStore>) -> Vec<String> {
         let owner = create_user(store.as_ref(), "oauth-atomic-owner").await;
         let app = store
             .create_oauth_application(
                 &unique("oauth-atomic-app"),
                 "https://example.test/oauth/callback",
                 "read",
-                false,
+                Confidential::No,
             )
             .await
             .expect("create oauth app");
@@ -2466,7 +3996,7 @@ mod suite {
             .expect("create grant");
         let mut handles = Vec::new();
         for _ in 0..8 {
-            let store = store.clone();
+            let store = Arc::clone(store);
             let code = grant.token.clone();
             handles.push(tokio::spawn(async move {
                 store
@@ -2487,13 +4017,13 @@ mod suite {
         // Refresh token: exactly one rotation wins and leaves exactly one
         // active token for the owner.
         let token = store
-            .create_oauth_access_token(&owner.id, app.id, "read", Some(300), true)
+            .create_oauth_access_token(&owner.id, app.id, "read", Some(300), RefreshToken::Include)
             .await
             .expect("create token");
         let refresh = token.refresh_token.clone().expect("refresh token");
         let mut handles = Vec::new();
         for _ in 0..8 {
-            let store = store.clone();
+            let store = Arc::clone(store);
             let refresh = refresh.clone();
             handles.push(tokio::spawn(async move {
                 store
@@ -2515,11 +4045,17 @@ mod suite {
             .await
             .expect("active tokens");
         assert_eq!(active.len(), 1, "{active:?}");
-        assert_ne!(active[0].token, token.token);
+        assert_ne!(
+            active[0].token,
+            token.token,
+            "inequality assertion failed: {} vs {}",
+            stringify!(active[0].token),
+            stringify!(token.token)
+        );
         Vec::new()
     }
 
-    pub async fn oauth(store: &Arc<dyn MetadataStore>) -> Vec<String> {
+    pub(crate) async fn oauth(store: &Arc<dyn MetadataStore>) -> Vec<String> {
         let owner = create_user(store.as_ref(), "oauth-owner").await;
         let app_name = unique("oauth-app");
         let app = store
@@ -2527,20 +4063,39 @@ mod suite {
                 &app_name,
                 "https://example.test/oauth/callback",
                 "read profile",
-                false,
+                Confidential::No,
             )
             .await
             .expect("create oauth application");
-        assert!(!app.confidential);
-        assert!(!app.uid.is_empty());
-        assert!(!app.secret.is_empty());
+        assert!(
+            !app.confidential,
+            "assertion failed: {}",
+            stringify!(!app.confidential)
+        );
+        assert_ne!(
+            app.uid,
+            "",
+            "inequality assertion failed: {} vs {}",
+            stringify!(app.uid),
+            stringify!("")
+        );
+        assert_ne!(
+            app.secret,
+            "",
+            "inequality assertion failed: {} vs {}",
+            stringify!(app.secret),
+            stringify!("")
+        );
         assert_eq!(
             store
                 .find_oauth_application(app.id)
                 .await
                 .expect("find oauth application")
                 .as_ref(),
-            Some(&app)
+            Some(&app),
+            "equality assertion failed: {} vs {}",
+            stringify!(store.find_oauth_application(app.id).await.as_ref()),
+            stringify!(Some(&app))
         );
         assert_eq!(
             store
@@ -2548,13 +4103,20 @@ mod suite {
                 .await
                 .expect("find oauth application by uid")
                 .as_ref(),
-            Some(&app)
+            Some(&app),
+            "equality assertion failed: {} vs {}",
+            stringify!(store.find_oauth_application_by_uid(&app.uid).await.as_ref()),
+            stringify!(Some(&app))
         );
-        assert!(store
-            .list_oauth_applications()
-            .await
-            .expect("list oauth applications")
-            .contains(&app));
+        assert!(
+            store
+                .list_oauth_applications()
+                .await
+                .expect("list oauth applications")
+                .contains(&app),
+            "assertion failed: {}",
+            stringify!(store.list_oauth_applications().await.contains(&app))
+        );
 
         let updated = store
             .update_oauth_application(
@@ -2564,10 +4126,34 @@ mod suite {
             )
             .await
             .expect("update oauth application");
-        assert_eq!(updated.name, format!("{app_name}-renamed"));
-        assert_eq!(updated.redirect_uri, "https://example.test/oauth/renamed");
-        assert_eq!(updated.uid, app.uid);
-        assert_eq!(updated.secret, app.secret);
+        assert_eq!(
+            updated.name,
+            format!("{app_name}-renamed"),
+            "equality assertion failed: {} vs {}",
+            stringify!(updated.name),
+            stringify!(format!("{app_name}-renamed"))
+        );
+        assert_eq!(
+            updated.redirect_uri,
+            "https://example.test/oauth/renamed",
+            "equality assertion failed: {} vs {}",
+            stringify!(updated.redirect_uri),
+            stringify!("https://example.test/oauth/renamed")
+        );
+        assert_eq!(
+            updated.uid,
+            app.uid,
+            "equality assertion failed: {} vs {}",
+            stringify!(updated.uid),
+            stringify!(app.uid)
+        );
+        assert_eq!(
+            updated.secret,
+            app.secret,
+            "equality assertion failed: {} vs {}",
+            stringify!(updated.secret),
+            stringify!(app.secret)
+        );
 
         let grant = store
             .create_oauth_access_grant(
@@ -2579,40 +4165,107 @@ mod suite {
             )
             .await
             .expect("create oauth grant");
-        assert_eq!(grant.resource_owner_id, owner.id);
-        assert_eq!(grant.application_id, app.id);
-        assert_eq!(grant.expires_in, 600);
-        assert_eq!(grant.scopes, "read");
-        assert!(grant.revoked_at.is_none());
+        assert_eq!(
+            grant.resource_owner_id,
+            owner.id,
+            "equality assertion failed: {} vs {}",
+            stringify!(grant.resource_owner_id),
+            stringify!(owner.id)
+        );
+        assert_eq!(
+            grant.application_id,
+            app.id,
+            "equality assertion failed: {} vs {}",
+            stringify!(grant.application_id),
+            stringify!(app.id)
+        );
+        assert_eq!(
+            grant.expires_in,
+            600,
+            "equality assertion failed: {} vs {}",
+            stringify!(grant.expires_in),
+            stringify!(600)
+        );
+        assert_eq!(
+            grant.scopes,
+            "read",
+            "equality assertion failed: {} vs {}",
+            stringify!(grant.scopes),
+            stringify!("read")
+        );
+        assert!(
+            grant.revoked_at.is_none(),
+            "assertion failed: {}",
+            stringify!(grant.revoked_at.is_none())
+        );
         assert_eq!(
             store
                 .find_oauth_access_grant(&grant.token)
                 .await
                 .expect("find oauth grant")
                 .as_ref(),
-            Some(&grant)
+            Some(&grant),
+            "equality assertion failed: {} vs {}",
+            stringify!(store.find_oauth_access_grant(&grant.token).await.as_ref()),
+            stringify!(Some(&grant))
         );
         store
             .revoke_oauth_access_grant(&grant.token)
             .await
             .expect("revoke oauth grant");
-        assert!(store
-            .find_oauth_access_grant(&grant.token)
-            .await
-            .expect("find revoked grant")
-            .expect("grant still exists")
-            .revoked_at
-            .is_some());
+        assert!(
+            store
+                .find_oauth_access_grant(&grant.token)
+                .await
+                .expect("find revoked grant")
+                .expect("grant still exists")
+                .revoked_at
+                .is_some(),
+            "assertion failed: {}",
+            stringify!(store
+                .find_oauth_access_grant(&grant.token)
+                .await
+                .revoked_at
+                .is_some())
+        );
 
         let token = store
-            .create_oauth_access_token(&owner.id, app.id, "read", Some(3600), true)
+            .create_oauth_access_token(&owner.id, app.id, "read", Some(3600), RefreshToken::Include)
             .await
             .expect("create oauth token");
-        assert_eq!(token.resource_owner_id.as_deref(), Some(owner.id.as_str()));
-        assert_eq!(token.application_id, Some(app.id));
-        assert_eq!(token.expires_in, Some(3600));
-        assert_eq!(token.scopes, "read");
-        assert!(token.revoked_at.is_none());
+        assert_eq!(
+            token.resource_owner_id.as_deref(),
+            Some(owner.id.as_str()),
+            "equality assertion failed: {} vs {}",
+            stringify!(token.resource_owner_id.as_deref()),
+            stringify!(Some(owner.id.as_str()))
+        );
+        assert_eq!(
+            token.application_id,
+            Some(app.id),
+            "equality assertion failed: {} vs {}",
+            stringify!(token.application_id),
+            stringify!(Some(app.id))
+        );
+        assert_eq!(
+            token.expires_in,
+            Some(3600),
+            "equality assertion failed: {} vs {}",
+            stringify!(token.expires_in),
+            stringify!(Some(3600))
+        );
+        assert_eq!(
+            token.scopes,
+            "read",
+            "equality assertion failed: {} vs {}",
+            stringify!(token.scopes),
+            stringify!("read")
+        );
+        assert!(
+            token.revoked_at.is_none(),
+            "assertion failed: {}",
+            stringify!(token.revoked_at.is_none())
+        );
         let refresh = token.refresh_token.clone().expect("refresh token");
         assert_eq!(
             store
@@ -2620,7 +4273,10 @@ mod suite {
                 .await
                 .expect("find oauth token")
                 .as_ref(),
-            Some(&token)
+            Some(&token),
+            "equality assertion failed: {} vs {}",
+            stringify!(store.find_oauth_access_token(&token.token).await.as_ref()),
+            stringify!(Some(&token))
         );
         assert_eq!(
             store
@@ -2628,42 +4284,78 @@ mod suite {
                 .await
                 .expect("find oauth token by refresh")
                 .as_ref(),
-            Some(&token)
+            Some(&token),
+            "equality assertion failed: {} vs {}",
+            stringify!(store
+                .find_oauth_access_token_by_refresh(&refresh)
+                .await
+                .as_ref()),
+            stringify!(Some(&token))
         );
         store
             .revoke_oauth_access_token(&token.token)
             .await
             .expect("revoke oauth token");
-        assert!(store
-            .find_oauth_access_token(&token.token)
-            .await
-            .expect("find revoked oauth token")
-            .expect("token still exists")
-            .revoked_at
-            .is_some());
+        assert!(
+            store
+                .find_oauth_access_token(&token.token)
+                .await
+                .expect("find revoked oauth token")
+                .expect("token still exists")
+                .revoked_at
+                .is_some(),
+            "assertion failed: {}",
+            stringify!(store
+                .find_oauth_access_token(&token.token)
+                .await
+                .revoked_at
+                .is_some())
+        );
         // Revoking the access token also invalidates the refresh token of the
         // same grant, so it cannot be rotated into a fresh pair.
-        assert!(store
-            .find_oauth_access_token_by_refresh(&refresh)
-            .await
-            .expect("find revoked refresh token")
-            .is_none());
-        assert!(store
-            .rotate_oauth_access_token(&refresh, Some(3600))
-            .await
-            .expect("rotate revoked refresh token")
-            .is_none());
+        assert!(
+            store
+                .find_oauth_access_token_by_refresh(&refresh)
+                .await
+                .expect("find revoked refresh token")
+                .is_none(),
+            "assertion failed: {}",
+            stringify!(store
+                .find_oauth_access_token_by_refresh(&refresh)
+                .await
+                .is_none())
+        );
+        assert!(
+            store
+                .rotate_oauth_access_token(&refresh, Some(3600))
+                .await
+                .expect("rotate revoked refresh token")
+                .is_none(),
+            "assertion failed: {}",
+            stringify!(store
+                .rotate_oauth_access_token(&refresh, Some(3600))
+                .await
+                .is_none())
+        );
 
         let second = store
-            .create_oauth_access_token(&owner.id, app.id, "read", None, false)
+            .create_oauth_access_token(&owner.id, app.id, "read", None, RefreshToken::Omit)
             .await
             .expect("create token without refresh");
-        assert!(second.refresh_token.is_none());
-        assert!(second.expires_in.is_none());
+        assert!(
+            second.refresh_token.is_none(),
+            "assertion failed: {}",
+            stringify!(second.refresh_token.is_none())
+        );
+        assert!(
+            second.expires_in.is_none(),
+            "assertion failed: {}",
+            stringify!(second.expires_in.is_none())
+        );
 
         // Revoking by refresh token still marks the row.
         let third = store
-            .create_oauth_access_token(&owner.id, app.id, "read", Some(3600), true)
+            .create_oauth_access_token(&owner.id, app.id, "read", Some(3600), RefreshToken::Include)
             .await
             .expect("create token for refresh revocation");
         let third_refresh = third.refresh_token.clone().expect("refresh token");
@@ -2671,13 +4363,21 @@ mod suite {
             .revoke_oauth_access_token_by_refresh(&third_refresh)
             .await
             .expect("revoke token by refresh");
-        assert!(store
-            .find_oauth_access_token_by_refresh(&third_refresh)
-            .await
-            .expect("find token revoked by refresh")
-            .expect("token still exists")
-            .revoked_at
-            .is_some());
+        assert!(
+            store
+                .find_oauth_access_token_by_refresh(&third_refresh)
+                .await
+                .expect("find token revoked by refresh")
+                .expect("token still exists")
+                .revoked_at
+                .is_some(),
+            "assertion failed: {}",
+            stringify!(store
+                .find_oauth_access_token_by_refresh(&third_refresh)
+                .await
+                .revoked_at
+                .is_some())
+        );
 
         // Browser sessions.
         let session = store
@@ -2686,17 +4386,24 @@ mod suite {
             .expect("create id session");
         assert_eq!(
             store.find_id_session(&session).await.expect("find session"),
-            Some(owner.username.clone())
+            Some(owner.username.clone()),
+            "equality assertion failed: {} vs {}",
+            stringify!(store.find_id_session(&session).await),
+            stringify!(Some(owner.username.clone()))
         );
         store
             .delete_id_session(&session)
             .await
             .expect("delete id session");
-        assert!(store
-            .find_id_session(&session)
-            .await
-            .expect("deleted session")
-            .is_none());
+        assert!(
+            store
+                .find_id_session(&session)
+                .await
+                .expect("deleted session")
+                .is_none(),
+            "assertion failed: {}",
+            stringify!(store.find_id_session(&session).await.is_none())
+        );
 
         // Password resets are single-use; concurrent consumers cannot both win.
         let reset = store
@@ -2708,21 +4415,30 @@ mod suite {
                 .find_password_reset_token(&reset, 3600)
                 .await
                 .expect("find password reset token"),
-            Some(owner.username.clone())
+            Some(owner.username.clone()),
+            "equality assertion failed: {} vs {}",
+            stringify!(store.find_password_reset_token(&reset, 3600).await),
+            stringify!(Some(owner.username.clone()))
         );
         assert_eq!(
             store
                 .consume_password_reset_token(&reset, 3600)
                 .await
                 .expect("consume password reset token"),
-            Some(owner.username.clone())
+            Some(owner.username.clone()),
+            "equality assertion failed: {} vs {}",
+            stringify!(store.consume_password_reset_token(&reset, 3600).await),
+            stringify!(Some(owner.username.clone()))
         );
         assert_eq!(
             store
                 .consume_password_reset_token(&reset, 3600)
                 .await
                 .expect("consume password reset token twice"),
-            None
+            None,
+            "equality assertion failed: {} vs {}",
+            stringify!(store.consume_password_reset_token(&reset, 3600).await),
+            stringify!(None)
         );
 
         let concurrent = store
@@ -2741,8 +4457,7 @@ mod suite {
         .await;
         let winners = results
             .into_iter()
-            .map(|result| result.expect("concurrent reset consumer"))
-            .filter(Option::is_some)
+            .filter_map(|result| result.expect("concurrent reset consumer"))
             .count();
         assert_eq!(winners, 1, "exactly one reset consumer must win");
 
@@ -2751,26 +4466,42 @@ mod suite {
             .delete_oauth_application(app.id)
             .await
             .expect("delete oauth application");
-        assert!(store
-            .find_oauth_application(app.id)
-            .await
-            .expect("find deleted application")
-            .is_none());
-        assert!(store
-            .find_oauth_access_grant(&grant.token)
-            .await
-            .expect("deleted application grant")
-            .is_none());
-        assert!(store
-            .find_oauth_access_token(&token.token)
-            .await
-            .expect("deleted application token")
-            .is_none());
-        assert!(store
-            .find_oauth_access_token(&second.token)
-            .await
-            .expect("deleted application second token")
-            .is_none());
+        assert!(
+            store
+                .find_oauth_application(app.id)
+                .await
+                .expect("find deleted application")
+                .is_none(),
+            "assertion failed: {}",
+            stringify!(store.find_oauth_application(app.id).await.is_none())
+        );
+        assert!(
+            store
+                .find_oauth_access_grant(&grant.token)
+                .await
+                .expect("deleted application grant")
+                .is_none(),
+            "assertion failed: {}",
+            stringify!(store.find_oauth_access_grant(&grant.token).await.is_none())
+        );
+        assert!(
+            store
+                .find_oauth_access_token(&token.token)
+                .await
+                .expect("deleted application token")
+                .is_none(),
+            "assertion failed: {}",
+            stringify!(store.find_oauth_access_token(&token.token).await.is_none())
+        );
+        assert!(
+            store
+                .find_oauth_access_token(&second.token)
+                .await
+                .expect("deleted application second token")
+                .is_none(),
+            "assertion failed: {}",
+            stringify!(store.find_oauth_access_token(&second.token).await.is_none())
+        );
 
         store
             .delete_user(&owner.username)
@@ -2779,7 +4510,7 @@ mod suite {
         Vec::new()
     }
 
-    pub async fn kv_secrets(store: &Arc<dyn MetadataStore>) -> Vec<String> {
+    pub(crate) async fn kv_secrets(store: &Arc<dyn MetadataStore>) -> Vec<String> {
         // The maintenance flag is global to the database. Serialize the test
         // inside this binary; separate processes must not run their
         // maintenance assertions against the same database concurrently.
@@ -2787,19 +4518,39 @@ mod suite {
         let _maintenance_lock = MAINTENANCE_LOCK.lock().await;
 
         let key = unique("matrix:kv");
-        assert_eq!(store.get_kv(&key).await.expect("missing kv"), None);
+        assert_eq!(
+            store.get_kv(&key).await.expect("missing kv"),
+            None,
+            "equality assertion failed: {} vs {}",
+            stringify!(store.get_kv(&key).await),
+            stringify!(None)
+        );
         store.set_kv(&key, "one").await.expect("set kv");
         assert_eq!(
             store.get_kv(&key).await.expect("get kv"),
-            Some("one".into())
+            Some("one".into()),
+            "equality assertion failed: {} vs {}",
+            stringify!(store.get_kv(&key).await),
+            stringify!(Some("one".into()))
         );
         store.set_kv(&key, "two").await.expect("overwrite kv");
         assert_eq!(
             store.get_kv(&key).await.expect("get updated kv"),
-            Some("two".into())
+            Some("two".into()),
+            "equality assertion failed: {} vs {}",
+            stringify!(store.get_kv(&key).await),
+            stringify!(Some("two".into()))
         );
-        assert!(store.remove_kv(&key).await.expect("remove kv"));
-        assert!(!store.remove_kv(&key).await.expect("remove missing kv"));
+        assert!(
+            store.remove_kv(&key).await.expect("remove kv"),
+            "assertion failed: {}",
+            stringify!(store.remove_kv(&key).await)
+        );
+        assert!(
+            !store.remove_kv(&key).await.expect("remove missing kv"),
+            "assertion failed: {}",
+            stringify!(!store.remove_kv(&key).await)
+        );
 
         let maintenance_was = store
             .maintenance_enabled()
@@ -2811,7 +4562,7 @@ mod suite {
         let maintenance_store = Arc::clone(store);
         let toggled = tokio::spawn(async move {
             maintenance_store
-                .set_maintenance_enabled(!maintenance_was)
+                .set_maintenance_enabled(MaintenanceMode::from(!maintenance_was))
                 .await
                 .expect("toggle maintenance");
             assert_eq!(
@@ -2819,12 +4570,15 @@ mod suite {
                     .maintenance_enabled()
                     .await
                     .expect("read toggled maintenance"),
-                !maintenance_was
+                !maintenance_was,
+                "equality assertion failed: {} vs {}",
+                stringify!(maintenance_store.maintenance_enabled().await),
+                stringify!(!maintenance_was)
             );
         })
         .await;
         store
-            .set_maintenance_enabled(maintenance_was)
+            .set_maintenance_enabled(MaintenanceMode::from(maintenance_was))
             .await
             .expect("restore maintenance flag");
         match toggled {
@@ -2848,7 +4602,10 @@ mod suite {
                 .get_secret(group, &name)
                 .await
                 .expect("missing secret"),
-            None
+            None,
+            "equality assertion failed: {} vs {}",
+            stringify!(store.get_secret(group, &name).await),
+            stringify!(None)
         );
         store
             .set_secret(group, &name, "s3cr3t")
@@ -2856,7 +4613,10 @@ mod suite {
             .expect("set secret");
         assert_eq!(
             store.get_secret(group, &name).await.expect("get secret"),
-            Some("s3cr3t".into())
+            Some("s3cr3t".into()),
+            "equality assertion failed: {} vs {}",
+            stringify!(store.get_secret(group, &name).await),
+            stringify!(Some("s3cr3t".into()))
         );
         store
             .set_secret(group, &name, "rotated")
@@ -2867,24 +4627,48 @@ mod suite {
                 .get_secret(group, &name)
                 .await
                 .expect("get rotated secret"),
-            Some("rotated".into())
+            Some("rotated".into()),
+            "equality assertion failed: {} vs {}",
+            stringify!(store.get_secret(group, &name).await),
+            stringify!(Some("rotated".into()))
         );
         store
             .remove_secret(group, &name)
             .await
             .expect("remove secret");
-        assert!(matches!(
-            store.remove_secret(group, &name).await,
-            Err(StoreError::NotFound(_))
-        ));
-        assert!(matches!(
-            store.set_secret("bad group", &name, "x").await,
-            Err(StoreError::Invalid(_))
-        ));
-        assert!(matches!(
-            store.set_secret(group, &name, "").await,
-            Err(StoreError::Invalid(_))
-        ));
+        assert!(
+            matches!(
+                store.remove_secret(group, &name).await,
+                Err(StoreError::NotFound(_))
+            ),
+            "assertion failed: {}",
+            stringify!(matches!(
+                store.remove_secret(group, &name).await,
+                Err(StoreError::NotFound(_))
+            ))
+        );
+        assert!(
+            matches!(
+                store.set_secret("bad group", &name, "x").await,
+                Err(StoreError::Invalid(_))
+            ),
+            "assertion failed: {}",
+            stringify!(matches!(
+                store.set_secret("bad group", &name, "x").await,
+                Err(StoreError::Invalid(_))
+            ))
+        );
+        assert!(
+            matches!(
+                store.set_secret(group, &name, "").await,
+                Err(StoreError::Invalid(_))
+            ),
+            "assertion failed: {}",
+            stringify!(matches!(
+                store.set_secret(group, &name, "").await,
+                Err(StoreError::Invalid(_))
+            ))
+        );
 
         let absent = unique("bootstrap");
         assert_eq!(
@@ -2892,21 +4676,30 @@ mod suite {
                 .set_secret_if_absent(group, &absent, "first")
                 .await
                 .expect("first bootstrap"),
-            "first"
+            "first",
+            "equality assertion failed: {} vs {}",
+            stringify!(store.set_secret_if_absent(group, &absent, "first").await),
+            stringify!("first")
         );
         assert_eq!(
             store
                 .set_secret_if_absent(group, &absent, "second")
                 .await
                 .expect("second bootstrap"),
-            "first"
+            "first",
+            "equality assertion failed: {} vs {}",
+            stringify!(store.set_secret_if_absent(group, &absent, "second").await),
+            stringify!("first")
         );
         assert_eq!(
             store
                 .get_secret(group, &absent)
                 .await
                 .expect("bootstrap secret"),
-            Some("first".into())
+            Some("first".into()),
+            "equality assertion failed: {} vs {}",
+            stringify!(store.get_secret(group, &absent).await),
+            stringify!(Some("first".into()))
         );
         let race_name = format!("{absent}-race");
         let results = run_concurrently(8, {
@@ -2933,7 +4726,10 @@ mod suite {
                 .get_secret(group, &race_name)
                 .await
                 .expect("raced bootstrap secret"),
-            Some(values[0].clone())
+            Some(values[0].clone()),
+            "equality assertion failed: {} vs {}",
+            stringify!(store.get_secret(group, &race_name).await),
+            stringify!(Some(values[0].clone()))
         );
         store
             .remove_secret(group, &race_name)
@@ -2946,7 +4742,7 @@ mod suite {
         Vec::new()
     }
 
-    pub async fn bulk_lookups(store: &Arc<dyn MetadataStore>) -> Vec<String> {
+    pub(crate) async fn bulk_lookups(store: &Arc<dyn MetadataStore>) -> Vec<String> {
         let fixture = fixture(store.as_ref()).await;
         let org = &fixture.org;
         let creator = &fixture.creator_authz_id;
@@ -2979,19 +4775,39 @@ mod suite {
                 .list_node_names(&org.id)
                 .await
                 .expect("list node names"),
-            node_names
+            node_names,
+            "equality assertion failed: {} vs {}",
+            stringify!(store.list_node_names(&org.id).await),
+            stringify!(node_names)
         );
         let nodes = store
             .find_nodes_by_ids(&org.id, &node_ids)
             .await
             .expect("find nodes by id");
-        assert_eq!(nodes.len(), 1);
-        assert_eq!(nodes[0].name, node_names[0]);
-        assert!(store
-            .find_nodes_by_ids(&org.id, &[])
-            .await
-            .expect("empty node id lookup")
-            .is_empty());
+        assert_eq!(
+            nodes.len(),
+            1,
+            "equality assertion failed: {} vs {}",
+            stringify!(nodes.len()),
+            stringify!(1)
+        );
+        assert_eq!(
+            nodes[0].name,
+            node_names[0],
+            "equality assertion failed: {} vs {}",
+            stringify!(nodes[0].name),
+            stringify!(node_names[0])
+        );
+        assert_eq!(
+            store
+                .find_nodes_by_ids(&org.id, &[])
+                .await
+                .expect("empty node id lookup"),
+            Vec::new(),
+            "equality assertion failed: {} vs {}",
+            stringify!(store.find_nodes_by_ids(&org.id, &[]).await),
+            stringify!(Vec::new())
+        );
 
         let role_name = unique("bulk-role");
         let role_body = format!(r#"{{"name":"{role_name}","run_list":[]}}"#);
@@ -3003,13 +4819,29 @@ mod suite {
             .find_roles_by_ids(&org.id, std::slice::from_ref(&role.id))
             .await
             .expect("find roles by id");
-        assert_eq!(roles.len(), 1);
-        assert_eq!(roles[0].name, role_name);
-        assert!(store
-            .list_role_names(&org.id)
-            .await
-            .expect("list role names")
-            .contains(&role_name));
+        assert_eq!(
+            roles.len(),
+            1,
+            "equality assertion failed: {} vs {}",
+            stringify!(roles.len()),
+            stringify!(1)
+        );
+        assert_eq!(
+            roles[0].name,
+            role_name,
+            "equality assertion failed: {} vs {}",
+            stringify!(roles[0].name),
+            stringify!(role_name)
+        );
+        assert!(
+            store
+                .list_role_names(&org.id)
+                .await
+                .expect("list role names")
+                .contains(&role_name),
+            "assertion failed: {}",
+            stringify!(store.list_role_names(&org.id).await.contains(&role_name))
+        );
 
         let environment_name = unique("bulk-env");
         let environment_body = format!(r#"{{"name":"{environment_name}"}}"#);
@@ -3021,13 +4853,32 @@ mod suite {
             .find_environments_by_ids(&org.id, std::slice::from_ref(&environment.id))
             .await
             .expect("find environments by id");
-        assert_eq!(environments.len(), 1);
-        assert_eq!(environments[0].name, environment_name);
-        assert!(store
-            .list_environment_names(&org.id)
-            .await
-            .expect("list environment names")
-            .contains(&environment_name));
+        assert_eq!(
+            environments.len(),
+            1,
+            "equality assertion failed: {} vs {}",
+            stringify!(environments.len()),
+            stringify!(1)
+        );
+        assert_eq!(
+            environments[0].name,
+            environment_name,
+            "equality assertion failed: {} vs {}",
+            stringify!(environments[0].name),
+            stringify!(environment_name)
+        );
+        assert!(
+            store
+                .list_environment_names(&org.id)
+                .await
+                .expect("list environment names")
+                .contains(&environment_name),
+            "assertion failed: {}",
+            stringify!(store
+                .list_environment_names(&org.id)
+                .await
+                .contains(&environment_name))
+        );
 
         let data_bag_name = unique("bulk-bag");
         store
@@ -3043,25 +4894,56 @@ mod suite {
             .find_data_bag_items_by_ids(&org.id, &data_bag_name, std::slice::from_ref(&item.id))
             .await
             .expect("find data bag items by id");
-        assert_eq!(items.len(), 1);
-        assert_eq!(items[0].item_name, item_name);
-        assert!(store
-            .list_data_bag_names(&org.id)
-            .await
-            .expect("list data bag names")
-            .contains(&data_bag_name));
+        assert_eq!(
+            items.len(),
+            1,
+            "equality assertion failed: {} vs {}",
+            stringify!(items.len()),
+            stringify!(1)
+        );
+        assert_eq!(
+            items[0].item_name,
+            item_name,
+            "equality assertion failed: {} vs {}",
+            stringify!(items[0].item_name),
+            stringify!(item_name)
+        );
+        assert!(
+            store
+                .list_data_bag_names(&org.id)
+                .await
+                .expect("list data bag names")
+                .contains(&data_bag_name),
+            "assertion failed: {}",
+            stringify!(store
+                .list_data_bag_names(&org.id)
+                .await
+                .contains(&data_bag_name))
+        );
 
         let client_name = unique("bulk-client");
         let client = store
-            .create_client(&org.id, &client_name, false, false)
+            .create_client(&org.id, &client_name, Validator::No, Admin::No)
             .await
             .expect("create client for bulk lookup");
         let clients = store
             .find_clients_by_ids(&org.id, std::slice::from_ref(&client.id))
             .await
             .expect("find clients by id");
-        assert_eq!(clients.len(), 1);
-        assert_eq!(clients[0].name, client_name);
+        assert_eq!(
+            clients.len(),
+            1,
+            "equality assertion failed: {} vs {}",
+            stringify!(clients.len()),
+            stringify!(1)
+        );
+        assert_eq!(
+            clients[0].name,
+            client_name,
+            "equality assertion failed: {} vs {}",
+            stringify!(clients[0].name),
+            stringify!(client_name)
+        );
 
         let policy_name = unique("bulk-policy");
         let policy_body =
@@ -3070,11 +4952,18 @@ mod suite {
             .create_policy_revision(&org.id, &policy_name, "1.0.0", &policy_body, creator)
             .await
             .expect("create policy for bulk lookup");
-        assert!(store
-            .list_policy_revision_refs(&org.id)
-            .await
-            .expect("list policy revision refs")
-            .contains(&(policy.name.clone(), policy.revision_id.clone())));
+        assert!(
+            store
+                .list_policy_revision_refs(&org.id)
+                .await
+                .expect("list policy revision refs")
+                .contains(&(policy.name.clone(), policy.revision_id.clone())),
+            "assertion failed: {}",
+            stringify!(store
+                .list_policy_revision_refs(&org.id)
+                .await
+                .contains(&(policy.name.clone(), policy.revision_id.clone())))
+        );
 
         let checksums = vec![checksum(), checksum()];
         let (sandbox_id, _) = store
@@ -3093,19 +4982,34 @@ mod suite {
                 )
                 .await
                 .expect("existing checksums"),
-            vec![checksums[0].clone()]
+            vec![checksums[0].clone()],
+            "equality assertion failed: {} vs {}",
+            stringify!(
+                store
+                    .existing_checksums(
+                        &org.id,
+                        &[checksums[0].clone(), "missing-checksum".to_string()]
+                    )
+                    .await
+            ),
+            stringify!(vec![checksums[0].clone()])
         );
-        assert!(store
-            .existing_checksums(&org.id, &[])
-            .await
-            .expect("empty checksum lookup")
-            .is_empty());
+        assert_eq!(
+            store
+                .existing_checksums(&org.id, &[])
+                .await
+                .expect("empty checksum lookup"),
+            Vec::<std::string::String>::new(),
+            "equality assertion failed: {} vs {}",
+            stringify!(store.existing_checksums(&org.id, &[]).await),
+            stringify!(Vec::new())
+        );
 
         cleanup_org(store.as_ref(), &org.id).await;
         Vec::new()
     }
 
-    pub async fn reports(store: &Arc<dyn MetadataStore>) -> Vec<String> {
+    pub(crate) async fn reports(store: &Arc<dyn MetadataStore>) -> Vec<String> {
         let fixture = fixture(store.as_ref()).await;
         let org_id = &fixture.org.id;
 
@@ -3127,11 +5031,26 @@ mod suite {
             )
             .await
             .expect("store report");
-        assert_eq!(stored.node_name, "web1");
-        assert_eq!(stored.start_time, "2026-10-27T10:00:00.000Z");
+        assert_eq!(
+            stored.node_name,
+            "web1",
+            "equality assertion failed: {} vs {}",
+            stringify!(stored.node_name),
+            stringify!("web1")
+        );
+        assert_eq!(
+            stored.start_time,
+            "2026-10-27T10:00:00.000Z",
+            "equality assertion failed: {} vs {}",
+            stringify!(stored.start_time),
+            stringify!("2026-10-27T10:00:00.000Z")
+        );
         assert_eq!(
             stored.report,
-            r#"{"message_type":"run_converge","run_id":"run-1"}"#
+            r#"{"message_type":"run_converge","run_id":"run-1"}"#,
+            "equality assertion failed: {} vs {}",
+            stringify!(stored.report),
+            stringify!(r#"{"message_type":"run_converge","run_id":"run-1"}"#)
         );
 
         let retry = store
@@ -3152,8 +5071,20 @@ mod suite {
             )
             .await
             .expect("retry report");
-        assert_eq!(retry.id, stored.id);
-        assert_eq!(retry.status, "failure");
+        assert_eq!(
+            retry.id,
+            stored.id,
+            "equality assertion failed: {} vs {}",
+            stringify!(retry.id),
+            stringify!(stored.id)
+        );
+        assert_eq!(
+            retry.status,
+            "failure",
+            "equality assertion failed: {} vs {}",
+            stringify!(retry.status),
+            stringify!("failure")
+        );
 
         let failures = store
             .list_node_runs(
@@ -3168,8 +5099,20 @@ mod suite {
             )
             .await
             .expect("list failures");
-        assert_eq!(failures.len(), 1);
-        assert_eq!(failures[0].run_id, "run-1");
+        assert_eq!(
+            failures.len(),
+            1,
+            "equality assertion failed: {} vs {}",
+            stringify!(failures.len()),
+            stringify!(1)
+        );
+        assert_eq!(
+            failures[0].run_id,
+            "run-1",
+            "equality assertion failed: {} vs {}",
+            stringify!(failures[0].run_id),
+            stringify!("run-1")
+        );
 
         let since = store
             .list_node_runs(
@@ -3184,7 +5127,13 @@ mod suite {
             )
             .await
             .expect("list since");
-        assert_eq!(since.len(), 1);
+        assert_eq!(
+            since.len(),
+            1,
+            "equality assertion failed: {} vs {}",
+            stringify!(since.len()),
+            stringify!(1)
+        );
 
         assert_eq!(
             store
@@ -3192,7 +5141,13 @@ mod suite {
                 .await
                 .expect("find report")
                 .map(|run| run.id),
-            Some(stored.id.clone())
+            Some(stored.id.clone()),
+            "equality assertion failed: {} vs {}",
+            stringify!(store
+                .find_node_run(org_id, "web1", "run-1")
+                .await
+                .map(|run| run.id)),
+            stringify!(Some(stored.id.clone()))
         );
         assert_eq!(
             store
@@ -3200,7 +5155,13 @@ mod suite {
                 .await
                 .expect("latest report")
                 .map(|run| run.run_id),
-            Some("run-1".to_string())
+            Some("run-1".to_string()),
+            "equality assertion failed: {} vs {}",
+            stringify!(store
+                .latest_node_run(org_id, "web1")
+                .await
+                .map(|run| run.run_id)),
+            stringify!(Some("run-1".to_string()))
         );
 
         for (run_id, start) in [
@@ -3243,7 +5204,13 @@ mod suite {
             kept.iter()
                 .map(|run| run.run_id.as_str())
                 .collect::<Vec<_>>(),
-            vec!["run-3", "run-2"]
+            vec!["run-3", "run-2"],
+            "equality assertion failed: {} vs {}",
+            stringify!(kept
+                .iter()
+                .map(|run| run.run_id.as_str())
+                .collect::<Vec<_>>()),
+            stringify!(vec!["run-3", "run-2"])
         );
 
         let without_start = store
@@ -3264,9 +5231,23 @@ mod suite {
             )
             .await
             .expect("store report without start time");
-        assert!(chrono::DateTime::parse_from_rfc3339(&without_start.start_time).is_ok());
-        assert!(without_start.start_time.ends_with('Z'));
-        assert_eq!(without_start.start_time.len(), 24);
+        assert!(
+            chrono::DateTime::parse_from_rfc3339(&without_start.start_time).is_ok(),
+            "assertion failed: {}",
+            stringify!(chrono::DateTime::parse_from_rfc3339(&without_start.start_time).is_ok())
+        );
+        assert!(
+            without_start.start_time.ends_with('Z'),
+            "assertion failed: {}",
+            stringify!(without_start.start_time.ends_with('Z'))
+        );
+        assert_eq!(
+            without_start.start_time.len(),
+            24,
+            "equality assertion failed: {} vs {}",
+            stringify!(without_start.start_time.len()),
+            stringify!(24)
+        );
 
         store
             .store_node_run(
@@ -3319,33 +5300,55 @@ mod suite {
                 },
             )
             .await;
-        assert!(matches!(invalid_since, Err(StoreError::Invalid(_))));
+        assert!(
+            matches!(invalid_since, Err(StoreError::Invalid(_))),
+            "assertion failed: {}",
+            stringify!(matches!(invalid_since, Err(StoreError::Invalid(_))))
+        );
 
         let other = store
             .create_org(&unique("reports-other"), "Other")
             .await
             .expect("create other org");
-        assert!(store
-            .list_node_runs(
-                &other.id,
-                &NodeRunFilter {
-                    node_name: None,
-                    status: None,
-                    since: None,
-                    failures_only: false,
-                    limit: 10,
-                },
-            )
-            .await
-            .expect("list other org")
-            .is_empty());
+        assert_eq!(
+            store
+                .list_node_runs(
+                    &other.id,
+                    &NodeRunFilter {
+                        node_name: None,
+                        status: None,
+                        since: None,
+                        failures_only: false,
+                        limit: 10,
+                    },
+                )
+                .await
+                .expect("list other org"),
+            Vec::new(),
+            "equality assertion failed: {} vs {}",
+            stringify!(
+                store
+                    .list_node_runs(
+                        &other.id,
+                        &NodeRunFilter {
+                            node_name: None,
+                            status: None,
+                            since: None,
+                            failures_only: false,
+                            limit: 10,
+                        },
+                    )
+                    .await
+            ),
+            stringify!(Vec::new())
+        );
 
         cleanup_org(store.as_ref(), &fixture.org.id).await;
         cleanup_org(store.as_ref(), &other.id).await;
         Vec::new()
     }
 
-    pub async fn checksums(store: &Arc<dyn MetadataStore>) -> Vec<String> {
+    pub(crate) async fn checksums(store: &Arc<dyn MetadataStore>) -> Vec<String> {
         let fixture = fixture(store.as_ref()).await;
         let org = &fixture.org;
         let checksums = vec![checksum(), checksum()];
@@ -3366,25 +5369,35 @@ mod suite {
             .await
             .expect("existing checksums");
         found.sort();
-        assert_eq!(found, expected);
+        assert_eq!(
+            found,
+            expected,
+            "equality assertion failed: {} vs {}",
+            stringify!(found),
+            stringify!(expected)
+        );
 
         let other = store
             .create_org(&unique("matrix-other-org"), "Other Organization")
             .await
             .expect("create other org");
-        assert!(!store
-            .checksum_exists(&other.id, &checksums[0])
-            .await
-            .expect("checksum isolation"));
+        assert!(
+            !store
+                .checksum_exists(&other.id, &checksums[0])
+                .await
+                .expect("checksum isolation"),
+            "assertion failed: {}",
+            stringify!(!store.checksum_exists(&other.id, &checksums[0]).await)
+        );
 
         cleanup_org(store.as_ref(), &org.id).await;
         cleanup_org(store.as_ref(), &other.id).await;
         Vec::new()
     }
 
-    pub async fn quota_nodes(store: &Arc<dyn MetadataStore>) -> Vec<String> {
+    pub(crate) async fn quota_nodes(store: &Arc<dyn MetadataStore>) -> Vec<String> {
         let metrics = Arc::new(Metrics::new());
-        store.set_metrics(metrics.clone());
+        store.set_metrics(Arc::clone(&metrics));
         let fixture = fixture(store.as_ref()).await;
         let org = &fixture.org;
         let creator = fixture.creator_authz_id.as_str();
@@ -3427,18 +5440,40 @@ mod suite {
             )
             .await
             .expect_err("second node over the limit");
-        assert_eq!(error.to_string(), "node limit of 1 reached");
-        assert!(matches!(
-            error,
-            StoreError::Quota {
-                kind: QuotaKind::Node,
-                limit: 1
-            }
-        ));
+        assert_eq!(
+            error.to_string(),
+            "node limit of 1 reached",
+            "equality assertion failed: {} vs {}",
+            stringify!(error.to_string()),
+            stringify!("node limit of 1 reached")
+        );
+        assert!(
+            matches!(
+                error,
+                StoreError::Quota {
+                    kind: QuotaKind::Node,
+                    limit: 1
+                }
+            ),
+            "assertion failed: {}",
+            stringify!(matches!(
+                error,
+                StoreError::Quota {
+                    kind: QuotaKind::Node,
+                    limit: 1
+                }
+            ))
+        );
         let series = metrics.limit_series();
-        assert!(series.iter().any(|series| {
-            series.scope == "quota:node" && series.outcome == "rejected" && series.org == org.id
-        }));
+        assert!(
+            series.iter().any(|series| {
+                series.scope == "quota:node" && series.outcome == "rejected" && series.org == org.id
+            }),
+            "assertion failed: {}",
+            stringify!(series.iter().any(|series| {
+                series.scope == "quota:node" && series.outcome == "rejected" && series.org == org.id
+            }))
+        );
 
         // Re-upload of the existing row at the ceiling stays a 409.
         let conflict = store
@@ -3501,7 +5536,7 @@ mod suite {
         Vec::new()
     }
 
-    pub async fn quota_nodes_concurrent(store: &Arc<dyn MetadataStore>) -> Vec<String> {
+    pub(crate) async fn quota_nodes_concurrent(store: &Arc<dyn MetadataStore>) -> Vec<String> {
         let fixture = fixture(store.as_ref()).await;
         let org = &fixture.org;
         let mut policy = QuotaPolicy::default();
@@ -3547,13 +5582,19 @@ mod suite {
         assert_eq!(results.iter().filter(|ok| **ok).count(), 2, "{results:?}");
         // `count_nodes` is global; parallel matrix tests share a PostgreSQL
         // database, so count this organization's nodes instead.
-        assert_eq!(store.list_nodes(&org.id).await.expect("list").len(), 2);
+        assert_eq!(
+            store.list_nodes(&org.id).await.expect("list").len(),
+            2,
+            "equality assertion failed: {} vs {}",
+            stringify!(store.list_nodes(&org.id).await.len()),
+            stringify!(2)
+        );
 
         cleanup_org(store.as_ref(), &org.id).await;
         Vec::new()
     }
 
-    pub async fn quota_cookbooks(store: &Arc<dyn MetadataStore>) -> Vec<String> {
+    pub(crate) async fn quota_cookbooks(store: &Arc<dyn MetadataStore>) -> Vec<String> {
         let fixture = fixture(store.as_ref()).await;
         let org = &fixture.org;
         let creator = fixture.creator_authz_id.as_str();
@@ -3577,7 +5618,7 @@ mod suite {
                 "1.0.0",
                 &manifest,
                 &[],
-                false,
+                Frozen::No,
                 creator,
             )
             .await
@@ -3590,12 +5631,18 @@ mod suite {
                 "2.0.0",
                 &format!(r#"{{"name":"{cookbook_name}","version":"2.0.0"}}"#),
                 &[],
-                false,
+                Frozen::No,
                 creator,
             )
             .await
             .expect_err("second cookbook version over the limit");
-        assert_eq!(error.to_string(), "cookbook version limit of 1 reached");
+        assert_eq!(
+            error.to_string(),
+            "cookbook version limit of 1 reached",
+            "equality assertion failed: {} vs {}",
+            stringify!(error.to_string()),
+            stringify!("cookbook version limit of 1 reached")
+        );
 
         // Re-upload of the existing version at the ceiling stays a conflict.
         let conflict = store
@@ -3605,7 +5652,7 @@ mod suite {
                 "1.0.0",
                 &manifest,
                 &[],
-                false,
+                Frozen::No,
                 creator,
             )
             .await
@@ -3626,7 +5673,10 @@ mod suite {
             .expect_err("artifact version over the limit");
         assert_eq!(
             artifact_error.to_string(),
-            "cookbook version limit of 1 reached"
+            "cookbook version limit of 1 reached",
+            "equality assertion failed: {} vs {}",
+            stringify!(artifact_error.to_string()),
+            stringify!("cookbook version limit of 1 reached")
         );
 
         store
@@ -3660,7 +5710,10 @@ mod suite {
             .expect_err("second artifact over the limit");
         assert_eq!(
             other_artifact.to_string(),
-            "cookbook version limit of 1 reached"
+            "cookbook version limit of 1 reached",
+            "equality assertion failed: {} vs {}",
+            stringify!(other_artifact.to_string()),
+            stringify!("cookbook version limit of 1 reached")
         );
         let artifact_conflict = store
             .create_cookbook_artifact_version(
@@ -3689,7 +5742,7 @@ mod suite {
                 "2.0.0",
                 &format!(r#"{{"name":"{cookbook_name}","version":"2.0.0"}}"#),
                 &[],
-                false,
+                Frozen::No,
                 creator,
             )
             .await
@@ -3704,7 +5757,7 @@ mod suite {
                     "3.0.0",
                     &format!(r#"{{"name":"{cookbook_name}","version":"3.0.0"}}"#),
                     &[],
-                    false,
+                    Frozen::No,
                     &other_fixture.creator_authz_id,
                 )
                 .await
@@ -3717,7 +5770,7 @@ mod suite {
         Vec::new()
     }
 
-    pub async fn quota_environments(store: &Arc<dyn MetadataStore>) -> Vec<String> {
+    pub(crate) async fn quota_environments(store: &Arc<dyn MetadataStore>) -> Vec<String> {
         let fixture = fixture(store.as_ref()).await;
         let org = &fixture.org;
         let creator = fixture.creator_authz_id.as_str();
@@ -3741,7 +5794,13 @@ mod suite {
             .create_environment(&org.id, "third", r#"{"name":"third"}"#, creator)
             .await
             .expect_err("third environment over the limit");
-        assert_eq!(error.to_string(), "environment limit of 2 reached");
+        assert_eq!(
+            error.to_string(),
+            "environment limit of 2 reached",
+            "equality assertion failed: {} vs {}",
+            stringify!(error.to_string()),
+            stringify!("environment limit of 2 reached")
+        );
 
         // `_default` is exempt, so it still fits at the ceiling.
         store
@@ -3786,7 +5845,13 @@ mod suite {
                 )
                 .await
                 .expect_err("second custom environment over the limit");
-            assert_eq!(error.to_string(), "environment limit of 1 reached");
+            assert_eq!(
+                error.to_string(),
+                "environment limit of 1 reached",
+                "equality assertion failed: {} vs {}",
+                stringify!(error.to_string()),
+                stringify!("environment limit of 1 reached")
+            );
             other_fixture
         };
 
@@ -3818,7 +5883,13 @@ mod suite {
                 )
                 .await
                 .expect_err("custom environment over a ceiling of zero");
-            assert_eq!(error.to_string(), "environment limit of 0 reached");
+            assert_eq!(
+                error.to_string(),
+                "environment limit of 0 reached",
+                "equality assertion failed: {} vs {}",
+                stringify!(error.to_string()),
+                stringify!("environment limit of 0 reached")
+            );
             other_fixture
         };
 
@@ -3828,7 +5899,7 @@ mod suite {
         Vec::new()
     }
 
-    pub async fn quota_roles(store: &Arc<dyn MetadataStore>) -> Vec<String> {
+    pub(crate) async fn quota_roles(store: &Arc<dyn MetadataStore>) -> Vec<String> {
         let fixture = fixture(store.as_ref()).await;
         let org = &fixture.org;
         let creator = fixture.creator_authz_id.as_str();
@@ -3850,7 +5921,13 @@ mod suite {
             .create_role(&org.id, "second", r#"{"name":"second"}"#, creator)
             .await
             .expect_err("second role over the limit");
-        assert_eq!(error.to_string(), "role limit of 1 reached");
+        assert_eq!(
+            error.to_string(),
+            "role limit of 1 reached",
+            "equality assertion failed: {} vs {}",
+            stringify!(error.to_string()),
+            stringify!("role limit of 1 reached")
+        );
 
         let conflict = store
             .create_role(&org.id, "first", r#"{"name":"first"}"#, creator)
@@ -3886,7 +5963,7 @@ mod suite {
         Vec::new()
     }
 
-    pub async fn quota_policies(store: &Arc<dyn MetadataStore>) -> Vec<String> {
+    pub(crate) async fn quota_policies(store: &Arc<dyn MetadataStore>) -> Vec<String> {
         let fixture = fixture(store.as_ref()).await;
         let org = &fixture.org;
         let creator = fixture.creator_authz_id.as_str();
@@ -3915,7 +5992,13 @@ mod suite {
             .create_policy_revision(&org.id, &policy_name, "2.0.0", &second_body, creator)
             .await
             .expect_err("second policy revision over the limit");
-        assert_eq!(error.to_string(), "policy revision limit of 1 reached");
+        assert_eq!(
+            error.to_string(),
+            "policy revision limit of 1 reached",
+            "equality assertion failed: {} vs {}",
+            stringify!(error.to_string()),
+            stringify!("policy revision limit of 1 reached")
+        );
 
         store
             .create_policy_group(&org.id, &group_name, &group_body, creator)
@@ -3947,7 +6030,13 @@ mod suite {
             )
             .await
             .expect_err("association creating a revision over the limit");
-        assert_eq!(error.to_string(), "policy revision limit of 1 reached");
+        assert_eq!(
+            error.to_string(),
+            "policy revision limit of 1 reached",
+            "equality assertion failed: {} vs {}",
+            stringify!(error.to_string()),
+            stringify!("policy revision limit of 1 reached")
+        );
 
         store
             .delete_policy_revision(&org.id, &policy_name, "1.0.0")

@@ -1,4 +1,7 @@
-use microwave_store::{NewNode, Permission, SqliteStore};
+//! ACL storage and permission checks, including inheritance and legacy
+//! containers whose ACLs predate it.
+
+use microwave_store::{Admin, NewNode, Permission, SqliteStore, Validator};
 
 fn user(store: &SqliteStore, name: &str) -> String {
     store
@@ -8,16 +11,16 @@ fn user(store: &SqliteStore, name: &str) -> String {
             "bcrypt",
             "h",
             "s",
-            false,
+            Admin::No,
         )
-        .unwrap()
+        .expect("create test user")
         .authz_id
 }
 
 fn container(store: &SqliteStore, org_id: &str, name: &str) -> String {
     store
         .create_container_for_org(org_id, name)
-        .unwrap()
+        .expect("create test container")
         .authz_id
 }
 
@@ -28,7 +31,7 @@ fn wipe_acl(store: &SqliteStore, target: &str) {
     for permission in Permission::ALL {
         store
             .set_acl_for_permission(target, permission, &[], &[])
-            .unwrap();
+            .expect("wipe the ACL for one permission");
     }
 }
 
@@ -69,14 +72,26 @@ fn get_acl_lists_names_for_every_permission() {
         .find(|(permission, _, _)| *permission == Permission::Create)
         .unwrap();
     assert_eq!(create.1, vec!["bob".to_string()]);
-    assert!(create.2.is_empty());
+    assert_eq!(
+        create.2,
+        Vec::<std::string::String>::new(),
+        "create ACE must not grant groups directly"
+    );
 
     let update = acl
         .iter()
         .find(|(permission, _, _)| *permission == Permission::Update)
         .unwrap();
-    assert!(update.1.is_empty());
-    assert!(update.2.is_empty());
+    assert_eq!(
+        update.1,
+        Vec::<std::string::String>::new(),
+        "update ACE must not name users"
+    );
+    assert_eq!(
+        update.2,
+        Vec::<std::string::String>::new(),
+        "update ACE must not grant groups"
+    );
 }
 
 #[test]
@@ -88,7 +103,9 @@ fn granular_acl_separates_users_and_clients() {
         .unwrap()
         .authz_id;
     let alice = user(&store, "alice");
-    let robot = store.create_client(&org.id, "robot", false, false).unwrap();
+    let robot = store
+        .create_client(&org.id, "robot", Validator::No, Admin::No)
+        .unwrap();
     let admins = store
         .create_group_for_org(&org.id, "admins")
         .unwrap()
@@ -112,13 +129,21 @@ fn granular_acl_separates_users_and_clients() {
         .find(|entry| entry.permission == Permission::Read)
         .unwrap();
     assert_eq!(read.users, vec!["alice".to_string()]);
-    assert!(read.clients.is_empty());
+    assert_eq!(
+        read.clients,
+        Vec::<std::string::String>::new(),
+        "read ACE must not name clients"
+    );
 
     let update = acl
         .iter()
         .find(|entry| entry.permission == Permission::Update)
         .unwrap();
-    assert!(update.users.is_empty());
+    assert_eq!(
+        update.users,
+        Vec::<std::string::String>::new(),
+        "update ACE must not name users"
+    );
     assert_eq!(update.clients, vec!["robot".to_string()]);
     assert_eq!(update.groups, vec!["admins".to_string()]);
 }
@@ -157,7 +182,11 @@ fn set_acl_for_permission_replaces_only_that_permission() {
         .find(|(permission, _, _)| *permission == Permission::Read)
         .unwrap();
     assert_eq!(read.1, vec!["bob".to_string()]);
-    assert!(read.2.is_empty());
+    assert_eq!(
+        read.2,
+        Vec::<std::string::String>::new(),
+        "read ACE must not grant groups"
+    );
 
     let update = acl
         .iter()
@@ -247,12 +276,14 @@ fn global_user_acl_only_accepts_users() {
     let store = SqliteStore::open_in_memory().unwrap();
     let org = store.create_org("acme", "Acme Corp").unwrap();
     let alice = store
-        .create_user("alice", "alice@example.com", "bcrypt", "h", "s", false)
+        .create_user("alice", "alice@example.com", "bcrypt", "h", "s", Admin::No)
         .unwrap();
     store
-        .create_user("bob", "bob@example.com", "bcrypt", "h", "s", false)
+        .create_user("bob", "bob@example.com", "bcrypt", "h", "s", Admin::No)
         .unwrap();
-    store.create_client(&org.id, "robot", false, false).unwrap();
+    store
+        .create_client(&org.id, "robot", Validator::No, Admin::No)
+        .unwrap();
 
     store
         .set_acl_for_permission(&alice.authz_id, Permission::Read, &["bob".to_string()], &[])
@@ -290,7 +321,7 @@ fn backfill_survives_a_second_store_writing_at_the_same_time() {
     container(&first, &org.id, "clients");
     for index in 0..50 {
         let client = first
-            .create_client(&org.id, &format!("web{index}"), false, false)
+            .create_client(&org.id, &format!("web{index}"), Validator::No, Admin::No)
             .unwrap();
         wipe_acl(&first, &client.authz_id);
     }
@@ -319,7 +350,7 @@ fn backfill_grants_container_aces_and_self_service_to_legacy_clients() {
         )
         .unwrap();
     let client = store
-        .create_client_with_acl(&org.id, "web1", false, false, Some(&alice))
+        .create_client_with_acl(&org.id, "web1", Validator::No, Admin::No, Some(&alice))
         .unwrap();
     wipe_acl(&store, &client.authz_id);
 
@@ -352,7 +383,7 @@ fn backfill_leaves_validator_clients_without_self_service() {
         )
         .unwrap();
     let validator = store
-        .create_client_with_acl(&org.id, "validator", true, false, None)
+        .create_client_with_acl(&org.id, "validator", Validator::Yes, Admin::No, None)
         .unwrap();
     wipe_acl(&store, &validator.authz_id);
 
@@ -367,7 +398,11 @@ fn backfill_leaves_validator_clients_without_self_service() {
         .iter()
         .find(|(permission, _, _)| *permission == Permission::Update)
         .unwrap();
-    assert!(update.1.is_empty());
+    assert_eq!(
+        update.1,
+        Vec::<std::string::String>::new(),
+        "update ACE must not name users"
+    );
     assert_eq!(update.2, vec!["admins".to_string()]);
 }
 
@@ -455,7 +490,7 @@ fn backfill_skips_targets_without_a_container() {
     let org = store.create_org("acme", "Acme Corp").unwrap();
     let _ = container(&store, &org.id, "clients");
     let client = store
-        .create_client_with_acl(&org.id, "web1", false, false, None)
+        .create_client_with_acl(&org.id, "web1", Validator::No, Admin::No, None)
         .unwrap();
     wipe_acl(&store, &client.authz_id);
     // An imported organization can lack the container; the pass must skip the
@@ -485,7 +520,7 @@ fn backfill_recreates_a_missing_authz_entity() {
         )
         .unwrap();
     let client = store
-        .create_client_with_acl(&org.id, "web1", false, false, None)
+        .create_client_with_acl(&org.id, "web1", Validator::No, Admin::No, None)
         .unwrap();
     wipe_acl(&store, &client.authz_id);
     // Deleting the entity cascades its ACL rows away; the client row itself has
@@ -542,7 +577,11 @@ fn backfill_self_grants_legacy_global_groups() {
     // itself, and it is a group, so the ACE is a group ACE.
     let acl = store.get_acl(&group.authz_id).unwrap();
     for (_, actors, groups) in &acl {
-        assert!(actors.is_empty());
+        assert_eq!(
+            actors,
+            &Vec::<std::string::String>::new(),
+            "group ACE must not name actors"
+        );
         assert_eq!(groups, &vec!["::read_access".to_string()]);
     }
 }
@@ -591,7 +630,7 @@ fn backfill_tolerates_an_ace_the_self_grant_repeats() {
     let org = store.create_org("acme", "Acme Corp").unwrap();
     let client_container = container(&store, &org.id, "clients");
     let client = store
-        .create_client_with_acl(&org.id, "web1", false, false, None)
+        .create_client_with_acl(&org.id, "web1", Validator::No, Admin::No, None)
         .unwrap();
     wipe_acl(&store, &client.authz_id);
     // The container already names the client: the copy inserts that ACE and

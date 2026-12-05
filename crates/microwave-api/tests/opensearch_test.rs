@@ -1,3 +1,6 @@
+//! The search route uses the configured `OpenSearch` backend and `/status`
+//! reports which backend is selected.
+
 mod support;
 
 use axum::http::StatusCode;

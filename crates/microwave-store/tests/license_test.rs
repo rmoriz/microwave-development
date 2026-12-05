@@ -1,3 +1,5 @@
+//! Node counting across organizations, which the license check reads.
+
 use microwave_store::{NewNode, SqliteStore};
 
 #[test]

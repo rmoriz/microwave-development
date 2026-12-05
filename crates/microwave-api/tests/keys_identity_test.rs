@@ -1,7 +1,12 @@
+//! A user key and a same-named client key are separate identities and must not
+//! shadow each other.
+
 mod support;
 
 use axum::http::StatusCode;
 use microwave_crypto::SignVersion;
+use microwave_store::Admin;
+use microwave_store::Validator;
 use serde_json::Value;
 use tower::ServiceExt;
 
@@ -35,7 +40,7 @@ async fn a_user_cannot_manage_a_same_named_client_key() {
     support::associate(&state, &org, &user);
     state
         .sqlite()
-        .create_client(&org.id, "shared", false, false)
+        .create_client(&org.id, "shared", Validator::No, Admin::No)
         .unwrap();
 
     let app = support::app(state);

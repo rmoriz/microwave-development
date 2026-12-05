@@ -1,3 +1,4 @@
+//! `Bookshelf` object storage: checksum lookups, uploads and downloads.
 use crate::error::object_store_failure;
 use crate::{ApiError, AppState};
 use axum::body::Bytes;
@@ -12,6 +13,7 @@ use microwave_objectstore::{
     unix_timestamp, ObjectMetadata, ObjectStoreError, DEFAULT_PRESIGN_EXPIRY_SECONDS,
 };
 use serde::Deserialize;
+use std::sync::Arc;
 use std::time::SystemTime;
 
 /// Upload cap matching the upstream nginx `client_max_body_size 250m`.
@@ -75,6 +77,7 @@ pub(crate) fn authorized(
     }
 }
 
+/// Build the bookshelf routes with the upstream upload cap.
 pub fn routes(state: AppState) -> Router<AppState> {
     routes_with_limit(MAX_UPLOAD_BYTES, state)
 }
@@ -149,7 +152,7 @@ async fn download(
         }
     };
     let headers = object_headers(&checksum, metadata);
-    let total = data.len() as u64;
+    let total = u64::try_from(data.len()).expect("a usize fits into a u64");
 
     if let Some(range) = request_headers.get(header::RANGE) {
         let parsed = range
@@ -157,7 +160,7 @@ async fn download(
             .ok()
             .and_then(|value| parse_range(value, total).ok());
         return Ok(match parsed {
-            Some((start, end)) => partial_content(headers, data, total, start, end),
+            Some((start, end)) => partial_content(headers, &data, total, start, end),
             None => range_not_satisfiable(total),
         });
     }
@@ -198,7 +201,7 @@ async fn head(
             .map_err(|_| ApiError::internal())?
         {
             Ok(data) => ObjectMetadata {
-                len: data.len() as u64,
+                len: u64::try_from(data.len()).expect("a usize fits into a u64"),
                 modified: metadata.modified,
             },
             Err(ObjectStoreError::NotFound) => return Ok(StatusCode::NOT_FOUND.into_response()),
@@ -223,7 +226,7 @@ async fn upload(
         return Ok(StatusCode::NOT_ACCEPTABLE.into_response());
     }
     let written = {
-        let store = state.object_store.clone();
+        let store = Arc::clone(&state.object_store);
         let organization = organization.clone();
         let checksum = checksum.clone();
         tokio::task::spawn_blocking(move || store.put(&organization, &checksum, &body))
@@ -250,7 +253,7 @@ async fn delete_object(
 ) -> Result<Response, ApiError> {
     authorized(&state, "DELETE", &organization, &checksum, &query)?;
     let removed = {
-        let store = state.object_store.clone();
+        let store = Arc::clone(&state.object_store);
         let organization = organization.clone();
         let checksum = checksum.clone();
         tokio::task::spawn_blocking(move || store.delete(&organization, &checksum))
@@ -349,7 +352,7 @@ fn parse_range(value: &str, len: u64) -> Result<(u64, u64), ()> {
 
 fn partial_content(
     mut headers: HeaderMap,
-    data: Bytes,
+    data: &Bytes,
     total: u64,
     start: u64,
     end: u64,
@@ -361,7 +364,9 @@ fn partial_content(
         HeaderValue::from_str(&format!("bytes {start}-{end}/{total}"))
             .expect("content-range is a valid header"),
     );
-    let body = data.slice(start as usize..=end as usize);
+    let start = usize::try_from(start).expect("the range start is bounded by the body length");
+    let end = usize::try_from(end).expect("the range end is bounded by the body length");
+    let body = data.slice(start..=end);
     (StatusCode::PARTIAL_CONTENT, headers, body).into_response()
 }
 
@@ -381,7 +386,7 @@ fn content_length(value: u64) -> HeaderValue {
     HeaderValue::from_str(&value.to_string()).expect("decimal length is a valid header")
 }
 
-/// S3-style quoted ETag built from the checksum's MD5 digest.
+/// S3-style quoted `ETag` built from the checksum's MD5 digest.
 fn etag_value(checksum: &str) -> Option<HeaderValue> {
     let digest = checksum_md5_base64(checksum)?;
     HeaderValue::from_str(&format!("\"{digest}\"")).ok()
@@ -392,6 +397,13 @@ fn http_date(time: SystemTime) -> String {
     time.format("%a, %d %b %Y %H:%M:%S GMT").to_string()
 }
 
+/// The checksums listed in a sandbox upload request body.
+///
+/// # Errors
+///
+/// Returns `400 Bad Request` when `checksums` is missing, empty, not an object,
+/// maps a checksum to a non-null value, or names something that is not a
+/// lowercase MD5 hex digest.
 pub fn checksums_from_body(body: &serde_json::Value) -> Result<Vec<String>, ApiError> {
     let checksums = body
         .get("checksums")
@@ -420,6 +432,12 @@ fn is_md5_hex(value: &str) -> bool {
             .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte))
 }
 
+/// The sandbox `checksums` document: one entry per checksum, with a presigned
+/// `PUT` URL when the blob still has to be uploaded.
+///
+/// # Errors
+///
+/// Returns the object-store error when a presigned URL cannot be produced.
 pub fn checksum_map(
     checks: Vec<microwave_store::SandboxCheck>,
     state: &AppState,

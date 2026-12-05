@@ -37,10 +37,15 @@ pub const REQUEST_TIMEOUT: Duration = Duration::from_secs(300);
 /// Result of a request that survived (or used up) the retry budget.
 #[derive(Debug)]
 pub struct Outcome {
+    /// Status of the last attempt.
     pub status: StatusCode,
+    /// Body of the last attempt.
     pub body: Vec<u8>,
+    /// Retries the request needed.
     pub retries: RetryCount,
+    /// `503` answers that named the dependency solver.
     pub solver_overloaded: SolverOverloaded,
+    /// `503` answers that came from a request limit.
     pub limit_overloaded: LimitOverloaded,
 }
 
@@ -51,6 +56,10 @@ pub struct Outcome {
 /// The pool size and the timeouts live here so no call site can build its own
 /// unbounded client and silently drop the keep-alive reuse the measurement
 /// depends on.
+///
+/// # Errors
+///
+/// [`LoadError::Transport`] when the TLS backend or the builder cannot start.
 pub fn run_http(concurrency: usize) -> Result<reqwest::Client, LoadError> {
     reqwest::Client::builder()
         .pool_max_idle_per_host(concurrency)
@@ -74,10 +83,14 @@ impl NodeClient {
     /// Wrap the run-wide `http` client, whose idle pool the caller sizes to the
     /// concurrency, for one actor. `server_url` is the base the relative paths
     /// are appended to.
-    pub fn new(http: reqwest::Client, server_url: String, user: String, key: String) -> Self {
+    pub fn new(http: reqwest::Client, mut server_url: String, user: String, key: String) -> Self {
+        // Strip the trailing slashes in place: the paths appended to the base
+        // start with one.
+        let end = server_url.trim_end_matches('/').len();
+        server_url.truncate(end);
         Self {
             http,
-            server_url: server_url.trim_end_matches('/').to_string(),
+            server_url,
             user,
             key,
             api_version: "2",
@@ -282,7 +295,7 @@ mod tests {
         let calls = Arc::new(AtomicUsize::new(0));
         let script = Script {
             responses: Arc::new(Mutex::new(responses.into())),
-            calls: calls.clone(),
+            calls: Arc::clone(&calls),
         };
         let app = Router::new().fallback(respond).with_state(script);
         let (url, server) = serve(app).await;
@@ -359,7 +372,7 @@ mod tests {
         let calls = Arc::new(AtomicUsize::new(0));
         let verifier = Verifier {
             public_key: PUBLIC_KEY,
-            calls: calls.clone(),
+            calls: Arc::clone(&calls),
         };
         let app = Router::new().fallback(respond).with_state(verifier);
         let (url, server) = serve(app).await;
@@ -487,7 +500,7 @@ mod tests {
         let calls = Arc::new(AtomicUsize::new(0));
         let app = Router::new()
             .route("/bookshelf/blob", any(unsigned))
-            .with_state(calls.clone());
+            .with_state(Arc::clone(&calls));
         let (url, server) = serve(app).await;
         let mock = Mock {
             url: url.clone(),
@@ -533,7 +546,7 @@ mod tests {
         let calls = Arc::new(AtomicUsize::new(0));
         let app = Router::new()
             .route("/bookshelf/blob", any(unsigned))
-            .with_state(calls.clone());
+            .with_state(Arc::clone(&calls));
         let (url, server) = serve(app).await;
         let mock = Mock {
             url: url.clone(),

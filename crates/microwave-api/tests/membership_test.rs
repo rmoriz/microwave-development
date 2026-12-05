@@ -1,9 +1,13 @@
+//! Organization member management: add, list and remove members, plus the
+//! invitation flow.
+
 mod support;
 
 use axum::http::StatusCode;
 use microwave_api::AppState;
 use microwave_crypto::SignVersion;
 use microwave_store::ActorType;
+use microwave_store::Admin;
 use serde_json::Value;
 use tower::ServiceExt;
 
@@ -24,7 +28,7 @@ async fn request(
             user,
         ))
         .await
-        .unwrap();
+        .expect("the router handles the signed request");
     let status = response.status();
     let value = support::response_json(response).await;
     (status, value)
@@ -39,7 +43,11 @@ async fn create_org(app: &axum::Router) {
         "pivotal",
     )
     .await;
-    assert_eq!(status, StatusCode::CREATED);
+    assert_eq!(
+        status,
+        StatusCode::CREATED,
+        "creating the acme fixture organization must succeed"
+    );
 }
 
 fn add_user(state: &AppState, name: &str) {
@@ -51,13 +59,13 @@ fn add_user(state: &AppState, name: &str) {
             "bcrypt",
             "h",
             "s",
-            false,
+            Admin::No,
         )
-        .unwrap();
+        .expect("creating the fixture user succeeds");
     state
         .sqlite()
         .add_actor_key(&user.id, ActorType::User, "default", support::PUBLIC_KEY)
-        .unwrap();
+        .expect("attaching the fixture public key succeeds");
 }
 
 async fn invite(app: &axum::Router, user: &str) -> String {
@@ -70,17 +78,34 @@ async fn invite(app: &axum::Router, user: &str) -> String {
         "pivotal",
     )
     .await;
-    assert_eq!(status, StatusCode::CREATED);
-    assert_eq!(invitation["organization"]["name"], "acme");
-    assert_eq!(invitation["organization_user"]["username"], "pivotal");
-    assert_eq!(invitation["user"]["email"], format!("{user}@example.com"));
-    assert_eq!(invitation["user"]["first_name"], user);
+    assert_eq!(
+        status,
+        StatusCode::CREATED,
+        "creating an invitation must succeed"
+    );
+    assert_eq!(
+        invitation["organization"]["name"], "acme",
+        "the invitation names the organization"
+    );
+    assert_eq!(
+        invitation["organization_user"]["username"], "pivotal",
+        "the invitation names the inviting user"
+    );
+    assert_eq!(
+        invitation["user"]["email"],
+        format!("{user}@example.com"),
+        "the invitation carries the invitee email"
+    );
+    assert_eq!(
+        invitation["user"]["first_name"], user,
+        "the invitation carries the invitee name"
+    );
     invitation["uri"]
         .as_str()
-        .unwrap()
+        .expect("the invitation response carries a uri string")
         .rsplit('/')
         .next()
-        .unwrap()
+        .expect("the invitation uri ends in the invitation id")
         .to_string()
 }
 

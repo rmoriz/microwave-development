@@ -1,3 +1,9 @@
+//! Command-line interface for exporting, importing, and crawling Microwave
+//! Server migration snapshots.
+//!
+//! Subcommands report their progress on stdout and their problems on stderr;
+//! the process exit code is the only status a script needs to inspect.
+
 use clap::{Parser, Subcommand, ValueEnum};
 use microwave_config::{Config, StorageCompression};
 use microwave_migrate::{
@@ -9,8 +15,8 @@ use microwave_migrate::{
     import_postgres_with_compression, import_with_compression, prepare_knife_backup,
     prepare_server_secrets, read_snapshot, redacted_postgres_url, validate_postgres_url,
     Compression, FromApiOptions, GoiardiOptions, KnifeBackupApplyOptions, KnifeBackupPlan,
-    MigrateError, PrivateKeyExportOptions, PrivateKeyImportOptions, ServerSecretsOptions,
-    ServerSecretsPlan, DATABASE_FILE,
+    MigrateError, PrivateKeyExportOptions, PrivateKeyImportOptions, SecretExport,
+    ServerSecretsOptions, ServerSecretsPlan, DATABASE_FILE,
 };
 use std::io::{IsTerminal, Write};
 use std::path::{Path, PathBuf};
@@ -55,7 +61,7 @@ enum Command {
         archive: Option<PathBuf>,
         /// Local bookshelf directory for a PostgreSQL --archive export.
         ///
-        /// Defaults to <data-dir>/bookshelf for SQLite. S3/Garage objects are
+        /// Defaults to `<data-dir>`/bookshelf for SQLite. S3/Garage objects are
         /// not fetched; replicate the bucket instead.
         #[arg(long, value_name = "DIR", requires = "archive")]
         bookshelf_dir: Option<PathBuf>,
@@ -65,7 +71,7 @@ enum Command {
         include_secrets: bool,
         /// Include explicit private key and certificate files under secrets/.
         ///
-        /// This reads <data-dir>/pivotal.pem, pivotal.password,
+        /// This reads `<data-dir>`/pivotal.pem, pivotal.password,
         /// objectstore.secret, private-chef-secrets.json, WebUI/oc-id key
         /// files, and the configured TLS cert/key paths. Off by default.
         #[arg(long, requires = "archive")]
@@ -104,7 +110,7 @@ enum Command {
         #[arg(long, value_name = "FILE", conflicts_with = "input")]
         archive: Option<PathBuf>,
         /// Local bookshelf directory to replace for a PostgreSQL --archive
-        /// import. Not used for SQLite, which uses <data-dir>/bookshelf.
+        /// import. Not used for SQLite, which uses `<data-dir>`/bookshelf.
         #[arg(long, value_name = "DIR", requires = "archive")]
         bookshelf_dir: Option<PathBuf>,
         /// Restore private key/certificate files under this directory instead
@@ -118,7 +124,7 @@ enum Command {
         /// Compression for imported `serialized_object` values.
         ///
         /// Without this flag the default comes from --config,
-        /// MW_CONFIG/./microwave.toml, or MW_STORAGE__COMPRESSION.
+        /// `MW_CONFIG/./microwave.toml`, or `MW_STORAGE__COMPRESSION`.
         #[arg(long, value_enum, value_name = "MODE")]
         compression: Option<CompressionArg>,
         /// Configuration file used to resolve the default compression.
@@ -148,14 +154,14 @@ enum Command {
         database_url: Option<String>,
         /// Local object-store root for cookbook files.
         ///
-        /// Defaults to <data-dir>/bookshelf for SQLite. Required with
+        /// Defaults to `<data-dir>`/bookshelf for SQLite. Required with
         /// --database-url unless --dry-run is used.
         #[arg(long, value_name = "DIR")]
         bookshelf_dir: Option<PathBuf>,
         /// Import server-owned private material from this directory.
         ///
         /// Reads only allowlisted files: pivotal.pem, pivotal.password,
-        /// webui_priv.pem, webui_pub.pem, objectstore.secret,
+        /// `webui_priv.pem`, `webui_pub.pem`, objectstore.secret,
         /// private-chef-secrets.json/private_chef_secrets.json, TLS
         /// certificate/key candidates, and ca/ or nginx/ca/ certificates.
         #[arg(long, value_name = "DIR", conflicts_with = "secrets_archive")]
@@ -165,7 +171,7 @@ enum Command {
         secrets_archive: Option<PathBuf>,
         /// Target data directory for server secrets.
         ///
-        /// Defaults to --data-dir for SQLite or paths.data_dir from the loaded
+        /// Defaults to --data-dir for SQLite or `paths.data_dir` from the loaded
         /// configuration when --database-url is used.
         #[arg(long, value_name = "DIR")]
         secrets_target_dir: Option<PathBuf>,
@@ -205,7 +211,7 @@ enum Command {
         /// Compression for imported `serialized_object` values.
         ///
         /// Without this flag the default comes from --config,
-        /// MW_CONFIG/./microwave.toml, or MW_STORAGE__COMPRESSION.
+        /// `MW_CONFIG/./microwave.toml`, or `MW_STORAGE__COMPRESSION`.
         #[arg(long, value_enum, value_name = "MODE")]
         compression: Option<CompressionArg>,
         /// Configuration file used to resolve the default compression.
@@ -234,7 +240,7 @@ enum Command {
         api_version: u32,
         /// Download cookbook file blobs into this local object-store root.
         ///
-        /// Files are written as organization-<org_id>/checksum-<md5>.
+        /// Files are written as organization-<`org_id>/checksum`-`<md5>`.
         /// Existing blobs are skipped. Without this flag only metadata and
         /// checksum references are crawled.
         #[arg(long, value_name = "DIR")]
@@ -270,7 +276,7 @@ enum Command {
         org_full_name: Option<String>,
         /// Download cookbook file blobs into this local object-store root.
         ///
-        /// Files are written as organization-<org_id>/checksum-<md5>.
+        /// Files are written as organization-<`org_id>/checksum`-`<md5>`.
         /// Existing blobs are skipped. Without this flag only metadata and
         /// checksum references are crawled.
         #[arg(long, value_name = "DIR")]
@@ -292,6 +298,41 @@ enum Command {
     },
 }
 
+/// A two-valued flag, so helpers that take several of them keep readable call
+/// sites instead of a row of bare booleans.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Switch {
+    /// The flag is set.
+    On,
+    /// The flag is not set.
+    Off,
+}
+
+impl Switch {
+    /// True when the flag is set.
+    const fn is_on(self) -> bool {
+        matches!(self, Self::On)
+    }
+}
+
+impl From<bool> for Switch {
+    fn from(value: bool) -> Self {
+        if value {
+            Self::On
+        } else {
+            Self::Off
+        }
+    }
+}
+
+#[expect(
+    clippy::print_stderr,
+    reason = "a failed command reports its error on stderr and nothing else"
+)]
+#[expect(
+    clippy::too_many_lines,
+    reason = "a single dispatch table that destructures every subcommand's clap fields"
+)]
 fn main() -> ExitCode {
     let cli = Cli::parse();
     let result = match cli.command {
@@ -310,8 +351,8 @@ fn main() -> ExitCode {
             output.as_deref(),
             archive.as_deref(),
             bookshelf_dir.as_deref(),
-            include_secrets,
-            include_private_keys,
+            Switch::from(include_secrets),
+            Switch::from(include_private_keys),
             config.as_deref(),
         ),
         Command::Import {
@@ -328,12 +369,12 @@ fn main() -> ExitCode {
         } => import_command(
             data_dir,
             database_url,
-            yes,
+            Switch::from(yes),
             input.as_deref(),
             archive.as_deref(),
             bookshelf_dir.as_deref(),
             secrets_dir.as_deref(),
-            force,
+            Switch::from(force),
             compression,
             config.as_deref(),
         ),
@@ -363,14 +404,14 @@ fn main() -> ExitCode {
             secrets_dir,
             secrets_archive,
             secrets_target_dir,
-            tls_cert,
-            tls_key,
-            force,
-            merge_users,
-            replace_acls,
-            replace_user_credentials,
-            yes,
-            dry_run,
+            tls_cert.as_deref(),
+            tls_key.as_deref(),
+            Switch::from(force),
+            Switch::from(merge_users),
+            Switch::from(replace_acls),
+            Switch::from(replace_user_credentials),
+            Switch::from(yes),
+            Switch::from(dry_run),
             compression,
             config.as_deref(),
         ),
@@ -384,27 +425,17 @@ fn main() -> ExitCode {
             bookshelf_dir,
             ca_file,
             insecure,
-        } => {
-            let mut options = FromApiOptions::new(&url, &client_name, &key, &output);
-            options.org = org;
-            options.api_version = api_version;
-            options.bookshelf_dir = bookshelf_dir;
-            options.ca_file = ca_file;
-            options.insecure = insecure;
-            if options.insecure {
-                eprintln!("warning: TLS certificate verification is disabled for this crawl");
-            }
-            from_api_with_options_with_summary(&options).map(|summary| {
-                println!("Wrote legacy API snapshot to {}", output.display());
-                if let Some(dir) = &options.bookshelf_dir {
-                    println!("Bookshelf: {}", dir.display());
-                    println!(
-                        "Cookbook blobs: {} downloaded, {} already present",
-                        summary.downloaded, summary.skipped
-                    );
-                }
-            })
-        }
+        } => from_api_command(
+            &url,
+            &client_name,
+            &key,
+            &output,
+            org,
+            api_version,
+            bookshelf_dir,
+            ca_file,
+            Switch::from(insecure),
+        ),
         Command::FromGoiardi {
             url,
             client_name,
@@ -417,27 +448,19 @@ fn main() -> ExitCode {
             skip_orphan_clients,
             no_client_data_bag_writes,
             dry_run,
-        } => {
-            let mut options = GoiardiOptions::new(&url, &client_name, &key, &output, &org);
-            options.org_full_name = org_full_name;
-            options.bookshelf_dir = bookshelf_dir;
-            options.socks5 = socks5;
-            options.skip_orphan_clients = skip_orphan_clients;
-            options.client_data_bag_writes = !no_client_data_bag_writes;
-            options.dry_run = dry_run;
-            from_goiardi_with_options(&options).map(|_| {
-                // The crawler owns stdout (the snapshot path) and the crawl
-                // table on stderr, blob counters included; the CLI only names
-                // the bookshelf it was asked to fill.
-                if let Some(dir) = &options.bookshelf_dir {
-                    if dry_run {
-                        eprintln!("Bookshelf: {} (not copied on a dry run)", dir.display());
-                    } else {
-                        eprintln!("Bookshelf: {}", dir.display());
-                    }
-                }
-            })
-        }
+        } => from_goiardi_command(
+            &url,
+            &client_name,
+            &key,
+            &org,
+            &output,
+            org_full_name,
+            bookshelf_dir,
+            socks5,
+            Switch::from(skip_orphan_clients),
+            Switch::from(no_client_data_bag_writes),
+            Switch::from(dry_run),
+        ),
     };
 
     match result {
@@ -449,15 +472,107 @@ fn main() -> ExitCode {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+/// Crawl a legacy Chef Infra Server into `output`.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the arguments mirror the FromApi subcommand's clap fields"
+)]
+#[expect(
+    clippy::print_stdout,
+    clippy::print_stderr,
+    reason = "the crawl command reports its result and the disabled-TLS warning on the terminal"
+)]
+fn from_api_command(
+    url: &str,
+    client_name: &str,
+    key: &Path,
+    output: &Path,
+    org: Option<String>,
+    api_version: u32,
+    bookshelf_dir: Option<PathBuf>,
+    ca_file: Option<PathBuf>,
+    insecure: Switch,
+) -> Result<(), MigrateError> {
+    let mut options = FromApiOptions::new(url, client_name, key, output);
+    options.org = org;
+    options.api_version = api_version;
+    options.bookshelf_dir = bookshelf_dir;
+    options.ca_file = ca_file;
+    options.insecure = insecure.is_on();
+    if options.insecure {
+        eprintln!("warning: TLS certificate verification is disabled for this crawl");
+    }
+    from_api_with_options_with_summary(&options).map(|summary| {
+        println!("Wrote legacy API snapshot to {}", output.display());
+        if let Some(dir) = &options.bookshelf_dir {
+            println!("Bookshelf: {}", dir.display());
+            println!(
+                "Cookbook blobs: {} downloaded, {} already present",
+                summary.downloaded, summary.skipped
+            );
+        }
+    })
+}
+
+/// Crawl a goiardi server into `output`.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the arguments mirror the FromGoiardi subcommand's clap fields"
+)]
+#[expect(
+    clippy::print_stderr,
+    reason = "the crawler owns stdout, so the bookshelf note goes to stderr"
+)]
+fn from_goiardi_command(
+    url: &str,
+    client_name: &str,
+    key: &Path,
+    org: &str,
+    output: &Path,
+    org_full_name: Option<String>,
+    bookshelf_dir: Option<PathBuf>,
+    socks5: Option<String>,
+    skip_orphan_clients: Switch,
+    no_client_data_bag_writes: Switch,
+    dry_run: Switch,
+) -> Result<(), MigrateError> {
+    let mut options = GoiardiOptions::new(url, client_name, key, output, org);
+    options.org_full_name = org_full_name;
+    options.bookshelf_dir = bookshelf_dir;
+    options.socks5 = socks5;
+    options.skip_orphan_clients = skip_orphan_clients.is_on();
+    options.client_data_bag_writes = !no_client_data_bag_writes.is_on();
+    options.dry_run = dry_run.is_on();
+    from_goiardi_with_options(&options).map(|_| {
+        // The crawler owns stdout (the snapshot path) and the crawl
+        // table on stderr, blob counters included; the CLI only names
+        // the bookshelf it was asked to fill.
+        if let Some(dir) = &options.bookshelf_dir {
+            if dry_run.is_on() {
+                eprintln!("Bookshelf: {} (not copied on a dry run)", dir.display());
+            } else {
+                eprintln!("Bookshelf: {}", dir.display());
+            }
+        }
+    })
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the arguments mirror the Export subcommand's clap fields"
+)]
+#[expect(
+    clippy::print_stdout,
+    reason = "an export reports where it wrote the snapshot and what it included"
+)]
 fn export_command(
     data_dir: Option<PathBuf>,
     database_url: Option<String>,
     output: Option<&Path>,
     archive: Option<&Path>,
     bookshelf_dir: Option<&Path>,
-    include_secrets: bool,
-    include_private_keys: bool,
+    include_secrets: Switch,
+    include_private_keys: Switch,
     config_path: Option<&Path>,
 ) -> Result<(), MigrateError> {
     match (output, archive) {
@@ -469,10 +584,18 @@ fn export_command(
             }
             match (data_dir, database_url) {
                 (Some(data_dir), None) => {
-                    export_with_options(&data_dir, output, include_secrets)?;
+                    export_with_options(
+                        &data_dir,
+                        output,
+                        SecretExport::from(include_secrets.is_on()),
+                    )?;
                 }
                 (None, Some(database_url)) => {
-                    export_postgres_with_options(&database_url, output, include_secrets)?;
+                    export_postgres_with_options(
+                        &database_url,
+                        output,
+                        SecretExport::from(include_secrets.is_on()),
+                    )?;
                 }
                 _ => unreachable!("clap requires exactly one of --data-dir and --database-url"),
             }
@@ -481,7 +604,7 @@ fn export_command(
             Ok(())
         }
         (None, Some(archive)) => {
-            let private_options = if include_private_keys {
+            let private_options = if include_private_keys.is_on() {
                 Some(private_export_options(data_dir.as_deref(), config_path)?)
             } else {
                 None
@@ -491,14 +614,14 @@ fn export_command(
                     if bookshelf_dir.is_some() {
                         return Err(MigrateError::Config(
                             "--bookshelf-dir is only valid with --database-url; SQLite archives \
-                             use <data-dir>/bookshelf"
+                             use `<data-dir>`/bookshelf"
                                 .into(),
                         ));
                     }
                     export_archive_with_private_keys(
                         &data_dir,
                         archive,
-                        include_secrets,
+                        SecretExport::from(include_secrets.is_on()),
                         private_options.as_ref(),
                     )?;
                 }
@@ -514,7 +637,7 @@ fn export_command(
                         &database_url,
                         bookshelf_dir,
                         archive,
-                        include_secrets,
+                        SecretExport::from(include_secrets.is_on()),
                         private_options.as_ref(),
                     )?;
                     println!("Archive bookshelf source: {}", bookshelf_dir.display());
@@ -538,9 +661,8 @@ fn private_export_options(
 ) -> Result<PrivateKeyExportOptions, MigrateError> {
     let config =
         Config::load(config_path).map_err(|error| MigrateError::Config(error.to_string()))?;
-    let data_dir = data_dir
-        .map(Path::to_path_buf)
-        .unwrap_or_else(|| PathBuf::from(&config.paths.data_dir));
+    let data_dir =
+        data_dir.map_or_else(|| PathBuf::from(&config.paths.data_dir), Path::to_path_buf);
     Ok(PrivateKeyExportOptions {
         data_dir: Some(data_dir),
         tls_cert_path: config.server.tls.cert_path.as_ref().map(PathBuf::from),
@@ -548,8 +670,12 @@ fn private_export_options(
     })
 }
 
-fn print_private_key_mode(include_private_keys: bool) {
-    if include_private_keys {
+#[expect(
+    clippy::print_stdout,
+    reason = "the export summary names whether private keys are in the archive"
+)]
+fn print_private_key_mode(include_private_keys: Switch) {
+    if include_private_keys.is_on() {
         println!(
             "Private keys: included under secrets/ with secrets/manifest.json; treat this archive \
              as a credential"
@@ -562,8 +688,12 @@ fn print_private_key_mode(include_private_keys: bool) {
     }
 }
 
-fn print_secret_mode(include_secrets: bool) {
-    if include_secrets {
+#[expect(
+    clippy::print_stdout,
+    reason = "the export summary names whether secret values are in the snapshot"
+)]
+fn print_secret_mode(include_secrets: Switch) {
+    if include_secrets.is_on() {
         println!(
             "Secrets: included (kvpair, OAuth grants/tokens, and OAuth application secrets); treat \
              this file as a credential"
@@ -576,23 +706,30 @@ fn print_secret_mode(include_secrets: bool) {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the arguments mirror the Import subcommand's clap fields"
+)]
+#[expect(
+    clippy::print_stdout,
+    reason = "an import reports its target and compression before it writes"
+)]
 fn import_command(
     data_dir: Option<PathBuf>,
     database_url: Option<String>,
-    yes: bool,
+    yes: Switch,
     input: Option<&Path>,
     archive: Option<&Path>,
     bookshelf_dir: Option<&Path>,
     secrets_dir: Option<&Path>,
-    force: bool,
+    force: Switch,
     compression: Option<CompressionArg>,
     config: Option<&Path>,
 ) -> Result<(), MigrateError> {
     let compression = resolve_compression(compression, config)?;
     match (input, archive) {
         (Some(input), None) => {
-            if bookshelf_dir.is_some() || secrets_dir.is_some() || force {
+            if bookshelf_dir.is_some() || secrets_dir.is_some() || force.is_on() {
                 return Err(MigrateError::Config(
                     "--bookshelf-dir, --secrets-dir, and --force are only valid with --archive"
                         .into(),
@@ -604,7 +741,7 @@ fn import_command(
                     println!("Import target: sqlite:{}", target.display());
                     println!("Import compression: {}", compression.as_str());
                     confirm_import(yes)?;
-                    warn_if_partial_restore(read_snapshot(input)?.secrets_included);
+                    warn_if_partial_restore(Switch::from(read_snapshot(input)?.secrets_included));
                     import_with_compression(&data_dir, input, compression)
                         .map(|()| println!("Imported snapshot from {}", input.display()))
                 }
@@ -613,7 +750,7 @@ fn import_command(
                     println!("Import target: {}", redacted_postgres_url(&database_url));
                     println!("Import compression: {}", compression.as_str());
                     confirm_import(yes)?;
-                    warn_if_partial_restore(read_snapshot(input)?.secrets_included);
+                    warn_if_partial_restore(Switch::from(read_snapshot(input)?.secrets_included));
                     import_postgres_with_compression(&database_url, input, compression)
                         .map(|()| println!("Imported snapshot from {}", input.display()))
                 }
@@ -638,7 +775,7 @@ fn import_command(
                 print_private_import_mode(secrets_dir);
                 println!("Import compression: {}", compression.as_str());
                 confirm_import(yes)?;
-                warn_if_partial_restore(archive_secrets_included(archive)?);
+                warn_if_partial_restore(Switch::from(archive_secrets_included(archive)?));
                 import_archive_with_private_keys(&data_dir, archive, compression, &private_options)
                     .map(|()| println!("Imported archive from {}", archive.display()))
             }
@@ -657,7 +794,7 @@ fn import_command(
                 print_private_import_mode(secrets_dir);
                 println!("Import compression: {}", compression.as_str());
                 confirm_import(yes)?;
-                warn_if_partial_restore(archive_secrets_included(archive)?);
+                warn_if_partial_restore(Switch::from(archive_secrets_included(archive)?));
                 import_archive_postgres_with_private_keys(
                     &database_url,
                     bookshelf_dir,
@@ -678,16 +815,15 @@ fn import_command(
 fn private_import_options(
     data_dir: Option<&Path>,
     secrets_dir: Option<&Path>,
-    force: bool,
+    force: Switch,
     config_path: Option<&Path>,
 ) -> Result<PrivateKeyImportOptions, MigrateError> {
     let config =
         Config::load(config_path).map_err(|error| MigrateError::Config(error.to_string()))?;
-    let data_dir = data_dir
-        .map(Path::to_path_buf)
-        .unwrap_or_else(|| PathBuf::from(&config.paths.data_dir));
+    let data_dir =
+        data_dir.map_or_else(|| PathBuf::from(&config.paths.data_dir), Path::to_path_buf);
     Ok(PrivateKeyImportOptions {
-        force,
+        force: force.is_on(),
         secrets_dir: secrets_dir.map(Path::to_path_buf),
         data_dir: Some(data_dir),
         tls_cert_path: config.server.tls.cert_path.as_ref().map(PathBuf::from),
@@ -695,6 +831,10 @@ fn private_import_options(
     })
 }
 
+#[expect(
+    clippy::print_stdout,
+    reason = "the archive import summary names where private keys will be restored"
+)]
 fn print_private_import_mode(secrets_dir: Option<&Path>) {
     match secrets_dir {
         Some(dir) => println!("Private keys: restore under {}", dir.display()),
@@ -705,8 +845,12 @@ fn print_private_import_mode(secrets_dir: Option<&Path>) {
     }
 }
 
-fn warn_if_partial_restore(secrets_included: bool) {
-    if !secrets_included {
+#[expect(
+    clippy::print_stderr,
+    reason = "the partial-restore warning must not be mixed into the import result on stdout"
+)]
+fn warn_if_partial_restore(secrets_included: Switch) {
+    if !secrets_included.is_on() {
         eprintln!(
             "warning: snapshot has secrets_included=false; database secret values (kvpair, \
              OAuth grants/tokens, and OAuth application secrets) are not in this archive. \
@@ -715,7 +859,62 @@ fn warn_if_partial_restore(secrets_included: bool) {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
+/// Reject `import-knife-backup` flag combinations that cannot take effect.
+fn check_knife_switch_combinations(
+    replace_user_credentials: Switch,
+    merge_users: Switch,
+    has_secrets_source: Switch,
+    has_tls_target: Switch,
+) -> Result<(), MigrateError> {
+    if replace_user_credentials.is_on() && !merge_users.is_on() {
+        return Err(MigrateError::Config(
+            "--replace-user-credentials requires --merge-users".into(),
+        ));
+    }
+    if !has_secrets_source.is_on() && has_tls_target.is_on() {
+        return Err(MigrateError::Config(
+            "--tls-cert and --tls-key require --secrets-dir or --secrets-archive".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// Fail when an explicit `--tls-cert`/`--tls-key` target is not among the files
+/// the secrets source actually provides.
+fn ensure_tls_targets_planned(
+    plan: &ServerSecretsPlan,
+    tls_cert: Option<&Path>,
+    tls_key: Option<&Path>,
+) -> Result<(), MigrateError> {
+    for (flag, target, candidates) in [
+        ("--tls-cert", tls_cert, "cert.pem or ssl/cert.pem"),
+        ("--tls-key", tls_key, "key.pem or ssl/key.pem"),
+    ] {
+        let Some(target) = target else {
+            continue;
+        };
+        if !plan
+            .writes
+            .iter()
+            .any(|write| write.target.as_path() == target)
+        {
+            return Err(MigrateError::Config(format!(
+                "{flag} {} requires {candidates} in the secrets source",
+                target.display()
+            )));
+        }
+    }
+    Ok(())
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "the arguments mirror the ImportKnifeBackup subcommand's clap fields"
+)]
+#[expect(
+    clippy::print_stdout,
+    reason = "the knife backup import reports its targets, plan, and result on stdout"
+)]
 fn import_knife_backup_command(
     input: &Path,
     data_dir: Option<PathBuf>,
@@ -724,14 +923,14 @@ fn import_knife_backup_command(
     secrets_dir: Option<PathBuf>,
     secrets_archive: Option<PathBuf>,
     secrets_target_dir: Option<PathBuf>,
-    tls_cert: Option<PathBuf>,
-    tls_key: Option<PathBuf>,
-    force: bool,
-    merge_users: bool,
-    replace_acls: bool,
-    replace_user_credentials: bool,
-    yes: bool,
-    dry_run: bool,
+    tls_cert: Option<&Path>,
+    tls_key: Option<&Path>,
+    force: Switch,
+    merge_users: Switch,
+    replace_acls: Switch,
+    replace_user_credentials: Switch,
+    yes: Switch,
+    dry_run: Switch,
     compression: Option<CompressionArg>,
     config: Option<&Path>,
 ) -> Result<(), MigrateError> {
@@ -741,51 +940,28 @@ fn import_knife_backup_command(
         None => compression_from_config(&loaded),
     };
 
-    if replace_user_credentials && !merge_users {
-        return Err(MigrateError::Config(
-            "--replace-user-credentials requires --merge-users".into(),
-        ));
-    }
-    if secrets_dir.is_none()
-        && secrets_archive.is_none()
-        && (tls_cert.is_some() || tls_key.is_some())
-    {
-        return Err(MigrateError::Config(
-            "--tls-cert and --tls-key require --secrets-dir or --secrets-archive".into(),
-        ));
-    }
+    check_knife_switch_combinations(
+        replace_user_credentials,
+        merge_users,
+        Switch::from(secrets_dir.is_some() || secrets_archive.is_some()),
+        Switch::from(tls_cert.is_some() || tls_key.is_some()),
+    )?;
 
     let secrets_plan = if secrets_dir.is_some() || secrets_archive.is_some() {
         let target_data_dir = secrets_target_dir
-            .clone()
             .or_else(|| data_dir.clone())
             .unwrap_or_else(|| PathBuf::from(&loaded.paths.data_dir));
-        let configured_cert = configured_path(&loaded.server.tls.cert_path);
-        let configured_key = configured_path(&loaded.server.tls.key_path);
+        let configured_cert = configured_path(loaded.server.tls.cert_path.as_deref());
+        let configured_key = configured_path(loaded.server.tls.key_path.as_deref());
         let plan = prepare_server_secrets(&ServerSecretsOptions {
             source_dir: secrets_dir,
             source_archive: secrets_archive,
             target_data_dir,
-            tls_cert_target: tls_cert.clone().or(configured_cert),
-            tls_key_target: tls_key.clone().or(configured_key),
-            force,
+            tls_cert_target: tls_cert.map(Path::to_path_buf).or(configured_cert),
+            tls_key_target: tls_key.map(Path::to_path_buf).or(configured_key),
+            force: force.is_on(),
         })?;
-        if let Some(target) = &tls_cert {
-            if !plan.writes.iter().any(|write| &write.target == target) {
-                return Err(MigrateError::Config(format!(
-                    "--tls-cert {} requires cert.pem or ssl/cert.pem in the secrets source",
-                    target.display()
-                )));
-            }
-        }
-        if let Some(target) = &tls_key {
-            if !plan.writes.iter().any(|write| &write.target == target) {
-                return Err(MigrateError::Config(format!(
-                    "--tls-key {} requires key.pem or ssl/key.pem in the secrets source",
-                    target.display()
-                )));
-            }
-        }
+        ensure_tls_targets_planned(&plan, tls_cert, tls_key)?;
         Some(plan)
     } else {
         None
@@ -799,12 +975,7 @@ fn import_knife_backup_command(
             println!("Bookshelf target: {}", bookshelf.display());
             println!("Import compression: {}", compression.as_str());
             let plan = prepare_knife_backup(input)?;
-            print_knife_summary(&plan);
-            print_server_secrets_summary(secrets_plan.as_ref());
-            if dry_run {
-                println!(
-                    "Dry run: nothing was written; no metadata, bookshelf blobs, or server secrets were changed"
-                );
+            if !report_knife_plan(&plan, secrets_plan.as_ref(), dry_run) {
                 return Ok(());
             }
             print_knife_confirmation_scope(merge_users, replace_acls, replace_user_credentials);
@@ -815,9 +986,9 @@ fn import_knife_backup_command(
                 &bookshelf,
                 compression,
                 &KnifeBackupApplyOptions {
-                    merge_users,
-                    replace_acls,
-                    replace_user_credentials,
+                    merge_users: merge_users.is_on(),
+                    replace_acls: replace_acls.is_on(),
+                    replace_user_credentials: replace_user_credentials.is_on(),
                 },
             )?;
             apply_secrets_if_present(secrets_plan.as_ref())?;
@@ -831,18 +1002,13 @@ fn import_knife_backup_command(
                 redacted_postgres_url(&database_url)
             );
             println!("Import compression: {}", compression.as_str());
-            if !dry_run {
+            if !dry_run.is_on() {
                 if let Some(bookshelf) = &bookshelf_dir {
                     println!("Bookshelf target: {}", bookshelf.display());
                 }
             }
             let plan = prepare_knife_backup(input)?;
-            print_knife_summary(&plan);
-            print_server_secrets_summary(secrets_plan.as_ref());
-            if dry_run {
-                println!(
-                    "Dry run: nothing was written; no metadata, bookshelf blobs, or server secrets were changed"
-                );
+            if !report_knife_plan(&plan, secrets_plan.as_ref(), dry_run) {
                 return Ok(());
             }
             let Some(bookshelf) = bookshelf_dir else {
@@ -859,9 +1025,9 @@ fn import_knife_backup_command(
                 &bookshelf,
                 compression,
                 &KnifeBackupApplyOptions {
-                    merge_users,
-                    replace_acls,
-                    replace_user_credentials,
+                    merge_users: merge_users.is_on(),
+                    replace_acls: replace_acls.is_on(),
+                    replace_user_credentials: replace_user_credentials.is_on(),
                 },
             )?;
             apply_secrets_if_present(secrets_plan.as_ref())?;
@@ -872,6 +1038,34 @@ fn import_knife_backup_command(
     }
 }
 
+/// Print the backup and secrets summaries, and stop for `--dry-run`.
+///
+/// Returns `false` when the caller must not write anything.
+#[expect(
+    clippy::print_stdout,
+    reason = "the plan summary and the dry-run notice are the command's output"
+)]
+fn report_knife_plan(
+    plan: &KnifeBackupPlan,
+    secrets_plan: Option<&ServerSecretsPlan>,
+    dry_run: Switch,
+) -> bool {
+    print_knife_summary(plan);
+    print_server_secrets_summary(secrets_plan);
+    if dry_run.is_on() {
+        println!(
+            "Dry run: nothing was written; no metadata, bookshelf blobs, or server secrets were changed"
+        );
+        return false;
+    }
+    true
+}
+
+#[expect(
+    clippy::print_stdout,
+    clippy::print_stderr,
+    reason = "the backup summary goes to stdout and its warnings stay on stderr"
+)]
 fn print_knife_summary(plan: &KnifeBackupPlan) {
     println!("Backup contents: {}", plan.summary.display_line());
     for warning in &plan.summary.warnings {
@@ -879,6 +1073,11 @@ fn print_knife_summary(plan: &KnifeBackupPlan) {
     }
 }
 
+#[expect(
+    clippy::print_stdout,
+    clippy::print_stderr,
+    reason = "the secrets summary goes to stdout and its warnings stay on stderr"
+)]
 fn print_server_secrets_summary(plan: Option<&ServerSecretsPlan>) {
     let Some(plan) = plan else {
         return;
@@ -901,28 +1100,36 @@ fn print_server_secrets_summary(plan: Option<&ServerSecretsPlan>) {
     }
 }
 
+#[expect(
+    clippy::print_stdout,
+    reason = "the scope note tells the operator what the confirmation will change"
+)]
 fn print_knife_confirmation_scope(
-    merge_users: bool,
-    replace_acls: bool,
-    replace_user_credentials: bool,
+    merge_users: Switch,
+    replace_acls: Switch,
+    replace_user_credentials: Switch,
 ) {
-    if merge_users {
+    if merge_users.is_on() {
         println!(
             "Confirmation scope: --merge-users will preserve target credentials and reconcile server-admins membership for merged users."
         );
     }
-    if replace_acls {
+    if replace_acls.is_on() {
         println!(
             "Confirmation scope: --replace-acls will replace ACLs and group membership for backup targets."
         );
     }
-    if replace_user_credentials {
+    if replace_user_credentials.is_on() {
         println!(
             "Confirmation scope: --replace-user-credentials will replace credentials/admin/profile/default keys for merged users."
         );
     }
 }
 
+#[expect(
+    clippy::print_stdout,
+    reason = "the import reports how many server secret files it wrote"
+)]
 fn apply_secrets_if_present(plan: Option<&ServerSecretsPlan>) -> Result<(), MigrateError> {
     if let Some(plan) = plan {
         let count = apply_server_secrets(plan)?;
@@ -931,9 +1138,8 @@ fn apply_secrets_if_present(plan: Option<&ServerSecretsPlan>) -> Result<(), Migr
     Ok(())
 }
 
-fn configured_path(value: &Option<String>) -> Option<PathBuf> {
+fn configured_path(value: Option<&str>) -> Option<PathBuf> {
     value
-        .as_deref()
         .filter(|value| !value.trim().is_empty())
         .map(PathBuf::from)
 }
@@ -977,8 +1183,12 @@ impl From<CompressionArg> for Compression {
     }
 }
 
-fn confirm_import(yes: bool) -> Result<(), MigrateError> {
-    if yes {
+#[expect(
+    clippy::print_stdout,
+    reason = "the confirmation prompt must be visible before the process blocks on stdin"
+)]
+fn confirm_import(yes: Switch) -> Result<(), MigrateError> {
+    if yes.is_on() {
         return Ok(());
     }
     if !std::io::stdin().is_terminal() {

@@ -1,7 +1,7 @@
-//! Index document construction shared by the embedded and OpenSearch backends.
+//! Index document construction shared by the embedded and `OpenSearch` backends.
 //!
 //! The embedded backend searches the flattened documents in memory. The
-//! OpenSearch backend sends the same flattened content as `key__=__value`
+//! `OpenSearch` backend sends the same flattened content as `key__=__value`
 //! tokens in the `content` field, matching the upstream Chef index mapping.
 
 use crate::search::backend::{IndexKind, SearchDocument};
@@ -18,7 +18,7 @@ use std::collections::HashMap;
 /// backend reports matching document IDs.
 #[derive(Debug)]
 pub(crate) struct SearchEntry {
-    /// Store identifier (GUID) used as the OpenSearch `_id`.
+    /// Store identifier (GUID) used as the `OpenSearch` `_id`.
     pub id: String,
     /// Authorization object consulted for read filtering. Data bag items use
     /// the containing bag's ACL.
@@ -40,7 +40,7 @@ pub(crate) async fn load_entries(
         IndexKind::Role => object_entries(
             store.list_roles(org_id).await.map_err(ApiError::from)?,
             "/roles",
-            true,
+            RunList::Expanded,
         ),
         IndexKind::Environment => object_entries(
             store
@@ -48,7 +48,7 @@ pub(crate) async fn load_entries(
                 .await
                 .map_err(ApiError::from)?,
             "/environments",
-            false,
+            RunList::Plain,
         ),
         IndexKind::Client => client_entries(store, org_id).await,
         IndexKind::DataBag(name) => data_bag_entries(store, org_id, name).await,
@@ -90,7 +90,7 @@ pub(crate) async fn load_entries_by_ids(
                 .await
                 .map_err(ApiError::from)?,
             "/roles",
-            true,
+            RunList::Expanded,
         ),
         IndexKind::Environment => object_entries(
             store
@@ -98,7 +98,7 @@ pub(crate) async fn load_entries_by_ids(
                 .await
                 .map_err(ApiError::from)?,
             "/environments",
-            false,
+            RunList::Plain,
         ),
         IndexKind::Client => client_entries_by_ids(store, org_id, ids).await,
         IndexKind::DataBag(name) => data_bag_entries_by_ids(store, org_id, name, ids).await,
@@ -136,7 +136,7 @@ fn add_metadata_field(fields: &mut Fields, name: &str, value: &str) {
     }
 }
 
-/// Builds the document that the OpenSearch backend indexes for a node.
+/// Builds the document that the `OpenSearch` backend indexes for a node.
 pub(crate) fn node_document(org_id: &str, node: &StoredNode) -> Result<SearchDocument, ApiError> {
     let entry = node_entry(node.clone())?;
     Ok(document_for_entry(
@@ -148,14 +148,18 @@ pub(crate) fn node_document(org_id: &str, node: &StoredNode) -> Result<SearchDoc
     ))
 }
 
-/// Builds the document that the OpenSearch backend indexes for a role or
+/// Builds the document that the `OpenSearch` backend indexes for a role or
 /// environment.
 pub(crate) fn object_document(
     org_id: &str,
-    kind: IndexKind,
+    kind: &IndexKind,
     object: &StoredObject,
 ) -> Result<SearchDocument, ApiError> {
-    let expand_run_list = kind == IndexKind::Role;
+    let expand_run_list = if *kind == IndexKind::Role {
+        RunList::Expanded
+    } else {
+        RunList::Plain
+    };
     let path = match kind {
         IndexKind::Role => "/roles",
         IndexKind::Environment => "/environments",
@@ -163,10 +167,10 @@ pub(crate) fn object_document(
     };
     let entry = object_entry(object.clone(), path, expand_run_list)?;
     let object_type = kind.object_type();
-    Ok(document_for_entry(org_id, &kind, object_type, None, entry))
+    Ok(document_for_entry(org_id, kind, object_type, None, entry))
 }
 
-/// Builds the document that the OpenSearch backend indexes for a client.
+/// Builds the document that the `OpenSearch` backend indexes for a client.
 pub(crate) fn client_document(
     org_id: &str,
     org_name: &str,
@@ -177,7 +181,7 @@ pub(crate) fn client_document(
     document_for_entry(org_id, &IndexKind::Client, "client", None, entry)
 }
 
-/// Builds the document that the OpenSearch backend indexes for a data bag
+/// Builds the document that the `OpenSearch` backend indexes for a data bag
 /// item.
 pub(crate) fn data_bag_item_document(
     org_id: &str,
@@ -264,10 +268,19 @@ fn node_entry(node: StoredNode) -> Result<SearchEntry, ApiError> {
     })
 }
 
+/// Whether run-list entries are expanded into extra searchable fields.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum RunList {
+    /// Index the run list as declared.
+    Plain,
+    /// Expand roles and recipes into their own fields.
+    Expanded,
+}
+
 fn object_entries(
     objects: Vec<StoredObject>,
     path: &str,
-    expand_run_list: bool,
+    expand_run_list: RunList,
 ) -> Result<Vec<SearchEntry>, ApiError> {
     objects
         .into_iter()
@@ -278,12 +291,12 @@ fn object_entries(
 fn object_entry(
     object: StoredObject,
     path: &str,
-    expand_run_list: bool,
+    expand_run_list: RunList,
 ) -> Result<SearchEntry, ApiError> {
     let raw: Value =
         serde_json::from_str(&object.serialized_object).map_err(|_| ApiError::internal())?;
     let mut fields = expand::flatten(&raw);
-    if expand_run_list {
+    if expand_run_list == RunList::Expanded {
         expand::add_run_list_expansions(&raw, &mut fields);
     }
     Ok(SearchEntry {
@@ -482,7 +495,7 @@ pub(crate) async fn index_object(
     kind: IndexKind,
     object: &StoredObject,
 ) {
-    match object_document(&org.id, kind, object) {
+    match object_document(&org.id, &kind, object) {
         Ok(document) => log_error(
             state.search.index(&document).await.map(|_| ()),
             "object index",

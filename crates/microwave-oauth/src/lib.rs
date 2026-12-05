@@ -1,4 +1,4 @@
-//! OC-ID compatible OAuth2 and identity surface.
+//! OC-ID compatible `OAuth2` and identity surface.
 
 mod applications;
 mod csrf;

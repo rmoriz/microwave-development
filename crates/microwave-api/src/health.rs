@@ -23,19 +23,26 @@ const MAX_STALE_AGE: Duration = Duration::from_secs(5);
 /// Keep diagnostics short and single-line.
 const MAX_DETAIL_LEN: usize = 240;
 
+/// The outcome of one dependency probe.
 #[derive(Debug, Clone)]
 pub struct DependencyProbe {
+    /// Dependency name as it appears in the `upstreams` document.
     pub name: &'static str,
+    /// `pong` when the probe succeeded, `fail` otherwise.
     pub status: &'static str,
+    /// Single-line diagnostic, credentials redacted and length bounded.
     pub detail: String,
 }
 
+/// One probe result per dependency, taken together.
 #[derive(Debug, Clone)]
 pub struct DependencySnapshot {
+    /// Probe results, in metadata, search, object-store order.
     pub probes: Vec<DependencyProbe>,
 }
 
 impl DependencySnapshot {
+    /// Whether every probe answered `pong`.
     pub fn healthy(&self) -> bool {
         self.probes.iter().all(|probe| probe.status == "pong")
     }
@@ -71,11 +78,12 @@ impl DependencySnapshot {
 /// that probe and reuse its result. Once a snapshot exists it is served
 /// immediately while an expired snapshot is refreshed in the background, so an
 /// unauthenticated `/_status` burst cannot multiply dependency probes.
-#[derive(Clone)]
+#[derive(Debug, Clone)]
 pub struct HealthCache {
     inner: Arc<HealthCacheInner>,
 }
 
+#[derive(Debug)]
 struct HealthCacheInner {
     ttl: Duration,
     cached: Mutex<Option<(Instant, Arc<DependencySnapshot>)>>,
@@ -99,10 +107,12 @@ impl Default for HealthCache {
 }
 
 impl HealthCache {
+    /// A cache with the default one-second freshness window.
     pub fn new() -> Self {
         Self::with_ttl(DEFAULT_TTL)
     }
 
+    /// A cache with an explicit freshness window.
     pub fn with_ttl(ttl: Duration) -> Self {
         Self {
             inner: Arc::new(HealthCacheInner {
@@ -119,9 +129,9 @@ impl HealthCache {
             .inner
             .cached
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         guard.as_ref().and_then(|(taken_at, snapshot)| {
-            (taken_at.elapsed() < self.inner.ttl).then(|| snapshot.clone())
+            (taken_at.elapsed() < self.inner.ttl).then(|| Arc::clone(snapshot))
         })
     }
 
@@ -130,9 +140,9 @@ impl HealthCache {
         self.inner
             .cached
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .as_ref()
-            .map(|(_, snapshot)| snapshot.clone())
+            .map(|(_, snapshot)| Arc::clone(snapshot))
     }
 
     /// Return the previous snapshot only while it is younger than the absolute
@@ -143,9 +153,9 @@ impl HealthCache {
             .inner
             .cached
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         guard.as_ref().and_then(|(taken_at, snapshot)| {
-            (taken_at.elapsed() <= max_age).then(|| snapshot.clone())
+            (taken_at.elapsed() <= max_age).then(|| Arc::clone(snapshot))
         })
     }
 
@@ -154,10 +164,16 @@ impl HealthCache {
             .inner
             .cached
             .lock()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         *guard = Some((Instant::now(), snapshot));
     }
 
+    /// The current probe snapshot, refreshing it when the freshness window has
+    /// passed.
+    ///
+    /// A stale-but-recent snapshot is returned immediately while one background
+    /// task refreshes it; with no snapshot at all the caller waits for a fresh
+    /// probe.
     pub async fn snapshot(
         &self,
         store: &Arc<dyn MetadataStore>,
@@ -213,7 +229,7 @@ async fn collect(
 ) -> DependencySnapshot {
     let metadata = probe_metadata(store.as_ref());
     let search_probe = probe_search(search);
-    let object = object_store.clone();
+    let object = Arc::clone(object_store);
     let object_probe = async move {
         // `spawn_blocking` tasks cannot be cancelled. The built-in local and
         // S3 stores bound their own I/O; a custom store that hangs beyond the
@@ -369,11 +385,13 @@ mod tests {
                 .inner
                 .cached
                 .lock()
-                .unwrap_or_else(|poisoned| poisoned.into_inner());
-            *guard = Some((
-                Instant::now() - MAX_STALE_AGE - Duration::from_secs(1),
-                snapshot(),
-            ));
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let taken_at = Instant::now()
+                .checked_sub(MAX_STALE_AGE)
+                .expect("test clock is later than the staleness ceiling")
+                .checked_sub(Duration::from_secs(1))
+                .expect("test clock is later than the staleness ceiling");
+            *guard = Some((taken_at, snapshot()));
         }
 
         assert!(cache.fresh().is_none());

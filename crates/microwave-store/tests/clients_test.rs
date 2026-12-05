@@ -1,4 +1,7 @@
-use microwave_store::{ActorType, SqliteStore};
+//! Client provisioning: key material, validator flags and the groups a
+//! provisioned client is granted.
+
+use microwave_store::{ActorType, Admin, SqliteStore, Validator};
 
 #[test]
 fn provisioned_creation_writes_the_key_and_both_groups() {
@@ -14,8 +17,8 @@ fn provisioned_creation_writes_the_key_and_both_groups() {
         .create_client_provisioned(
             &org.id,
             "web1",
-            false,
-            true,
+            Validator::No,
+            Admin::Yes,
             Some(&org.authz_id),
             Some("PUBLIC-KEY"),
         )
@@ -42,7 +45,7 @@ fn a_failed_provisioned_creation_leaves_no_client_row() {
     let org = store.create_org("acme", "Acme").unwrap();
     // No `clients` container: the transaction fails before the row is written.
     assert!(store
-        .create_client_provisioned(&org.id, "web1", false, false, None, Some("KEY"))
+        .create_client_provisioned(&org.id, "web1", Validator::No, Admin::No, None, Some("KEY"))
         .is_err());
     assert!(store.find_client(&org.id, "web1").unwrap().is_none());
 }

@@ -9,6 +9,7 @@ use axum::http::{header, Request, StatusCode};
 use axum::response::Response;
 use microwave_api::AppState;
 use microwave_crypto::SignVersion;
+use microwave_store::Frozen;
 use serde_json::{json, Value};
 use tower::ServiceExt;
 
@@ -22,7 +23,7 @@ async fn request(app: &axum::Router, method: &str, path: &str, body: &[u8]) -> R
             "pivotal",
         ))
         .await
-        .unwrap()
+        .expect("the router handles the signed request")
 }
 
 async fn create_org(app: &axum::Router) {
@@ -33,7 +34,11 @@ async fn create_org(app: &axum::Router) {
         br#"{"name":"acme","full_name":"Acme Corp"}"#,
     )
     .await;
-    assert_eq!(response.status(), StatusCode::CREATED);
+    assert_eq!(
+        response.status(),
+        StatusCode::CREATED,
+        "creating the acme fixture organization must succeed"
+    );
 }
 
 async fn create_node(app: &axum::Router, name: &str) {
@@ -42,9 +47,13 @@ async fn create_node(app: &axum::Router, name: &str) {
         "chef_environment": "_default",
         "run_list": [],
     }))
-    .unwrap();
+    .expect("the node fixture serializes");
     let response = request(app, "POST", "/organizations/acme/nodes", &body).await;
-    assert_eq!(response.status(), StatusCode::CREATED);
+    assert_eq!(
+        response.status(),
+        StatusCode::CREATED,
+        "creating the {name} fixture node must succeed"
+    );
 }
 
 async fn create_role(app: &axum::Router, body: Value) {
@@ -52,10 +61,14 @@ async fn create_role(app: &axum::Router, body: Value) {
         app,
         "POST",
         "/organizations/acme/roles",
-        &serde_json::to_vec(&body).unwrap(),
+        &serde_json::to_vec(&body).expect("the role fixture serializes"),
     )
     .await;
-    assert_eq!(response.status(), StatusCode::CREATED);
+    assert_eq!(
+        response.status(),
+        StatusCode::CREATED,
+        "creating a role from {body} must succeed"
+    );
 }
 
 async fn create_environment(app: &axum::Router, name: &str, constraints: Value) {
@@ -63,9 +76,13 @@ async fn create_environment(app: &axum::Router, name: &str, constraints: Value) 
         "name": name,
         "cookbook_versions": constraints,
     }))
-    .unwrap();
+    .expect("the environment fixture serializes");
     let response = request(app, "POST", "/organizations/acme/environments", &body).await;
-    assert_eq!(response.status(), StatusCode::CREATED);
+    assert_eq!(
+        response.status(),
+        StatusCode::CREATED,
+        "creating the {name} fixture environment must succeed"
+    );
 }
 
 async fn body_json(response: Response) -> Value {
@@ -82,10 +99,10 @@ async fn anon_request(app: &axum::Router, method: &str, path: &str) -> Response 
                 .uri(path)
                 .header("x-chef-version", "19.0.0")
                 .body(Body::empty())
-                .unwrap(),
+                .expect("the request builder accepts the method and URI"),
         )
         .await
-        .unwrap()
+        .expect("the router handles the anonymous request")
 }
 
 fn state() -> AppState {
@@ -93,8 +110,16 @@ fn state() -> AppState {
 }
 
 fn seed_cookbook(state: &AppState, name: &str, version: &str, recipes: &[&str]) {
-    let pivotal = state.sqlite().find_user("pivotal").unwrap().unwrap();
-    let org = state.sqlite().find_org("acme").unwrap().unwrap();
+    let pivotal = state
+        .sqlite()
+        .find_user("pivotal")
+        .expect("the user lookup runs")
+        .expect("the pivotal fixture user exists");
+    let org = state
+        .sqlite()
+        .find_org("acme")
+        .expect("the organization lookup runs")
+        .expect("the acme fixture organization exists");
     let files: Vec<Value> = recipes
         .iter()
         .map(|recipe| json!({ "name": format!("recipes/{recipe}.rb"), "path": format!("recipes/{recipe}.rb") }))
@@ -115,12 +140,12 @@ fn seed_cookbook(state: &AppState, name: &str, version: &str, recipes: &[&str]) 
             &org.id,
             name,
             version,
-            &serde_json::to_string(&manifest).unwrap(),
+            &serde_json::to_string(&manifest).expect("the cookbook manifest serializes"),
             &[],
-            false,
+            Frozen::No,
             &pivotal.authz_id,
         )
-        .unwrap();
+        .expect("creating the fixture cookbook version succeeds");
 }
 
 #[tokio::test]
@@ -184,7 +209,7 @@ async fn identifiers_are_get_only() {
         &app,
         "POST",
         "/organizations/acme/nodes/web1/_identifiers",
-        br#"{}"#,
+        br"{}",
     )
     .await;
     assert_eq!(response.status(), StatusCode::METHOD_NOT_ALLOWED);
@@ -275,10 +300,14 @@ async fn identifiers_gate_does_not_shadow_mutating_routes() {
     let app = support::app(state);
     create_org(&app).await;
 
-    // These paths share the generic `_identifiers` shape but are real
-    // mutating routes. Without `X-Ops-Userid` they must be rejected before
-    // routing (401), and with a signature they must reach their handlers
-    // instead of being forwarded without an AuthContext (500).
+    assert_anonymous_mutations_are_rejected(&app).await;
+    exercise_data_bag_item_named_identifiers(&app).await;
+    assert_mutation_routes_reach_their_handlers(&app).await;
+}
+
+/// These paths share the generic `_identifiers` shape but are real mutating
+/// routes. Without `X-Ops-Userid` they must be rejected before routing (401).
+async fn assert_anonymous_mutations_are_rejected(app: &axum::Router) {
     for (method, path) in [
         ("PUT", "/organizations/acme/data/secrets/_identifiers"),
         ("DELETE", "/organizations/acme/data/secrets/_identifiers"),
@@ -296,99 +325,147 @@ async fn identifiers_gate_does_not_shadow_mutating_routes() {
             "/organizations/acme/cookbook_artifacts/book/_identifiers",
         ),
     ] {
-        let response = anon_request(&app, method, path).await;
+        let response = anon_request(app, method, path).await;
         assert_eq!(
             response.status(),
             StatusCode::UNAUTHORIZED,
             "{method} {path}"
         );
     }
+}
 
-    // A data bag item legitimately named `_identifiers` still works.
+/// A data bag item legitimately named `_identifiers` still works.
+async fn exercise_data_bag_item_named_identifiers(app: &axum::Router) {
     let response = request(
-        &app,
+        app,
         "POST",
         "/organizations/acme/data",
         br#"{"name":"secrets"}"#,
     )
     .await;
-    assert_eq!(response.status(), StatusCode::CREATED);
+    assert_eq!(
+        response.status(),
+        StatusCode::CREATED,
+        "creating the secrets data bag must succeed"
+    );
 
     let response = request(
-        &app,
+        app,
         "POST",
         "/organizations/acme/data/secrets",
         br#"{"id":"_identifiers","value":"one"}"#,
     )
     .await;
-    assert_eq!(response.status(), StatusCode::CREATED);
+    assert_eq!(
+        response.status(),
+        StatusCode::CREATED,
+        "creating the _identifiers data bag item must succeed"
+    );
 
     let response = request(
-        &app,
+        app,
         "GET",
         "/organizations/acme/data/secrets/_identifiers",
         b"",
     )
     .await;
-    assert_eq!(response.status(), StatusCode::OK);
-    assert_eq!(body_json(response).await["value"], "one");
+    assert_eq!(
+        response.status(),
+        StatusCode::OK,
+        "reading the _identifiers data bag item must succeed"
+    );
+    assert_eq!(
+        body_json(response).await["value"],
+        "one",
+        "the item carries the value it was created with"
+    );
 
     let response = request(
-        &app,
+        app,
         "PUT",
         "/organizations/acme/data/secrets/_identifiers",
         br#"{"id":"_identifiers","value":"two"}"#,
     )
     .await;
-    assert_eq!(response.status(), StatusCode::OK);
-    assert_eq!(body_json(response).await["value"], "two");
+    assert_eq!(
+        response.status(),
+        StatusCode::OK,
+        "updating the _identifiers data bag item must succeed"
+    );
+    assert_eq!(
+        body_json(response).await["value"],
+        "two",
+        "the item carries the updated value"
+    );
 
     let response = request(
-        &app,
+        app,
         "DELETE",
         "/organizations/acme/data/secrets/_identifiers",
         b"",
     )
     .await;
-    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        response.status(),
+        StatusCode::OK,
+        "deleting the _identifiers data bag item must succeed"
+    );
+}
 
-    // Signed requests to cookbook/artifact versions named `_identifiers`
-    // reach their handlers and fail validation instead of returning 500.
+/// Signed requests to cookbook/artifact versions named `_identifiers` reach
+/// their handlers and fail validation instead of returning 500.
+async fn assert_mutation_routes_reach_their_handlers(app: &axum::Router) {
     let response = request(
-        &app,
+        app,
         "PUT",
         "/organizations/acme/cookbooks/apache/_identifiers",
-        br#"{}"#,
+        br"{}",
     )
     .await;
-    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(
+        response.status(),
+        StatusCode::BAD_REQUEST,
+        "the cookbook version route validates the body"
+    );
 
     let response = request(
-        &app,
+        app,
         "DELETE",
         "/organizations/acme/cookbooks/apache/_identifiers",
         b"",
     )
     .await;
-    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(
+        response.status(),
+        StatusCode::BAD_REQUEST,
+        "the cookbook version route rejects the missing version"
+    );
 
     let response = request(
-        &app,
+        app,
         "PUT",
         "/organizations/acme/cookbook_artifacts/book/_identifiers",
         br#"{"identifier":"_identifiers"}"#,
     )
     .await;
-    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    assert_eq!(
+        response.status(),
+        StatusCode::BAD_REQUEST,
+        "the cookbook artifact route validates the body"
+    );
 
     let response = request(
-        &app,
+        app,
         "DELETE",
         "/organizations/acme/cookbook_artifacts/book/_identifiers",
         b"",
     )
     .await;
-    assert_eq!(response.status(), StatusCode::NOT_FOUND);
+    assert_eq!(
+        response.status(),
+        StatusCode::NOT_FOUND,
+        "the cookbook artifact does not exist"
+    );
 }
 
 #[tokio::test]
@@ -519,7 +596,7 @@ async fn controls_is_gone_for_every_method_and_credential() {
     create_org(&app).await;
 
     for method in ["POST", "GET", "PUT", "DELETE"] {
-        let response = request(&app, method, "/organizations/acme/controls", br#"{}"#).await;
+        let response = request(&app, method, "/organizations/acme/controls", br"{}").await;
         assert_eq!(response.status(), StatusCode::GONE, "method {method}");
         assert_eq!(
             body_json(response).await,
@@ -761,7 +838,7 @@ async fn role_environments_is_get_only() {
         &app,
         "PUT",
         "/organizations/acme/roles/web/environments",
-        br#"{}"#,
+        br"{}",
     )
     .await;
     assert_eq!(response.status(), StatusCode::METHOD_NOT_ALLOWED);

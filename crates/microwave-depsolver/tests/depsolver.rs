@@ -1,3 +1,4 @@
+//! Dependency solver behaviour, driven through the public API with fixture cookbooks.
 use microwave_depsolver::{Constraint, Goal, NoSolution, SolveError, SolveOptions, Version, World};
 use std::collections::BTreeMap;
 use std::time::Duration;

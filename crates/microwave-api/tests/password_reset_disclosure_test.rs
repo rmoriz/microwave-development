@@ -1,3 +1,6 @@
+//! Password reset responses never echo the reset token unless disclosure is
+//! explicitly enabled.
+
 mod support;
 
 use axum::http::{header, StatusCode};

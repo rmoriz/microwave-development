@@ -34,17 +34,18 @@ pub use compression::{
     decode_serialized, decode_serialized_optional, encode_serialized, encode_serialized_optional,
     Compression, COMPRESSED_PREFIX, MAX_DECOMPRESSED_BYTES,
 };
-pub use cookbooks::{parse_version, StoredCookbookVersion};
+pub use cookbooks::{parse_version, Frozen, StoredCookbookVersion};
 pub use derivations::{cookbook_dependencies, environment_constraints};
 pub use identity::{
-    ActorKey, ActorType, Client, NewUserProvision, Org, Principal, User, UserPatch, UserProfile,
+    ActorKey, ActorType, Admin, Client, NewUserProvision, Org, Principal, RecoveryAuthentication,
+    User, UserPatch, UserProfile, Validator,
 };
-pub use maintenance::MAINTENANCE_KV_KEY;
+pub use maintenance::{MaintenanceMode, MAINTENANCE_KV_KEY};
 pub use membership::Invitation;
 pub use migration::*;
 pub use oauth::{
-    validate_redirect_uri, OAuthAccessGrant, OAuthAccessToken, OAuthApplication,
-    ID_SESSION_TTL_SECONDS,
+    validate_redirect_uri, Confidential, OAuthAccessGrant, OAuthAccessToken, OAuthApplication,
+    RefreshToken, ID_SESSION_TTL_SECONDS,
 };
 pub use objects::{NewNode, StoredDataBagItem, StoredNode, StoredObject};
 pub use policies::{

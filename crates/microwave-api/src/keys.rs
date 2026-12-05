@@ -1,3 +1,4 @@
+//! Actor keys for users and clients.
 use crate::chef_json::ChefJson;
 use crate::helpers::{base_url, is_superuser, organization, require_permission};
 use crate::{ApiError, AppState, AuthContext};
@@ -10,6 +11,7 @@ use microwave_crypto::parse_public_key_pem;
 use microwave_store::{ActorKey, ActorType, Permission};
 use serde_json::{json, Value};
 
+/// Build the router for the user and client actor key endpoints.
 pub fn routes() -> Router<AppState> {
     Router::new()
         .route(

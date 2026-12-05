@@ -25,12 +25,33 @@ pub struct TenantSnapshot {
     pub by_org: HashMap<String, Arc<dyn ObjectStore + Send + Sync>>,
 }
 
+impl std::fmt::Debug for TenantSnapshot {
+    /// Reports which organizations have a store and the buckets behind
+    /// `default` and `health`; the stores themselves have no `Debug`.
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("TenantSnapshot")
+            .field(
+                "default",
+                &self.default.as_ref().and_then(|store| store.bucket()),
+            )
+            .field(
+                "health",
+                &self.health.as_ref().and_then(|store| store.bucket()),
+            )
+            .field("by_org", &self.by_org.keys().collect::<Vec<_>>())
+            .finish()
+    }
+}
+
 /// Routes every call to the store of the calling organization.
+#[derive(Debug)]
 pub struct RoutingObjectStore {
     snapshot: ArcSwap<TenantSnapshot>,
 }
 
 impl RoutingObjectStore {
+    /// Start with `snapshot` installed.
     pub fn new(snapshot: TenantSnapshot) -> Self {
         Self {
             snapshot: ArcSwap::from_pointee(snapshot),

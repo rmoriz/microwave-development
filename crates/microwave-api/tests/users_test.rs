@@ -1,3 +1,6 @@
+//! User management: creation, version-dependent key generation, validation
+//! and listing.
+
 mod support;
 
 use axum::http::{header, StatusCode};

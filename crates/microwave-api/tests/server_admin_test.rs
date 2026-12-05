@@ -18,7 +18,7 @@ async fn send(app: &axum::Router, method: &str, path: &str, body: &[u8], user: &
             user,
         ))
         .await
-        .unwrap()
+        .expect("the router handles the signed request")
         .status()
 }
 
@@ -28,12 +28,19 @@ const CREATE_BODY: &[u8] =
 /// Mirror what `ensure_superuser` does on a real boot: the bootstrap
 /// superuser inherits no `server-admins` ACEs on its own account.
 fn revoke_superuser_server_admin_aces(state: &microwave_api::AppState) {
-    let pivotal = state.sqlite().find_user("pivotal").unwrap().unwrap();
-    let group = state.sqlite().ensure_global_group("server-admins").unwrap();
+    let pivotal = state
+        .sqlite()
+        .find_user("pivotal")
+        .expect("the user lookup runs")
+        .expect("the pivotal fixture user exists");
+    let group = state
+        .sqlite()
+        .ensure_global_group("server-admins")
+        .expect("the server-admins group exists");
     state
         .sqlite()
         .revoke_group_acl(&pivotal.authz_id, &group.authz_id)
-        .unwrap();
+        .expect("revoking the superuser server-admin ACE succeeds");
 }
 
 #[tokio::test]

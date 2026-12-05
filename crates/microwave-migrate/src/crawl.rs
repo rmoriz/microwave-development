@@ -108,9 +108,8 @@ impl Fetcher {
             for item in ureq::tls::parse_pem(&pem) {
                 match item {
                     Ok(ureq::tls::PemItem::Certificate(cert)) => certs.push(cert),
-                    Ok(ureq::tls::PemItem::PrivateKey(_)) => {}
-                    // `PemItem` is non-exhaustive; future item kinds are not
-                    // trust anchors, so they are ignored like a private key.
+                    // Private keys and any future `PemItem` kinds are not
+                    // trust anchors, so they are ignored.
                     Ok(_) => {}
                     Err(error) => {
                         return Err(MigrateError::Config(format!(
@@ -341,7 +340,8 @@ pub(crate) fn store_blob(
         });
     }
 
-    let total = *downloaded_bytes + bytes.len() as u64;
+    let total =
+        *downloaded_bytes + u64::try_from(bytes.len()).expect("a byte length always fits in u64");
     if total > MAX_TOTAL_BLOB_BYTES {
         return Err(MigrateError::Config(format!(
             "cookbook blob download would exceed the {} GiB total limit; reduce the --org scope or copy the bookshelf separately",
@@ -515,7 +515,7 @@ pub(crate) fn cookbook_files(value: &Value) -> Vec<(String, Option<String>)> {
                     .entry(checksum)
                     .and_modify(|existing| {
                         if existing.is_none() {
-                            *existing = url.clone();
+                            existing.clone_from(&url);
                         }
                     })
                     .or_insert(url);
@@ -526,10 +526,7 @@ pub(crate) fn cookbook_files(value: &Value) -> Vec<(String, Option<String>)> {
 }
 
 fn path_for_signing(url: &str) -> &str {
-    let after_scheme = url
-        .find("://")
-        .map(|index| &url[index + 3..])
-        .unwrap_or(url);
+    let after_scheme = url.find("://").map_or(url, |index| &url[index + 3..]);
     match after_scheme.find('/') {
         Some(index) => {
             let path = &after_scheme[index..];
@@ -642,7 +639,8 @@ pub(crate) fn synthetic_i64(scope: &str) -> i64 {
     let digest = Sha256::digest(format!("microwave-migrate/from-api/v1/{scope}").as_bytes());
     let mut bytes = [0u8; 8];
     bytes.copy_from_slice(&digest[..8]);
-    (u64::from_be_bytes(bytes) & 0x7fff_ffff_ffff_ffff) as i64
+    i64::try_from(u64::from_be_bytes(bytes) & 0x7fff_ffff_ffff_ffff)
+        .expect("the value is masked to 63 bits")
 }
 
 /// Read a private key from a path and return it as a string.
@@ -663,9 +661,14 @@ pub(crate) fn encode_segment(segment: &str) -> String {
     for byte in segment.bytes() {
         match byte {
             b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' | b':' | b'@' => {
-                encoded.push(byte as char)
+                encoded.push(char::from(byte));
             }
-            _ => encoded.push_str(&format!("%{byte:02X}")),
+            _ => {
+                const HEX: &[u8; 16] = b"0123456789ABCDEF";
+                encoded.push('%');
+                encoded.push(char::from(HEX[usize::from(byte >> 4)]));
+                encoded.push(char::from(HEX[usize::from(byte & 0x0f)]));
+            }
         }
     }
     encoded

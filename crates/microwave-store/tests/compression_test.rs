@@ -1,5 +1,8 @@
+//! Serialized-object compression: which types are stored compressed, how the
+//! marker prefix round-trips and how incompressible bodies stay raw.
+
 use microwave_store::{
-    encode_serialized, Compression, NewNode, SqliteStore, StoreError, COMPRESSED_PREFIX,
+    encode_serialized, Compression, Frozen, NewNode, SqliteStore, StoreError, COMPRESSED_PREFIX,
 };
 use rusqlite::Connection;
 use tempfile::TempDir;
@@ -21,8 +24,8 @@ fn database(dir: &TempDir) -> std::path::PathBuf {
 fn fixture(store: &SqliteStore) -> (String, String) {
     let org = store
         .create_org("compression-org", "Compression Org")
-        .unwrap();
-    let creator = store.create_actor().unwrap();
+        .expect("create compression org");
+    let creator = store.create_actor().expect("create compression actor");
     for container in [
         "clients",
         "containers",
@@ -39,7 +42,7 @@ fn fixture(store: &SqliteStore) -> (String, String) {
     ] {
         store
             .create_container_for_org_with_acl(&org.id, container, &creator)
-            .unwrap();
+            .expect("create compression container");
     }
     (org.id, creator)
 }
@@ -58,20 +61,30 @@ fn seed(store: &SqliteStore) -> (String, String) {
                 creator_authz_id: &creator,
             },
         )
-        .unwrap();
+        .expect("seed node");
     store
         .create_role(&org_id, "web", ROLE_BODY, &creator)
-        .unwrap();
+        .expect("seed role");
     store
         .create_environment(&org_id, "prod", ENV_BODY, &creator)
-        .unwrap();
-    store.create_data_bag(&org_id, "secrets", &creator).unwrap();
+        .expect("seed environment");
+    store
+        .create_data_bag(&org_id, "secrets", &creator)
+        .expect("seed data bag");
     store
         .create_data_bag_item(&org_id, "secrets", "db", ITEM_BODY)
-        .unwrap();
+        .expect("seed data bag item");
     store
-        .create_cookbook_version(&org_id, "apt", "1.0.0", COOKBOOK_BODY, &[], false, &creator)
-        .unwrap();
+        .create_cookbook_version(
+            &org_id,
+            "apt",
+            "1.0.0",
+            COOKBOOK_BODY,
+            &[],
+            Frozen::No,
+            &creator,
+        )
+        .expect("seed cookbook version");
     store
         .create_cookbook_artifact_version(
             &org_id,
@@ -81,25 +94,25 @@ fn seed(store: &SqliteStore) -> (String, String) {
             &[],
             &creator,
         )
-        .unwrap();
+        .expect("seed cookbook artifact");
     store
         .create_policy_revision(&org_id, "base", "rev-1", POLICY_BODY, &creator)
-        .unwrap();
+        .expect("seed policy revision");
     store
         .create_policy_group(&org_id, "prod-group", GROUP_BODY, &creator)
-        .unwrap();
+        .expect("seed policy group");
     (org_id, creator)
 }
 
 fn raw_serialized(path: &std::path::Path, table: &str, name_column: &str, name: &str) -> String {
-    let connection = Connection::open(path).unwrap();
+    let connection = Connection::open(path).expect("open the database directly");
     connection
         .query_row(
             &format!("SELECT serialized_object FROM {table} WHERE {name_column} = ?1"),
             [name],
             |row| row.get(0),
         )
-        .unwrap()
+        .expect("read the raw serialized object")
 }
 
 #[test]

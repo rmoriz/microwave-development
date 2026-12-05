@@ -1,3 +1,6 @@
+//! Environment contract: create/update validation, rename identity, delete,
+//! and the `_default` method rules.
+
 mod support;
 
 use axum::http::{header, HeaderName, HeaderValue, StatusCode};
@@ -17,8 +20,12 @@ async fn create_org(app: &axum::Router) {
             "pivotal",
         ))
         .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::CREATED);
+        .expect("router accepts the signed request");
+    assert_eq!(
+        response.status(),
+        StatusCode::CREATED,
+        "organization should be created"
+    );
 }
 
 async fn request(app: &axum::Router, method: &str, path: &str, body: &[u8]) -> Response {
@@ -31,7 +38,7 @@ async fn request(app: &axum::Router, method: &str, path: &str, body: &[u8]) -> R
             "pivotal",
         ))
         .await
-        .unwrap()
+        .expect("router accepts the signed request")
 }
 
 async fn request_with_headers(
@@ -44,17 +51,20 @@ async fn request_with_headers(
     let mut request = support::signed_request(method, path, body, SignVersion::V1_3, "pivotal");
     for (name, value) in headers {
         request.headers_mut().insert(
-            HeaderName::from_bytes(name.as_bytes()).unwrap(),
-            HeaderValue::from_str(value).unwrap(),
+            HeaderName::from_bytes(name.as_bytes()).expect("header name is valid"),
+            HeaderValue::from_str(value).expect("header value is valid"),
         );
     }
-    app.clone().oneshot(request).await.unwrap()
+    app.clone()
+        .oneshot(request)
+        .await
+        .expect("router accepts the signed request")
 }
 
 async fn assert_error(response: Response, status: StatusCode, message: &str) {
-    assert_eq!(response.status(), status);
+    assert_eq!(response.status(), status, "unexpected status for {message}");
     let body = support::response_json(response).await;
-    assert_eq!(body, json!({ "error": [message] }));
+    assert_eq!(body, json!({ "error": [message] }), "unexpected error body");
 }
 
 async fn put_cookbook(app: &axum::Router, name: &str, version: &str) {
@@ -72,10 +82,16 @@ async fn put_cookbook(app: &axum::Router, name: &str, version: &str) {
         app,
         "PUT",
         &format!("/organizations/acme/cookbooks/{name}/{version}"),
-        serde_json::to_string(&manifest).unwrap().as_bytes(),
+        serde_json::to_string(&manifest)
+            .expect("manifest serializes")
+            .as_bytes(),
     )
     .await;
-    assert_eq!(response.status(), StatusCode::CREATED);
+    assert_eq!(
+        response.status(),
+        StatusCode::CREATED,
+        "cookbook {name} {version} should be created"
+    );
 }
 
 async fn solve(app: &axum::Router, environment: &str, run_list: Value) -> (StatusCode, Value) {
@@ -84,7 +100,9 @@ async fn solve(app: &axum::Router, environment: &str, run_list: Value) -> (Statu
         app,
         "POST",
         &format!("/organizations/acme/environments/{environment}/cookbook_versions"),
-        serde_json::to_string(&body).unwrap().as_bytes(),
+        serde_json::to_string(&body)
+            .expect("run list serializes")
+            .as_bytes(),
     )
     .await;
     let status = response.status();

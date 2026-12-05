@@ -1,3 +1,4 @@
+//! Request signing and verification for every supported sign version.
 use microwave_crypto::{
     decode_signature, sign_request, verify_request, AuthHeaders, CanonicalRequest, CryptoError,
     SignVersion,

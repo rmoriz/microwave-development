@@ -1,3 +1,6 @@
+//! Signed-request authentication: public routes, API version gates, and body
+//! tampering against a freshly built router.
+
 mod support;
 
 use axum::body::Body;
@@ -8,7 +11,7 @@ use microwave_api::{router, AppState};
 use microwave_config::Config;
 use microwave_crypto::{sign_request, CanonicalRequest, SignVersion};
 use microwave_objectstore::{LocalObjectStore, ObjectStore};
-use microwave_store::{ActorType, SqliteStore};
+use microwave_store::{ActorType, Admin, SqliteStore};
 use std::sync::Arc;
 use tower::ServiceExt;
 
@@ -16,13 +19,20 @@ const PRIVATE_KEY: &str = include_str!("../../microwave-crypto/tests/fixtures/te
 const PUBLIC_KEY: &str = include_str!("../../microwave-crypto/tests/fixtures/test_key_pub.pem");
 
 fn state_with_pivotal() -> AppState {
-    let store = Arc::new(SqliteStore::open_in_memory().unwrap());
+    let store = Arc::new(SqliteStore::open_in_memory().expect("in-memory store opens"));
     let user = store
-        .create_user("pivotal", "pivotal@example.com", "bcrypt", "h", "s", true)
-        .unwrap();
+        .create_user(
+            "pivotal",
+            "pivotal@example.com",
+            "bcrypt",
+            "h",
+            "s",
+            Admin::Yes,
+        )
+        .expect("superuser is created");
     store
         .add_actor_key(&user.id, ActorType::User, "default", PUBLIC_KEY)
-        .unwrap();
+        .expect("actor key is added");
     let mut config = Config::default();
     support::disable_keygen(&mut config);
     config.object_store.secret = Some("test".into());
@@ -31,7 +41,7 @@ fn state_with_pivotal() -> AppState {
         "test",
         "http://0.0.0.0:8000",
     ));
-    AppState::from_sqlite(store, Arc::new(config), object_store).unwrap()
+    AppState::from_sqlite(store, Arc::new(config), object_store).expect("state accepts the store")
 }
 
 fn signed_headers(
@@ -51,7 +61,7 @@ fn signed_headers(
         api_version: Some("2"),
         version,
     };
-    let signed = sign_request(PRIVATE_KEY, &request).unwrap();
+    let signed = sign_request(PRIVATE_KEY, &request).expect("request is signed");
     let sign = match version {
         SignVersion::V1_0 => "algorithm=sha1;version=1.0;",
         SignVersion::V1_1 => "algorithm=sha1;version=1.1;",
@@ -68,7 +78,7 @@ fn signed_headers(
     for (index, chunk) in encoded.as_bytes().chunks(60).enumerate() {
         headers.push((
             format!("x-ops-authorization-{}", index + 1),
-            String::from_utf8(chunk.to_vec()).unwrap(),
+            String::from_utf8(chunk.to_vec()).expect("base64 output is ASCII"),
         ));
     }
     headers
@@ -85,7 +95,9 @@ fn request(
     for (name, value) in signed_headers(method, path, body, version, user_id) {
         builder = builder.header(name, value);
     }
-    builder.body(Body::from(body)).unwrap()
+    builder
+        .body(Body::from(body))
+        .expect("request body is valid")
 }
 
 #[tokio::test]

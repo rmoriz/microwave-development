@@ -1,5 +1,5 @@
 //! Verifies that Chef/Lucene grammar constructs are rendered into the
-//! OpenSearch `content` query in the same form as upstream `chef_lucene.peg`.
+//! `OpenSearch` `content` query in the same form as upstream `chef_lucene.peg`.
 
 mod support;
 

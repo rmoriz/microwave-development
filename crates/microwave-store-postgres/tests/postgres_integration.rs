@@ -7,10 +7,11 @@
 
 use microwave_metrics::Metrics;
 use microwave_store::{
-    ActorType, ArtifactRepository, AuthzRepository, Compression, CookbookRepository, GroupMembers,
-    HealthRepository, IdentityRepository, KvRepository, MembershipRepository, NewNode,
-    OAuthRepository, ObjectRepository, Permission, PolicyRepository, SandboxRepository,
-    SecretsRepository, StoreError, UserProfile, COMPRESSED_PREFIX,
+    ActorType, Admin, ArtifactRepository, AuthzRepository, Compression, Confidential,
+    CookbookRepository, Frozen, GroupMembers, HealthRepository, IdentityRepository, KvRepository,
+    MaintenanceMode, MembershipRepository, NewNode, OAuthRepository, ObjectRepository, Permission,
+    PolicyRepository, RefreshToken, SandboxRepository, SecretsRepository, StoreError, UserProfile,
+    Validator, COMPRESSED_PREFIX,
 };
 use microwave_store_postgres::PostgresStore;
 use sqlx::Row;
@@ -115,6 +116,10 @@ fn ensure_postgres_schema(url: &str) {
 /// Returns `None` (after printing a skip message) only when no test database
 /// was configured. A configured database that cannot be reached or migrated is
 /// a hard failure: silently skipping would hide broken migrations.
+#[expect(
+    clippy::print_stderr,
+    reason = "the skip notice must appear in `cargo test` output; `allow-print-in-tests` only covers `#[test]` functions, not this shared helper"
+)]
 async fn test_store() -> Option<PostgresStore> {
     let Some(url) = test_url() else {
         eprintln!(
@@ -204,6 +209,10 @@ fn is_32_hex(value: &str) -> bool {
     value.len() == 32 && value.bytes().all(|byte| byte.is_ascii_hexdigit())
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "one linear identity scenario over a shared progress fixture; the order of create, read, update and delete calls is what the assertions check"
+)]
 #[tokio::test]
 async fn creates_orgs_users_clients_and_keys() {
     let Some(store) = test_store().await else {
@@ -235,7 +244,7 @@ async fn creates_orgs_users_clients_and_keys() {
             "bcrypt",
             "$2b$12$hash",
             "salt",
-            false,
+            Admin::No,
             &profile,
         )
         .await
@@ -274,13 +283,18 @@ async fn creates_orgs_users_clients_and_keys() {
             "bcrypt",
             "$2b$12$other",
             "salt",
-            false,
+            Admin::No,
         )
         .await;
     assert!(matches!(duplicate, Err(StoreError::Conflict(_))));
 
     let client = store
-        .create_client(&org.id, &format!("client-{}", suffix()), true, false)
+        .create_client(
+            &org.id,
+            &format!("client-{}", suffix()),
+            Validator::Yes,
+            Admin::No,
+        )
         .await
         .expect("create client");
     assert!(is_32_hex(&client.authz_id));
@@ -408,7 +422,7 @@ async fn checks_acls_through_nested_groups() {
             "bcrypt",
             "$2b$12$hash",
             "salt",
-            false,
+            Admin::No,
         )
         .await
         .expect("create group member user");
@@ -482,7 +496,7 @@ async fn times_node_operations_with_the_postgres_label() {
     };
     let fixture = fixture(&store).await;
     let metrics = std::sync::Arc::new(Metrics::new());
-    store.set_metrics(metrics.clone());
+    store.set_metrics(std::sync::Arc::clone(&metrics));
     let node = || NewNode {
         name: "timed-node",
         body: r#"{"name":"timed-node"}"#,
@@ -517,6 +531,10 @@ async fn times_node_operations_with_the_postgres_label() {
     assert_eq!(error.operation, "create_node");
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "one linear object-storage scenario over a single org fixture; the CRUD calls build on each other and their order is asserted"
+)]
 #[tokio::test]
 async fn performs_nodes_roles_environments_and_data_bag_crud() {
     let Some(store) = test_store().await else {
@@ -989,7 +1007,7 @@ async fn stores_cookbook_versions_with_checksums() {
             "1.2.3",
             r#"{"recipes":[{"name":"default.rb","checksum":"0000000000000000000000000000002a","path":"recipes/default.rb","specificity":"default"}]}"#,
             &checksums,
-            true,
+            Frozen::Yes,
             &fixture.creator_authz_id,
         )
         .await
@@ -1024,7 +1042,7 @@ async fn stores_cookbook_versions_with_checksums() {
             "1.2.3",
             "{}",
             &checksums,
-            false,
+            Frozen::No,
             &fixture.creator_authz_id,
         )
         .await;
@@ -1171,12 +1189,16 @@ async fn create_test_user(store: &PostgresStore) -> microwave_store::User {
             "bcrypt",
             "$2b$12$hash",
             "salt",
-            false,
+            Admin::No,
         )
         .await
         .expect("create user")
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "one linear scenario that first violates each constraint and then repairs it; the repair steps depend on the state left by the violations"
+)]
 #[tokio::test]
 async fn enforces_authz_entity_policy_and_artifact_constraints() {
     let Some(store) = test_store().await else {
@@ -1360,6 +1382,10 @@ async fn enforces_authz_entity_policy_and_artifact_constraints() {
     .expect("valid policy association");
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "one linear membership scenario: the assertions depend on the order of the add, remove and invitation calls, and splitting the flow would hide that order"
+)]
 #[tokio::test]
 async fn manages_membership_and_invitations() {
     let Some(store) = test_store().await else {
@@ -1423,7 +1449,10 @@ async fn manages_membership_and_invitations() {
         .list_group_members(&org.id, &users_group.authz_id)
         .await
         .expect("list users group members");
-    assert!(members.users.is_empty());
+    assert!(
+        members.users.is_empty(),
+        "the users group must have no user members"
+    );
     assert_eq!(members.groups, vec![user.id.clone()]);
 
     let entries = store
@@ -1713,7 +1742,10 @@ async fn manages_cookbook_artifacts() {
         .await
         .expect("delete last artifact version");
     assert_eq!(deleted.id, second.id);
-    assert!(purged.is_empty());
+    assert!(
+        purged.is_empty(),
+        "deleting the last version purges nothing"
+    );
     assert!(store
         .find_cookbook_artifact(&fixture.org_id, "apache")
         .await
@@ -1727,6 +1759,10 @@ async fn manages_cookbook_artifacts() {
     ));
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "one linear OAuth lifecycle over a single application fixture; splitting it would hide the order in which tokens are issued, used and revoked"
+)]
 #[tokio::test]
 async fn manages_oauth_applications_tokens_sessions_and_resets() {
     let Some(store) = test_store().await else {
@@ -1734,7 +1770,12 @@ async fn manages_oauth_applications_tokens_sessions_and_resets() {
     };
     let name = format!("app-{}", suffix());
     let app = store
-        .create_oauth_application(&name, "https://example.test/callback", "profile", false)
+        .create_oauth_application(
+            &name,
+            "https://example.test/callback",
+            "profile",
+            Confidential::No,
+        )
         .await
         .expect("create oauth application");
     assert!(!app.confidential);
@@ -1785,7 +1826,13 @@ async fn manages_oauth_applications_tokens_sessions_and_resets() {
         .is_some());
 
     let token = store
-        .create_oauth_access_token(&app.uid, app.id, "profile", Some(7200), true)
+        .create_oauth_access_token(
+            &app.uid,
+            app.id,
+            "profile",
+            Some(7200),
+            RefreshToken::Include,
+        )
         .await
         .expect("create token");
     assert_eq!(token.expires_in, Some(7200));
@@ -1991,7 +2038,8 @@ async fn overlapping_postgres_consumers_use_a_reset_token_exactly_once() {
     let id = suffix();
     let function_name = format!("block_reset_delete_{id}");
     let trigger_name = format!("block_reset_delete_trigger_{id}");
-    let lock_key = (uuid::Uuid::new_v4().as_u128() & 0x7fff_ffff_ffff_ffff) as i64;
+    let lock_key = i64::try_from(uuid::Uuid::new_v4().as_u128() & 0x7fff_ffff_ffff_ffff)
+        .expect("masking the top bit keeps the advisory lock key in i64 range");
     let ddl = format!(
         "CREATE FUNCTION {function_name}() RETURNS trigger
          LANGUAGE plpgsql AS $function$
@@ -2072,6 +2120,10 @@ async fn overlapping_postgres_consumers_use_a_reset_token_exactly_once() {
     assert!(results.contains(&Some("overlap-user".into())));
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "a single store surface exercised end to end; the few short assertions would each need the same fixture passed in"
+)]
 #[tokio::test]
 async fn stores_kv_and_secrets() {
     let Some(store) = test_store().await else {
@@ -2097,12 +2149,12 @@ async fn stores_kv_and_secrets() {
         .await
         .expect("maintenance default"));
     store
-        .set_maintenance_enabled(true)
+        .set_maintenance_enabled(MaintenanceMode::Enabled)
         .await
         .expect("enable maintenance");
     assert!(store.maintenance_enabled().await.expect("maintenance on"));
     store
-        .set_maintenance_enabled(false)
+        .set_maintenance_enabled(MaintenanceMode::Disabled)
         .await
         .expect("disable maintenance");
     assert!(!store.maintenance_enabled().await.expect("maintenance off"));
@@ -2290,11 +2342,14 @@ async fn deleting_org_removes_its_read_access_global_group_and_acl_rows() {
         .add_group_child(&read_access.authz_id, &child.authz_id)
         .await
         .expect("nest child group");
-    assert!(!store
-        .get_acl_entries(&read_access.authz_id)
-        .await
-        .expect("read access ACL rows")
-        .is_empty());
+    assert!(
+        !store
+            .get_acl_entries(&read_access.authz_id)
+            .await
+            .expect("read access ACL rows")
+            .is_empty(),
+        "nesting a child group must leave a group ACE behind"
+    );
 
     store.delete_org(&org.id).await.expect("delete org");
 
@@ -2321,6 +2376,10 @@ async fn deleting_org_removes_its_read_access_global_group_and_acl_rows() {
     }
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "sets up a failing trigger, runs the org deletion and inspects the rollback in one sequence; the steps only make sense in order"
+)]
 #[tokio::test]
 async fn org_deletion_rolls_back_when_global_group_cleanup_fails() {
     let Some(store) = test_store().await else {
@@ -2439,7 +2498,7 @@ async fn keeps_empty_sandboxes_and_supports_later_uploads() {
         .create_sandbox(&fixture.org_id, &[])
         .await
         .expect("create empty sandbox");
-    assert!(checks.is_empty());
+    assert!(checks.is_empty(), "an empty sandbox has no checksums");
     assert!(store
         .sandbox_exists(&fixture.org_id, &sandbox_id)
         .await
@@ -2449,11 +2508,14 @@ async fn keeps_empty_sandboxes_and_supports_later_uploads() {
         .await
         .expect("empty sandbox timestamp")
         .is_some());
-    assert!(store
-        .sandbox_checksums(&fixture.org_id, &sandbox_id)
-        .await
-        .expect("empty sandbox checksums")
-        .is_empty());
+    assert!(
+        store
+            .sandbox_checksums(&fixture.org_id, &sandbox_id)
+            .await
+            .expect("empty sandbox checksums")
+            .is_empty(),
+        "the stored empty sandbox must have no checksums"
+    );
     store
         .commit_sandbox(&fixture.org_id, &sandbox_id)
         .await
@@ -2509,6 +2571,10 @@ async fn backfills_legacy_sandboxes_from_uploaded_checksums() {
     );
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "one linear delete scenario: the same checksum must survive the first version and disappear with the second, so the order is the assertion"
+)]
 #[tokio::test]
 async fn retains_checksums_shared_between_versions() {
     let Some(store) = test_store().await else {
@@ -2534,7 +2600,7 @@ async fn retains_checksums_shared_between_versions() {
             "1.0.0",
             manifest,
             &checksums,
-            false,
+            Frozen::No,
             &fixture.creator_authz_id,
         )
         .await
@@ -2546,7 +2612,7 @@ async fn retains_checksums_shared_between_versions() {
             "2.0.0",
             manifest,
             &checksums,
-            false,
+            Frozen::No,
             &fixture.creator_authz_id,
         )
         .await
@@ -2556,7 +2622,10 @@ async fn retains_checksums_shared_between_versions() {
         .delete_cookbook_version(&fixture.org_id, "shared", "1.0.0")
         .await
         .expect("delete first version");
-    assert!(purged.is_empty());
+    assert!(
+        purged.is_empty(),
+        "a shared checksum keeps the other version alive"
+    );
     assert!(store
         .checksum_exists(&fixture.org_id, &checksum)
         .await
@@ -2579,7 +2648,10 @@ async fn retains_checksums_shared_between_versions() {
         .delete_cookbook_version(&fixture.org_id, "shared", "2.0.0")
         .await
         .expect("delete second version");
-    assert!(purged.is_empty());
+    assert!(
+        purged.is_empty(),
+        "a shared checksum keeps the other version alive"
+    );
     assert!(store
         .checksum_exists(&fixture.org_id, &checksum)
         .await
@@ -2614,7 +2686,7 @@ async fn retains_checksums_shared_between_versions() {
             "1.0.0",
             manifest,
             &checksums,
-            false,
+            Frozen::No,
             &fixture.creator_authz_id,
         )
         .await
@@ -2659,7 +2731,7 @@ async fn postgres_backfill_repairs_legacy_client_acl_once() {
         .await
         .unwrap();
     let client = store
-        .create_client_with_acl(&org.id, "web1", false, false, None)
+        .create_client_with_acl(&org.id, "web1", Validator::No, Admin::No, None)
         .await
         .unwrap();
     for permission in Permission::ALL {
@@ -2754,7 +2826,7 @@ async fn postgres_backfill_repairs_legacy_orgs_and_global_groups() {
     // itself, as group ACEs.
     let acl = store.get_acl(&group.authz_id).await.unwrap();
     for (_, actors, groups) in &acl {
-        assert!(actors.is_empty());
+        assert!(actors.is_empty(), "self grants are stored as group ACEs");
         assert_eq!(groups.len(), 1);
     }
 }

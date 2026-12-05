@@ -1,3 +1,11 @@
+//! `microwave-server`: the signed HTTP API, the `experimental` MCP surface and
+//! the object-store routing reloader.
+//!
+//! Startup follows a fixed order: configuration, TLS and its signal handlers,
+//! database bootstrap, secret bootstrap, the object-store snapshot, the
+//! listener, and finally the OTLP exporter. Every step fails fast, so a bad
+//! certificate, database URL or bucket never leaves a half-started server.
+
 mod bootstrap;
 mod object_store;
 mod quotas;
@@ -55,6 +63,10 @@ enum Command {
 }
 
 #[tokio::main]
+#[expect(
+    clippy::print_stdout,
+    reason = "`version` and `config` print their result, which is the command's output"
+)]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     tracing_subscriber::fmt()
         .with_env_filter(
@@ -75,237 +87,329 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             println!("{}", serde_json::to_string_pretty(&config)?);
         }
         Command::Serve { config, check } => {
-            let config_path = config.clone();
-            let mut config = Config::load(config.as_deref())?;
-            warn_implicit_mcp_superuser(&config);
-            // Load and validate the pair before touching the database so a bad
-            // certificate fails fast for both `serve` and `serve --check`.
-            let tls = if config.server.tls.is_enabled() {
-                Some(microwave_tls::load(&config.server.tls).map_err(|error| error.to_string())?)
+            let mode = if check {
+                ServeMode::Check
             } else {
-                None
+                ServeMode::Run
             };
-            let scheme = if tls.is_some() { "https" } else { "http" };
-            let reload_interval_seconds = config.server.tls.reload_interval_seconds;
-
-            // Build the rustls handle and install the SIGHUP handler before any
-            // database work, bootstrap, or listener bind. An early `kill -HUP`
-            // must never hit the default terminate action. The handler is
-            // installed for plain HTTP too and reports that there is nothing to
-            // reload, so a configured `ExecReload` stays safe.
-            let tls_config = tls
-                .as_ref()
-                .map(|tls| axum_server::tls_rustls::RustlsConfig::from_config(tls.config.clone()));
-            let tls_reloader = Arc::new(TlsReloader::new(
-                tls_config.clone(),
-                tls.as_ref()
-                    .map(|tls| (tls.cert_path.clone(), tls.key_path.clone())),
-            ));
-            // Filled once the store and the startup snapshot exist; the
-            // handler logs "reload not ready" until then.
-            let object_store_reload: Arc<tokio::sync::RwLock<Option<Arc<Reloader>>>> =
-                Arc::new(tokio::sync::RwLock::new(None));
-            spawn_sighup_handler(tls_reloader.clone(), object_store_reload.clone());
-            if reload_interval_seconds > 0 {
-                spawn_periodic_reloader(tls_reloader.clone(), reload_interval_seconds);
-            }
-
-            // Register SIGTERM/SIGINT before database bootstrap and the
-            // listener bind. The notification is retained if a signal arrives
-            // before the server waits for it, so `docker stop` during startup
-            // still drains instead of being a default terminate.
-            let shutdown = Arc::new(tokio::sync::Notify::new());
-            spawn_shutdown_handler(shutdown.clone());
-
-            // One registry for the whole process: the request middleware, the
-            // `/_stats` view and the OTLP recorder all record into it.
-            let metrics = Arc::new(Metrics::new());
-
-            let database_url = config.resolved_database_url();
-            let compression = store_compression(config.storage.compression);
-            let (store, sqlite): (Arc<dyn MetadataStore>, Option<Arc<SqliteStore>>) =
-                match config.database.driver {
-                    DatabaseDriver::Sqlite => {
-                        let path = sqlite_path(&database_url);
-                        let store = Arc::new(SqliteStore::open_with_compression(
-                            Path::new(path),
-                            compression,
-                        )?);
-                        store.set_metrics(metrics.clone());
-                        (store.clone(), Some(store))
-                    }
-                    DatabaseDriver::Postgres => {
-                        if !(database_url.starts_with("postgres://")
-                            || database_url.starts_with("postgresql://"))
-                        {
-                            return Err("database.driver = postgres requires database.url / \
-                                 MW_DATABASE__URL with a postgres:// URL"
-                                .into());
-                        }
-                        let store = Arc::new(
-                            PostgresStore::connect_with_compression_and_pool(
-                                &database_url,
-                                compression,
-                                config.database.pool_size,
-                            )
-                            .await?,
-                        );
-                        store.set_metrics(metrics.clone());
-                        (store, None)
-                    }
-                };
-            bootstrap::ensure_superuser(store.as_ref(), &config).await?;
-            bootstrap::upgrade_legacy_acls(store.as_ref(), &config).await?;
-            let webui_key = bootstrap::ensure_webui_key(&config, store.as_ref()).await?;
-            // Configuration and environment win over the stored header
-            // secret; loading it here fails startup when the stored value is
-            // malformed instead of failing the first export.
-            bootstrap::apply_otel_secrets(&mut config, store.as_ref()).await?;
-            let secret = match config.object_store.backend {
-                ObjectStoreBackend::Local => {
-                    let secret =
-                        bootstrap::ensure_object_store_secret(&config, store.as_ref()).await?;
-                    config.object_store.secret = Some(secret.clone());
-                    secret
-                }
-                // S3/Garage clients use presigned URLs directly, so there is
-                // no local bookshelf token secret to bootstrap. Credentials
-                // may still come from the secret store.
-                _ => {
-                    bootstrap::apply_bookshelf_secrets(&mut config, store.as_ref()).await?;
-                    config.object_store.secret.clone().unwrap_or_default()
-                }
-            };
-            store.set_quotas(quotas::resolve(&config, store.as_ref()).await?);
-            // Shared with the API verifier and the reloader, so a rotated
-            // local secret is honored by both sides of a reload.
-            let local_secret = Arc::new(arc_swap::ArcSwap::from_pointee(secret.clone()));
-            // Shared with the API, so an entry a reload adds applies to the
-            // next organization creation instead of the startup snapshot.
-            let quotas_config = Arc::new(arc_swap::ArcSwap::from_pointee(config.quotas.clone()));
-            let (object_store, router) =
-                build_timed_object_store(&config, &secret, store.as_ref(), metrics.clone()).await?;
-
-            if check {
-                // Never print the database URL: it may contain credentials.
-                let backend = match config.database.driver {
-                    DatabaseDriver::Sqlite => {
-                        format!("sqlite ({})", sqlite_path(&database_url))
-                    }
-                    DatabaseDriver::Postgres => "postgres".to_string(),
-                };
-                eprintln!(
-                    "serve: configuration ok (bind {}, scheme {scheme}, database backend {backend})",
-                    config.server.bind
-                );
-                // Report the state without initializing the provider: `--check`
-                // must never dial the collector.
-                eprintln!(
-                    "otel: {}",
-                    if config.otel.enabled {
-                        "enabled"
-                    } else {
-                        "disabled"
-                    }
-                );
-                return Ok(());
-            }
-
-            // Probe before the listener binds, with the exact stores the
-            // router will serve: a typo or a key without `HeadBucket` rights
-            // must fail startup just like it fails a reload.
-            verify_buckets(&config.object_store, &router.current()).await?;
-
-            // The boot id makes the ctl drop a status left by an older
-            // process. The status is published before the listener accepts,
-            // so a ctl that starts right after can rely on it.
-            let reloader = Arc::new(Reloader::new(
-                config_path,
-                store.clone(),
-                router,
-                PathBuf::from(&config.paths.data_dir),
-                Uuid::new_v4().to_string(),
-                local_secret.clone(),
-                quotas_config.clone(),
-            ));
-            if let Err(error) = reloader.write_boot_status().await {
-                tracing::warn!(%error, "failed to write the object store reload status");
-            }
-            let interval = config.object_store.reload_interval_seconds;
-            if interval > 0 {
-                reload::spawn_periodic_reloader(reloader.clone(), interval);
-            }
-            *object_store_reload.write().await = Some(reloader);
-
-            let bind = config.server.bind.clone();
-            let gauge_refresh_seconds = config.otel.gauge_refresh_seconds;
-            // Bind before the provider exists: a bind failure must not leave an
-            // initialized exporter behind with nothing to serve.
-            let listener = tokio::net::TcpListener::bind(&bind).await?;
-            let local_addr = listener.local_addr()?;
-
-            let indexing_mode = indexing_mode(config.search.backend);
-            let otel = if config.otel.enabled {
-                Some(microwave_otel::init(
-                    &config.otel,
-                    metrics.clone(),
-                    scheme,
-                    indexing_mode,
-                )?)
-            } else {
-                None
-            };
-
-            let state = match sqlite {
-                Some(sqlite) => {
-                    AppState::with_metrics(sqlite, Arc::new(config), object_store, metrics.clone())
-                }
-                None => {
-                    AppState::with_metrics(store, Arc::new(config), object_store, metrics.clone())
-                }
-            };
-            let mut state = match state {
-                Ok(state) => state,
-                Err(error) => {
-                    if let Some(otel) = otel {
-                        if let Err(error) = otel.shutdown().await {
-                            tracing::warn!(%error, "OTLP metric shutdown did not complete");
-                        }
-                    }
-                    return Err(error.into());
-                }
-            };
-            // The constructor seeded the handles from the config; use the ones
-            // the reloader updates instead.
-            state.local_bookshelf_secret = local_secret;
-            state.quotas = quotas_config;
-            let state = match webui_key {
-                Some(public_key_pem) => state.with_webui_key(public_key_pem),
-                None => state,
-            };
-            tracing::info!(%bind, %local_addr, scheme, "microwave-server listening");
-            let gauge_refresh = otel
-                .as_ref()
-                .map(|_| spawn_gauge_refresh(state.clone(), metrics, gauge_refresh_seconds));
-            let served = serve(state, listener, tls_config, shutdown).await;
-
-            // Stop sampling before the final flush, so the last export is not
-            // raced by a tick that still writes gauge values.
-            if let Some(gauge_refresh) = gauge_refresh {
-                gauge_refresh.abort();
-                let _ = gauge_refresh.await;
-            }
-            if let Some(otel) = otel {
-                // The guard applies `shutdown_timeout_ms` itself.
-                if let Err(error) = otel.shutdown().await {
-                    tracing::warn!(%error, "OTLP metric shutdown did not complete");
-                }
-            }
-            served?;
+            serve_command(config, mode).await?;
         }
     }
 
     Ok(())
+}
+
+/// The listener handles set up before database bootstrap.
+struct ReloadTasks {
+    /// rustls handle the TLS reloader swaps certificates into.
+    tls_config: Option<axum_server::tls_rustls::RustlsConfig>,
+    /// Slot the startup snapshot fills once it exists.
+    object_store: Arc<tokio::sync::RwLock<Option<Arc<Reloader>>>>,
+}
+
+/// Whether `serve` only validates the startup or also serves.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ServeMode {
+    /// Initialize storage and report the resolved facts, then exit.
+    Check,
+    /// Serve until SIGTERM/SIGINT.
+    Run,
+}
+
+/// Load the configuration, bootstrap the store, and serve until shutdown.
+async fn serve_command(
+    config: Option<PathBuf>,
+    mode: ServeMode,
+) -> Result<(), Box<dyn std::error::Error>> {
+    let config_path = config.clone();
+    let mut config = Config::load(config.as_deref())?;
+    warn_implicit_mcp_superuser(&config);
+    // Load and validate the pair before touching the database so a bad
+    // certificate fails fast for both `serve` and `serve --check`.
+    let tls = {
+        if config.server.tls.is_enabled() {
+            Some(microwave_tls::load(&config.server.tls).map_err(|error| error.to_string())?)
+        } else {
+            None
+        }
+    };
+    let scheme = if tls.is_some() { "https" } else { "http" };
+    let reload = install_tls_reload(tls.as_ref(), config.server.tls.reload_interval_seconds);
+
+    // Register SIGTERM/SIGINT before database bootstrap and the listener
+    // bind. The notification is retained if a signal arrives before the
+    // server waits for it, so `docker stop` during startup still drains
+    // instead of being a default terminate.
+    let shutdown = Arc::new(tokio::sync::Notify::new());
+    spawn_shutdown_handler(Arc::clone(&shutdown));
+
+    // One registry for the whole process: the request middleware, the
+    // `/_stats` view and the OTLP recorder all record into it.
+    let metrics = Arc::new(Metrics::new());
+
+    let database_url = config.resolved_database_url();
+    let (store, sqlite) = open_store(&config, &database_url, &metrics).await?;
+    let (webui_key, secret) = bootstrap_startup(&mut config, store.as_ref()).await?;
+    store.set_quotas(quotas::resolve(&config, store.as_ref()).await?);
+    // Shared with the API verifier and the reloader, so a rotated local
+    // secret is honored by both sides of a reload.
+    let local_secret = Arc::new(arc_swap::ArcSwap::from_pointee(secret.clone()));
+    // Shared with the API, so an entry a reload adds applies to the next
+    // organization creation instead of the startup snapshot.
+    let quotas_config = Arc::new(arc_swap::ArcSwap::from_pointee(config.quotas.clone()));
+    let (object_store, router) =
+        build_timed_object_store(&config, &secret, store.as_ref(), Arc::clone(&metrics)).await?;
+
+    if mode == ServeMode::Check {
+        print_check_summary(&config, scheme, &database_url);
+        return Ok(());
+    }
+
+    // Probe before the listener binds, with the exact stores the router will
+    // serve: a typo or a key without `HeadBucket` rights must fail startup
+    // just like it fails a reload.
+    verify_buckets(&config.object_store, &router.current()).await?;
+
+    // The boot id makes the ctl drop a status left by an older process. The
+    // status is published before the listener accepts, so a ctl that starts
+    // right after can rely on it.
+    let reloader = Arc::new(Reloader::new(
+        config_path,
+        Arc::clone(&store),
+        router,
+        PathBuf::from(&config.paths.data_dir),
+        Uuid::new_v4().to_string(),
+        Arc::clone(&local_secret),
+        Arc::clone(&quotas_config),
+    ));
+    if let Err(error) = reloader.write_boot_status() {
+        tracing::warn!(%error, "failed to write the object store reload status");
+    }
+    let interval = config.object_store.reload_interval_seconds;
+    if interval > 0 {
+        reload::spawn_periodic_reloader(Arc::clone(&reloader), interval);
+    }
+    *reload.object_store.write().await = Some(reloader);
+
+    let bind = config.server.bind.clone();
+    let gauge_refresh_seconds = config.otel.gauge_refresh_seconds;
+    // Bind before the provider exists: a bind failure must not leave an
+    // initialized exporter behind with nothing to serve.
+    let listener = tokio::net::TcpListener::bind(&bind).await?;
+    let local_addr = listener.local_addr()?;
+
+    let (mut state, otel) =
+        build_state(config, sqlite, store, object_store, &metrics, scheme).await?;
+    // The constructor seeded the handles from the config; use the ones the
+    // reloader updates instead.
+    state.local_bookshelf_secret = local_secret;
+    state.quotas = quotas_config;
+    let state = match webui_key {
+        Some(public_key_pem) => state.with_webui_key(public_key_pem),
+        None => state,
+    };
+    tracing::info!(%bind, %local_addr, scheme, "microwave-server listening");
+    let gauge_refresh = otel
+        .as_ref()
+        .map(|_| spawn_gauge_refresh(state.clone(), Arc::clone(&metrics), gauge_refresh_seconds));
+    let served = serve(state, listener, reload.tls_config, shutdown).await;
+    flush_on_exit(gauge_refresh, otel).await;
+    served?;
+    Ok(())
+}
+
+/// Build the rustls handle and install the SIGHUP handler and the TLS polling
+/// timer before any database work, bootstrap, or listener bind.
+///
+/// An early `kill -HUP` must never hit the default terminate action. The handler
+/// is installed for plain HTTP too and reports that there is nothing to reload,
+/// so a configured `ExecReload`/`docker kill --signal=HUP` stays safe.
+fn install_tls_reload(
+    tls: Option<&microwave_tls::LoadedTls>,
+    reload_interval_seconds: u64,
+) -> ReloadTasks {
+    let tls_config =
+        tls.map(|tls| axum_server::tls_rustls::RustlsConfig::from_config(Arc::clone(&tls.config)));
+    let tls_reloader = Arc::new(TlsReloader::new(
+        tls_config.clone(),
+        tls.map(|tls| (tls.cert_path.clone(), tls.key_path.clone())),
+    ));
+    // Filled once the store and the startup snapshot exist; the handler logs
+    // "reload not ready" until then.
+    let object_store_reload: Arc<tokio::sync::RwLock<Option<Arc<Reloader>>>> =
+        Arc::new(tokio::sync::RwLock::new(None));
+    spawn_sighup_handler(Arc::clone(&tls_reloader), Arc::clone(&object_store_reload));
+    if reload_interval_seconds > 0 {
+        spawn_periodic_reloader(Arc::clone(&tls_reloader), reload_interval_seconds);
+    }
+    ReloadTasks {
+        tls_config,
+        object_store: object_store_reload,
+    }
+}
+
+/// Open the metadata store the configured driver names and attach the metrics
+/// registry.
+///
+/// SQLite also returns its concrete handle, which the API prefers for the
+/// synchronous paths; Postgres works through the trait object only.
+async fn open_store(
+    config: &Config,
+    database_url: &str,
+    metrics: &Arc<Metrics>,
+) -> Result<(Arc<dyn MetadataStore>, Option<Arc<SqliteStore>>), Box<dyn std::error::Error>> {
+    let compression = store_compression(config.storage.compression);
+    match config.database.driver {
+        DatabaseDriver::Sqlite => {
+            let path = sqlite_path(database_url);
+            let store = Arc::new(SqliteStore::open_with_compression(
+                Path::new(path),
+                compression,
+            )?);
+            store.set_metrics(Arc::clone(metrics));
+            Ok((Arc::<SqliteStore>::clone(&store), Some(store)))
+        }
+        DatabaseDriver::Postgres => {
+            if !(database_url.starts_with("postgres://")
+                || database_url.starts_with("postgresql://"))
+            {
+                return Err("database.driver = postgres requires database.url /                      MW_DATABASE__URL with a postgres:// URL"
+                    .into());
+            }
+            let store = Arc::new(
+                PostgresStore::connect_with_compression_and_pool(
+                    database_url,
+                    compression,
+                    config.database.pool_size,
+                )
+                .await?,
+            );
+            store.set_metrics(Arc::clone(metrics));
+            Ok((store, None))
+        }
+    }
+}
+
+/// Run the startup bootstrap: superuser, inherited ACLs, web UI key, the stored
+/// `OTel` header secret and the object-store secret.
+///
+/// Returns the web UI public key (when one is configured) and the local
+/// bookshelf secret, which is empty for S3/Garage because those clients sign
+/// presigned URLs directly.
+async fn bootstrap_startup(
+    config: &mut Config,
+    store: &dyn MetadataStore,
+) -> Result<(Option<String>, String), Box<dyn std::error::Error>> {
+    bootstrap::ensure_superuser(store, config).await?;
+    bootstrap::upgrade_legacy_acls(store, config).await?;
+    let webui_key = bootstrap::ensure_webui_key(config, store).await?;
+    // Configuration and environment win over the stored header secret;
+    // loading it here fails startup when the stored value is malformed
+    // instead of failing the first export.
+    bootstrap::apply_otel_secrets(config, store).await?;
+    let secret = if matches!(config.object_store.backend, ObjectStoreBackend::Local) {
+        let secret = bootstrap::ensure_object_store_secret(config, store).await?;
+        config.object_store.secret = Some(secret.clone());
+        secret
+    } else {
+        // S3/Garage clients use presigned URLs directly, so there is no local
+        // bookshelf token secret to bootstrap. Credentials may still come from
+        // the secret store.
+        bootstrap::apply_bookshelf_secrets(config, store).await?;
+        config.object_store.secret.clone().unwrap_or_default()
+    };
+    Ok((webui_key, secret))
+}
+
+/// Report the resolved startup facts for `serve --check` without dialing the
+/// collector or probing a bucket.
+///
+/// The database URL is never printed: it may contain credentials.
+#[expect(
+    clippy::print_stderr,
+    reason = "`serve --check` reports its result on stderr, which is the command's output"
+)]
+fn print_check_summary(config: &Config, scheme: &str, database_url: &str) {
+    let backend = match config.database.driver {
+        DatabaseDriver::Sqlite => format!("sqlite ({})", sqlite_path(database_url)),
+        DatabaseDriver::Postgres => "postgres".to_string(),
+    };
+    eprintln!(
+        "serve: configuration ok (bind {}, scheme {scheme}, database backend {backend})",
+        config.server.bind
+    );
+    // Report the state without initializing the provider: `--check` must never
+    // dial the collector.
+    eprintln!(
+        "otel: {}",
+        if config.otel.enabled {
+            "enabled"
+        } else {
+            "disabled"
+        }
+    );
+}
+
+/// Build the API state and, when enabled, the OTLP exporter.
+///
+/// A state that fails to construct shuts the exporter down again, so no
+/// background export task survives the early return.
+async fn build_state(
+    config: Config,
+    sqlite: Option<Arc<SqliteStore>>,
+    store: Arc<dyn MetadataStore>,
+    object_store: Arc<dyn ObjectStore + Send + Sync>,
+    metrics: &Arc<Metrics>,
+    scheme: &'static str,
+) -> Result<(AppState, Option<microwave_otel::OtelGuard>), Box<dyn std::error::Error>> {
+    let indexing_mode = indexing_mode(config.search.backend);
+    let otel = if config.otel.enabled {
+        Some(microwave_otel::init(
+            &config.otel,
+            Arc::clone(metrics),
+            scheme,
+            indexing_mode,
+        )?)
+    } else {
+        None
+    };
+    let state = match sqlite {
+        Some(sqlite) => {
+            AppState::with_metrics(sqlite, Arc::new(config), object_store, Arc::clone(metrics))
+        }
+        None => AppState::with_metrics(store, Arc::new(config), object_store, Arc::clone(metrics)),
+    };
+    match state {
+        Ok(state) => Ok((state, otel)),
+        Err(error) => {
+            if let Some(otel) = otel {
+                if let Err(error) = otel.shutdown().await {
+                    tracing::warn!(%error, "OTLP metric shutdown did not complete");
+                }
+            }
+            Err(error.into())
+        }
+    }
+}
+
+/// Stop gauge sampling and flush the exporter on the way out.
+///
+/// Sampling stops before the final flush, so the last export is not raced by a
+/// tick that still writes gauge values.
+async fn flush_on_exit(
+    gauge_refresh: Option<tokio::task::JoinHandle<()>>,
+    otel: Option<microwave_otel::OtelGuard>,
+) {
+    if let Some(gauge_refresh) = gauge_refresh {
+        gauge_refresh.abort();
+        let _ = gauge_refresh.await;
+    }
+    if let Some(otel) = otel {
+        // The guard applies `shutdown_timeout_ms` itself.
+        if let Err(error) = otel.shutdown().await {
+            tracing::warn!(%error, "OTLP metric shutdown did not complete");
+        }
+    }
 }
 
 /// Serve until shutdown, returning the accept-loop or TLS-serve error.
@@ -318,31 +422,28 @@ async fn serve(
     tls_config: Option<axum_server::tls_rustls::RustlsConfig>,
     shutdown: Arc<tokio::sync::Notify>,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    match tls_config {
-        Some(rustls_config) => {
-            let listener = listener.into_std()?;
-            let handle = axum_server::Handle::new();
-            let shutdown_handle = handle.clone();
-            tokio::spawn(async move {
-                shutdown.notified().await;
-                shutdown_handle.graceful_shutdown(Some(SHUTDOWN_GRACE));
-            });
-            axum_server::from_tcp_rustls(listener, rustls_config)?
-                .handle(handle)
-                .serve(router(state).into_make_service_with_connect_info::<std::net::SocketAddr>())
-                .await?;
-        }
-        None => {
-            let shutdown = shutdown.clone();
-            axum::serve(
-                listener,
-                router(state).into_make_service_with_connect_info::<std::net::SocketAddr>(),
-            )
-            .with_graceful_shutdown(async move {
-                shutdown.notified().await;
-            })
+    if let Some(rustls_config) = tls_config {
+        let listener = listener.into_std()?;
+        let handle = axum_server::Handle::new();
+        let shutdown_handle = handle.clone();
+        tokio::spawn(async move {
+            shutdown.notified().await;
+            shutdown_handle.graceful_shutdown(Some(SHUTDOWN_GRACE));
+        });
+        axum_server::from_tcp_rustls(listener, rustls_config)?
+            .handle(handle)
+            .serve(router(state).into_make_service_with_connect_info::<std::net::SocketAddr>())
             .await?;
-        }
+    } else {
+        let shutdown = Arc::clone(&shutdown);
+        axum::serve(
+            listener,
+            router(state).into_make_service_with_connect_info::<std::net::SocketAddr>(),
+        )
+        .with_graceful_shutdown(async move {
+            shutdown.notified().await;
+        })
+        .await?;
     }
     Ok(())
 }
@@ -388,7 +489,7 @@ fn spawn_gauge_refresh(
             match state.store.maintenance_enabled().await {
                 Ok(enabled) => metrics.set_maintenance(enabled),
                 Err(error) => {
-                    tracing::warn!(%error, "failed to read maintenance mode for metrics")
+                    tracing::warn!(%error, "failed to read maintenance mode for metrics");
                 }
             }
             match state.store.count_nodes().await {
@@ -510,7 +611,8 @@ async fn build_timed_object_store(
 ) -> Result<(Arc<dyn ObjectStore + Send + Sync>, Arc<RoutingObjectStore>), Box<dyn std::error::Error>>
 {
     let router = build_object_store(config, secret, store).await?;
-    let timed = timed_object_store(router.clone(), metrics, config.object_store.backend);
+    let shared = Arc::<RoutingObjectStore>::clone(&router);
+    let timed = timed_object_store(shared, metrics, config.object_store.backend);
     Ok((timed, router))
 }
 
@@ -592,16 +694,15 @@ fn spawn_sighup_handler(
                 while hangup.recv().await.is_some() {
                     tls.reload("SIGHUP").await;
                     let reloader = object_store.read().await.clone();
-                    match reloader {
-                        Some(reloader) => {
-                            if let Err(error) = reloader.reload(Trigger::Sighup).await {
-                                tracing::error!(
-                                    %error,
-                                    "object store reload failed; keeping the previous snapshot"
-                                );
-                            }
+                    if let Some(reloader) = reloader {
+                        if let Err(error) = reloader.reload(Trigger::Sighup).await {
+                            tracing::error!(
+                                %error,
+                                "object store reload failed; keeping the previous snapshot"
+                            );
                         }
-                        None => tracing::info!("object store reload not ready"),
+                    } else {
+                        tracing::info!("object store reload not ready");
                     }
                 }
             });
@@ -784,7 +885,7 @@ mod tests {
     use microwave_config::{Config, McpOrgConfig, ObjectStoreBackend};
     use microwave_metrics::Metrics;
     use microwave_objectstore::{LocalObjectStore, ObjectStore};
-    use microwave_store::{NewNode, SqliteStore};
+    use microwave_store::{MaintenanceMode, NewNode, SqliteStore};
     use std::io::Write;
     use std::sync::{Arc, Mutex};
     use std::time::Duration;
@@ -894,7 +995,9 @@ mod tests {
                 },
             )
             .unwrap();
-        store.set_maintenance_enabled(true).unwrap();
+        store
+            .set_maintenance_enabled(MaintenanceMode::Enabled)
+            .unwrap();
 
         let config = Arc::new(Config::default());
         let object_store: Arc<dyn ObjectStore + Send + Sync> = Arc::new(LocalObjectStore::new(
@@ -903,9 +1006,10 @@ mod tests {
             "http://0.0.0.0:8000",
         ));
         let metrics = Arc::new(Metrics::new());
-        let state = AppState::with_metrics(store, config, object_store, metrics.clone()).unwrap();
+        let state =
+            AppState::with_metrics(store, config, object_store, Arc::clone(&metrics)).unwrap();
 
-        let gauge_refresh = spawn_gauge_refresh(state.clone(), metrics.clone(), 3600);
+        let gauge_refresh = spawn_gauge_refresh(state.clone(), Arc::clone(&metrics), 3600);
         tokio::time::timeout(Duration::from_secs(5), async {
             loop {
                 if metrics.maintenance()
@@ -926,7 +1030,10 @@ mod tests {
         assert_eq!(metrics.nodes(), 1);
         assert!(metrics.maintenance());
         assert_eq!(metrics.keygen().capacity, state.config.keygen.size);
-        assert!(!metrics.dependencies().is_empty());
+        assert!(
+            !metrics.dependencies().is_empty(),
+            "the refresh must record the dependency probes"
+        );
         assert_eq!(
             metrics.pool(),
             state.store.pool_stats().await.map(|pool| PoolGauges {
@@ -962,9 +1069,10 @@ mod tests {
         config.paths.data_dir = dir.path().to_string_lossy().into_owned();
         let metrics = Arc::new(Metrics::new());
 
-        let (store, _router) = build_timed_object_store(&config, "secret", &store, metrics.clone())
-            .await
-            .unwrap();
+        let (store, _router) =
+            build_timed_object_store(&config, "secret", &store, Arc::clone(&metrics))
+                .await
+                .unwrap();
         store.health_check().unwrap();
 
         let series = metrics.object_store_series();

@@ -6,6 +6,7 @@
 
 use microwave_ctl::{dispatch, Cli, Command as CtlCommand};
 use microwave_store::SqliteStore;
+use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 
@@ -64,58 +65,94 @@ fn backup_child_dispatch() {
     }
 }
 
-fn run_ctl(config: &Path, action: &str, path: &Path, tar: bool, private: bool) -> Output {
-    run_ctl_with(config, action, path, tar, private, false)
+/// Whether the backup bundle is a directory tree or a tar archive.
+#[derive(Clone, Copy)]
+enum Bundle {
+    Directory,
+    Tar,
 }
 
-fn run_private_only(config: &Path, path: &Path, tar: bool) -> Output {
-    run_ctl_with(config, "restore", path, tar, true, true)
+/// Whether private key/certificate payloads travel with the bundle.
+#[derive(Clone, Copy)]
+enum PrivateKeys {
+    Omit,
+    Include,
+}
+
+/// How much of a bundle a restore applies.
+#[derive(Clone, Copy)]
+enum RestoreScope {
+    Everything,
+    PrivateKeysOnly,
+}
+
+/// Whether the fake installation gets a TLS certificate/key pair.
+#[derive(Clone, Copy)]
+enum Tls {
+    Disabled,
+    Enabled,
+}
+
+/// How the installation creates its data directory.
+#[derive(Clone, Copy)]
+enum DataDir {
+    Direct,
+    Symlinked,
+}
+
+fn run_ctl(config: &Path, action: &str, path: &Path, bundle: Bundle, keys: PrivateKeys) -> Output {
+    run_ctl_with(config, action, path, bundle, keys, RestoreScope::Everything)
+}
+
+fn run_private_only(config: &Path, path: &Path, bundle: Bundle) -> Output {
+    run_ctl_with(
+        config,
+        "restore",
+        path,
+        bundle,
+        PrivateKeys::Include,
+        RestoreScope::PrivateKeysOnly,
+    )
 }
 
 fn run_ctl_with(
     config: &Path,
     action: &str,
     path: &Path,
-    tar: bool,
-    private: bool,
-    private_only: bool,
+    bundle: Bundle,
+    keys: PrivateKeys,
+    scope: RestoreScope,
 ) -> Output {
-    run_ctl_with_failpoint(config, action, path, tar, private, private_only, None)
+    run_ctl_with_failpoint(config, action, path, bundle, keys, scope, None)
 }
 
 fn run_ctl_with_failpoint(
     config: &Path,
     action: &str,
     path: &Path,
-    tar: bool,
-    private: bool,
-    private_only: bool,
+    bundle: Bundle,
+    keys: PrivateKeys,
+    scope: RestoreScope,
     fail_after: Option<usize>,
 ) -> Output {
-    run_ctl_with_apply_failpoints(
-        config,
-        action,
-        path,
-        tar,
-        private,
-        private_only,
-        fail_after,
-        None,
-    )
+    run_ctl_with_apply_failpoints(config, action, path, bundle, keys, scope, fail_after, None)
 }
 
-#[allow(clippy::too_many_arguments)]
+#[expect(
+    clippy::too_many_arguments,
+    reason = "single test harness entry point mirroring the CLI flags and failpoints"
+)]
 fn run_ctl_with_apply_failpoints(
     config: &Path,
     action: &str,
     path: &Path,
-    tar: bool,
-    private: bool,
-    private_only: bool,
+    bundle: Bundle,
+    keys: PrivateKeys,
+    scope: RestoreScope,
     fail_after: Option<usize>,
     set_mode_fail_after: Option<usize>,
 ) -> Output {
-    let mut command = Command::new(std::env::current_exe().unwrap());
+    let mut command = Command::new(std::env::current_exe().expect("current test executable"));
     command
         .args(["--exact", "backup_child_dispatch", "--nocapture"])
         .env_remove("MW_CONFIG")
@@ -128,11 +165,29 @@ fn run_ctl_with_apply_failpoints(
         .env("MW_BACKUP_TEST_CONFIG", config)
         .env("MW_BACKUP_TEST_ACTION", action)
         .env("MW_BACKUP_TEST_PATH", path)
-        .env("MW_BACKUP_TEST_TAR", if tar { "1" } else { "0" })
-        .env("MW_BACKUP_TEST_PRIVATE", if private { "1" } else { "0" })
+        .env(
+            "MW_BACKUP_TEST_TAR",
+            if matches!(bundle, Bundle::Tar) {
+                "1"
+            } else {
+                "0"
+            },
+        )
+        .env(
+            "MW_BACKUP_TEST_PRIVATE",
+            if matches!(keys, PrivateKeys::Include) {
+                "1"
+            } else {
+                "0"
+            },
+        )
         .env(
             "MW_BACKUP_TEST_PRIVATE_ONLY",
-            if private_only { "1" } else { "0" },
+            if matches!(scope, RestoreScope::PrivateKeysOnly) {
+                "1"
+            } else {
+                "0"
+            },
         );
     if let Some(fail_after) = fail_after {
         command.env(
@@ -146,13 +201,13 @@ fn run_ctl_with_apply_failpoints(
             set_mode_fail_after.to_string(),
         );
     }
-    command.output().unwrap()
+    command.output().expect("run child test binary")
 }
 
 /// Run a backup without an explicit PATH from `cwd`, exercising the default
 /// timestamped destination together with `--include-private-keys`.
-fn run_ctl_default_path(config: &Path, cwd: &Path, tar: bool, private: bool) -> Output {
-    let mut command = Command::new(std::env::current_exe().unwrap());
+fn run_ctl_default_path(config: &Path, cwd: &Path, bundle: Bundle, keys: PrivateKeys) -> Output {
+    let mut command = Command::new(std::env::current_exe().expect("current test executable"));
     command
         .args(["--exact", "backup_child_dispatch", "--nocapture"])
         .env_remove("MW_CONFIG")
@@ -165,10 +220,24 @@ fn run_ctl_default_path(config: &Path, cwd: &Path, tar: bool, private: bool) -> 
         .env("MW_BACKUP_TEST_ACTION", "backup")
         .env("MW_BACKUP_TEST_PATH", "")
         .env("MW_BACKUP_TEST_CWD", cwd)
-        .env("MW_BACKUP_TEST_TAR", if tar { "1" } else { "0" })
-        .env("MW_BACKUP_TEST_PRIVATE", if private { "1" } else { "0" })
+        .env(
+            "MW_BACKUP_TEST_TAR",
+            if matches!(bundle, Bundle::Tar) {
+                "1"
+            } else {
+                "0"
+            },
+        )
+        .env(
+            "MW_BACKUP_TEST_PRIVATE",
+            if matches!(keys, PrivateKeys::Include) {
+                "1"
+            } else {
+                "0"
+            },
+        )
         .env("MW_BACKUP_TEST_PRIVATE_ONLY", "0");
-    command.output().unwrap()
+    command.output().expect("run child test binary")
 }
 
 fn stdout(output: &Output) -> String {
@@ -230,28 +299,32 @@ struct Installation {
 }
 
 impl Installation {
-    fn new(tls: bool) -> Self {
-        Self::new_with_data_dir(tls, false)
+    fn new(tls: Tls) -> Self {
+        Self::new_with_data_dir(tls, DataDir::Direct)
     }
 
     #[cfg(unix)]
-    fn with_symlinked_data_dir(tls: bool) -> Self {
-        Self::new_with_data_dir(tls, true)
+    fn with_symlinked_data_dir(tls: Tls) -> Self {
+        Self::new_with_data_dir(tls, DataDir::Symlinked)
     }
 
-    fn new_with_data_dir(tls: bool, symlink_data_dir: bool) -> Self {
-        let dir = tempfile::tempdir().unwrap();
+    fn new_with_data_dir(tls: Tls, data_dir_kind: DataDir) -> Self {
+        let dir = tempfile::tempdir().expect("create temporary directory");
         let root = dir.path().to_path_buf();
         let real_data_dir = root.join("data-real");
-        std::fs::create_dir_all(&real_data_dir).unwrap();
+        std::fs::create_dir_all(&real_data_dir).expect("create real data directory");
         let data_dir = root.join("data");
-        if symlink_data_dir {
-            #[cfg(unix)]
-            std::os::unix::fs::symlink(&real_data_dir, &data_dir).unwrap();
-            #[cfg(not(unix))]
-            std::fs::create_dir_all(&data_dir).unwrap();
-        } else {
-            std::fs::create_dir_all(&data_dir).unwrap();
+        match data_dir_kind {
+            DataDir::Symlinked => {
+                #[cfg(unix)]
+                std::os::unix::fs::symlink(&real_data_dir, &data_dir)
+                    .expect("symlink data directory");
+                #[cfg(not(unix))]
+                std::fs::create_dir_all(&data_dir).expect("create data directory");
+            }
+            DataDir::Direct => {
+                std::fs::create_dir_all(&data_dir).expect("create data directory");
+            }
         }
         let database = data_dir.join("microwave.db");
         let config = root.join("microwave.toml");
@@ -259,14 +332,16 @@ impl Installation {
         let tls_key = root.join("tls/key.pem");
 
         let mut text = format!("[paths]\ndata_dir = \"{}\"\n", data_dir.display());
-        if tls {
-            text.push_str(&format!(
+        if matches!(tls, Tls::Enabled) {
+            write!(
+                &mut text,
                 "[server.tls]\ncert_path = \"{}\"\nkey_path = \"{}\"\n",
                 tls_cert.display(),
                 tls_key.display()
-            ));
+            )
+            .expect("format TLS configuration");
         }
-        std::fs::write(&config, text).unwrap();
+        std::fs::write(&config, text).expect("write microwave.toml");
 
         Self {
             _dir: dir,
@@ -283,16 +358,16 @@ impl Installation {
     fn use_letsencrypt_tls_layout(&mut self) {
         let archive = self.root.join("tls/archive");
         let live = self.root.join("tls/live");
-        std::fs::create_dir_all(&archive).unwrap();
-        std::fs::create_dir_all(&live).unwrap();
+        std::fs::create_dir_all(&archive).expect("create TLS archive directory");
+        std::fs::create_dir_all(&live).expect("create TLS live directory");
         let cert_archive = archive.join("cert-1.pem");
         let key_archive = archive.join("key-1.pem");
         write_file(&cert_archive, TLS_CERT_CONTENT, 0o600);
         write_file(&key_archive, TLS_KEY_CONTENT, 0o644);
         std::os::unix::fs::symlink(Path::new("../archive/cert-1.pem"), live.join("cert.pem"))
-            .unwrap();
+            .expect("symlink live certificate");
         std::os::unix::fs::symlink(Path::new("../archive/key-1.pem"), live.join("key.pem"))
-            .unwrap();
+            .expect("symlink live key");
         self.tls_cert = live.join("cert.pem");
         self.tls_key = live.join("key.pem");
         let text = format!(
@@ -301,30 +376,31 @@ impl Installation {
             self.tls_cert.display(),
             self.tls_key.display()
         );
-        std::fs::write(&self.config, text).unwrap();
+        std::fs::write(&self.config, text).expect("write microwave.toml");
     }
 
     #[cfg(unix)]
     fn use_missing_tls_targets_under_symlinked_parent(&mut self) {
         let archive = self.root.join("tls/archive");
         let live = self.root.join("tls/live");
-        std::fs::create_dir_all(&archive).unwrap();
-        std::fs::create_dir_all(&live).unwrap();
+        std::fs::create_dir_all(&archive).expect("create TLS archive directory");
+        std::fs::create_dir_all(&live).expect("create TLS live directory");
         let current = live.join("current");
         if !current.exists() {
-            std::os::unix::fs::symlink(Path::new("../archive"), &current).unwrap();
+            std::os::unix::fs::symlink(Path::new("../archive"), &current)
+                .expect("symlink current archive");
         }
         self.tls_cert = current.join("cert.pem");
         self.tls_key = current.join("key.pem");
-        assert!(!self.tls_cert.exists());
-        assert!(!self.tls_key.exists());
+        assert!(!self.tls_cert.exists(), "TLS certificate must be missing");
+        assert!(!self.tls_key.exists(), "TLS key must be missing");
         let text = format!(
             "[paths]\ndata_dir = \"{}\"\n[server.tls]\ncert_path = \"{}\"\nkey_path = \"{}\"\n",
             self.data_dir.display(),
             self.tls_cert.display(),
             self.tls_key.display()
         );
-        std::fs::write(&self.config, text).unwrap();
+        std::fs::write(&self.config, text).expect("write microwave.toml");
     }
 
     fn write_bookshelf_sentinel(&self) {
@@ -338,7 +414,7 @@ impl Installation {
     fn seed_live_marker(&self) -> Vec<u8> {
         self.seed_database(DB_SECRET);
         self.write_bookshelf_sentinel();
-        std::fs::read(&self.database).unwrap()
+        std::fs::read(&self.database).expect("read live database")
     }
 
     fn assert_live_marker_untouched(&self, before: &[u8]) {
@@ -348,27 +424,30 @@ impl Installation {
             "live database marker changed"
         );
         assert_eq!(
-            std::fs::read_to_string(self.data_dir.join("bookshelf/org/sentinel")).unwrap(),
+            std::fs::read_to_string(self.data_dir.join("bookshelf/org/sentinel"))
+                .expect("read bookshelf sentinel"),
             "BOOKSHELF-SENTINEL",
             "live bookshelf sentinel changed"
         );
         assert_eq!(
-            std::fs::read(&self.database).unwrap(),
+            std::fs::read(&self.database).expect("read live database"),
             before,
             "live database bytes changed"
         );
     }
 
     fn seed_database(&self, value: &str) {
-        let store = SqliteStore::open(&self.database).unwrap();
-        store.set_secret("shared", "secret", value).unwrap();
+        let store = SqliteStore::open(&self.database).expect("open test database");
+        store
+            .set_secret("shared", "secret", value)
+            .expect("seed database secret");
     }
 
     fn database_secret(&self) -> Option<String> {
         SqliteStore::open(&self.database)
-            .unwrap()
+            .expect("open test database")
             .get_secret("shared", "secret")
-            .unwrap()
+            .expect("read database secret")
     }
 
     fn write_data_file(&self, name: &str, contents: &str, mode: u32) {
@@ -391,8 +470,9 @@ impl Installation {
 }
 
 fn write_file(path: &Path, contents: &str, mode: u32) {
-    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-    std::fs::write(path, contents).unwrap();
+    let parent = path.parent().expect("file path has a parent directory");
+    std::fs::create_dir_all(parent).expect("create parent directory");
+    std::fs::write(path, contents).expect("write test file");
     set_mode(path, mode);
 }
 
@@ -400,7 +480,8 @@ fn set_mode(path: &Path, mode: u32) {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode))
+            .expect("set file mode");
     }
     #[cfg(not(unix))]
     {
@@ -412,7 +493,11 @@ fn mode(path: &Path) -> u32 {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        std::fs::metadata(path).unwrap().permissions().mode() & 0o777
+        std::fs::metadata(path)
+            .expect("read file metadata")
+            .permissions()
+            .mode()
+            & 0o777
     }
     #[cfg(not(unix))]
     {
@@ -422,17 +507,19 @@ fn mode(path: &Path) -> u32 {
 }
 
 fn read_manifest(backup: &Path) -> serde_json::Value {
-    let bytes = std::fs::read(backup.join("private/manifest.json")).unwrap();
-    serde_json::from_slice(&bytes).unwrap()
+    let bytes = std::fs::read(backup.join("private/manifest.json")).expect("read manifest");
+    serde_json::from_slice(&bytes).expect("parse manifest")
 }
 
 fn manifest_entries(manifest: &serde_json::Value) -> &[serde_json::Value] {
-    manifest["entries"].as_array().unwrap()
+    manifest["entries"]
+        .as_array()
+        .expect("manifest entries array")
 }
 
 #[test]
 fn directory_backup_includes_private_files_only_on_request() {
-    let installation = Installation::new(true);
+    let installation = Installation::new(Tls::Enabled);
     installation.seed_database(DB_SECRET);
     installation.write_secrets();
 
@@ -441,15 +528,21 @@ fn directory_backup_includes_private_files_only_on_request() {
         &installation.config,
         "backup",
         &default_backup,
-        false,
-        false,
+        Bundle::Directory,
+        PrivateKeys::Omit,
     );
     assert_success(&output);
     assert_no_secret_contents(&output);
     assert!(!default_backup.join("private").exists());
 
     let private_backup = installation.root.join("private-backup");
-    let output = run_ctl(&installation.config, "backup", &private_backup, false, true);
+    let output = run_ctl(
+        &installation.config,
+        "backup",
+        &private_backup,
+        Bundle::Directory,
+        PrivateKeys::Include,
+    );
     assert_success(&output);
     assert_no_secret_contents(&output);
     let text = stdout(&output);
@@ -479,14 +572,19 @@ fn directory_backup_includes_private_files_only_on_request() {
 
 #[test]
 fn default_path_backup_includes_private_keys_when_requested() {
-    let installation = Installation::new(true);
+    let installation = Installation::new(Tls::Enabled);
     installation.seed_database(DB_SECRET);
     installation.write_secrets();
 
     let cwd = installation.root.join("default-path-cwd");
     std::fs::create_dir_all(&cwd).unwrap();
 
-    let output = run_ctl_default_path(&installation.config, &cwd, false, true);
+    let output = run_ctl_default_path(
+        &installation.config,
+        &cwd,
+        Bundle::Directory,
+        PrivateKeys::Include,
+    );
     assert_success(&output);
     assert_no_secret_contents(&output);
     assert!(
@@ -527,18 +625,30 @@ fn default_path_backup_includes_private_keys_when_requested() {
 
 #[test]
 fn directory_restore_skips_private_files_without_the_flag() {
-    let installation = Installation::new(true);
+    let installation = Installation::new(Tls::Enabled);
     installation.seed_database(DB_SECRET);
     installation.write_secrets();
 
     let backup = installation.root.join("backup");
-    let output = run_ctl(&installation.config, "backup", &backup, false, true);
+    let output = run_ctl(
+        &installation.config,
+        "backup",
+        &backup,
+        Bundle::Directory,
+        PrivateKeys::Include,
+    );
     assert_success(&output);
 
     installation.seed_database("LIVE-DATABASE");
     installation.replace_live_secrets();
 
-    let output = run_ctl(&installation.config, "restore", &backup, false, false);
+    let output = run_ctl(
+        &installation.config,
+        "restore",
+        &backup,
+        Bundle::Directory,
+        PrivateKeys::Omit,
+    );
     assert_success(&output);
     assert_no_secret_contents(&output);
     let warning = stderr(&output);
@@ -569,18 +679,30 @@ fn directory_restore_skips_private_files_without_the_flag() {
 
 #[test]
 fn directory_restore_private_files_round_trip_with_modes() {
-    let installation = Installation::new(true);
+    let installation = Installation::new(Tls::Enabled);
     installation.seed_database(DB_SECRET);
     installation.write_secrets();
 
     let backup = installation.root.join("backup");
-    let output = run_ctl(&installation.config, "backup", &backup, false, true);
+    let output = run_ctl(
+        &installation.config,
+        "backup",
+        &backup,
+        Bundle::Directory,
+        PrivateKeys::Include,
+    );
     assert_success(&output);
 
     installation.seed_database("LIVE-DATABASE");
     installation.replace_live_secrets();
 
-    let output = run_ctl(&installation.config, "restore", &backup, false, true);
+    let output = run_ctl(
+        &installation.config,
+        "restore",
+        &backup,
+        Bundle::Directory,
+        PrivateKeys::Include,
+    );
     assert_success(&output);
     assert_no_secret_contents(&output);
     let text = combined(&output);
@@ -619,7 +741,7 @@ fn directory_restore_private_files_round_trip_with_modes() {
 
 #[test]
 fn tar_backup_and_private_restore_round_trip() {
-    let installation = Installation::new(true);
+    let installation = Installation::new(Tls::Enabled);
     installation.seed_database(DB_SECRET);
     installation.write_secrets();
 
@@ -628,8 +750,8 @@ fn tar_backup_and_private_restore_round_trip() {
         &installation.config,
         "backup",
         &default_archive,
-        true,
-        false,
+        Bundle::Tar,
+        PrivateKeys::Omit,
     );
     assert_success(&output);
     let entries = tar_entries(&default_archive);
@@ -639,7 +761,13 @@ fn tar_backup_and_private_restore_round_trip() {
     );
 
     let archive = installation.root.join("backup.tar");
-    let output = run_ctl(&installation.config, "backup", &archive, true, true);
+    let output = run_ctl(
+        &installation.config,
+        "backup",
+        &archive,
+        Bundle::Tar,
+        PrivateKeys::Include,
+    );
     assert_success(&output);
     assert_no_secret_contents(&output);
     let entries = tar_entries(&archive);
@@ -656,7 +784,13 @@ fn tar_backup_and_private_restore_round_trip() {
     installation.seed_database("LIVE-DATABASE");
     installation.replace_live_secrets();
 
-    let output = run_ctl(&installation.config, "restore", &archive, true, true);
+    let output = run_ctl(
+        &installation.config,
+        "restore",
+        &archive,
+        Bundle::Tar,
+        PrivateKeys::Include,
+    );
     assert_success(&output);
     assert_no_secret_contents(&output);
 
@@ -681,14 +815,20 @@ fn tar_backup_and_private_restore_round_trip() {
 #[cfg(unix)]
 #[test]
 fn symlinked_data_dir_candidates_are_rejected() {
-    let installation = Installation::new(false);
+    let installation = Installation::new(Tls::Disabled);
     installation.seed_database(DB_SECRET);
     let outside = installation.root.join("outside.pem");
     write_file(&outside, PIVOTAL_CONTENT, 0o600);
     std::os::unix::fs::symlink(&outside, installation.data_dir.join("pivotal.pem")).unwrap();
 
     let backup = installation.root.join("backup");
-    let output = run_ctl(&installation.config, "backup", &backup, false, true);
+    let output = run_ctl(
+        &installation.config,
+        "backup",
+        &backup,
+        Bundle::Directory,
+        PrivateKeys::Include,
+    );
     assert_failure(&output);
     assert!(
         stderr(&output).contains("symlinked private file"),
@@ -702,12 +842,18 @@ fn symlinked_data_dir_candidates_are_rejected() {
 #[cfg(unix)]
 #[test]
 fn symlinked_private_payload_is_rejected_before_metadata_restore() {
-    let installation = Installation::new(false);
+    let installation = Installation::new(Tls::Disabled);
     let before = installation.seed_live_marker();
     installation.write_data_file("pivotal.pem", PIVOTAL_CONTENT, 0o600);
 
     let backup = installation.root.join("backup");
-    let output = run_ctl(&installation.config, "backup", &backup, false, true);
+    let output = run_ctl(
+        &installation.config,
+        "backup",
+        &backup,
+        Bundle::Directory,
+        PrivateKeys::Include,
+    );
     assert_success(&output);
 
     let outside = installation.root.join("outside.pem");
@@ -715,7 +861,13 @@ fn symlinked_private_payload_is_rejected_before_metadata_restore() {
     std::fs::remove_file(backup.join("private/files/pivotal.pem")).unwrap();
     std::os::unix::fs::symlink(&outside, backup.join("private/files/pivotal.pem")).unwrap();
 
-    let output = run_ctl(&installation.config, "restore", &backup, false, true);
+    let output = run_ctl(
+        &installation.config,
+        "restore",
+        &backup,
+        Bundle::Directory,
+        PrivateKeys::Include,
+    );
     assert_failure(&output);
     assert!(
         stderr(&output).contains("symlinked private file"),
@@ -727,14 +879,26 @@ fn symlinked_private_payload_is_rejected_before_metadata_restore() {
 
 #[test]
 fn restore_requires_a_private_manifest_when_the_flag_is_given() {
-    let installation = Installation::new(false);
+    let installation = Installation::new(Tls::Disabled);
     let before = installation.seed_live_marker();
 
     let backup = installation.root.join("backup");
-    let output = run_ctl(&installation.config, "backup", &backup, false, false);
+    let output = run_ctl(
+        &installation.config,
+        "backup",
+        &backup,
+        Bundle::Directory,
+        PrivateKeys::Omit,
+    );
     assert_success(&output);
 
-    let output = run_ctl(&installation.config, "restore", &backup, false, true);
+    let output = run_ctl(
+        &installation.config,
+        "restore",
+        &backup,
+        Bundle::Directory,
+        PrivateKeys::Include,
+    );
     assert_failure(&output);
     assert!(
         stderr(&output).contains("does not contain private/manifest.json"),
@@ -746,12 +910,18 @@ fn restore_requires_a_private_manifest_when_the_flag_is_given() {
 
 #[test]
 fn malformed_private_manifests_fail_before_touching_metadata() {
-    let installation = Installation::new(true);
+    let installation = Installation::new(Tls::Enabled);
     let before = installation.seed_live_marker();
     installation.write_secrets();
 
     let backup = installation.root.join("backup");
-    let output = run_ctl(&installation.config, "backup", &backup, false, true);
+    let output = run_ctl(
+        &installation.config,
+        "backup",
+        &backup,
+        Bundle::Directory,
+        PrivateKeys::Include,
+    );
     assert_success(&output);
     let manifest_path = backup.join("private/manifest.json");
     let valid = std::fs::read(&manifest_path).unwrap();
@@ -782,7 +952,13 @@ fn malformed_private_manifests_fail_before_touching_metadata() {
 
     for (name, contents) in cases {
         std::fs::write(&manifest_path, contents).unwrap();
-        let output = run_ctl(&installation.config, "restore", &backup, false, true);
+        let output = run_ctl(
+            &installation.config,
+            "restore",
+            &backup,
+            Bundle::Directory,
+            PrivateKeys::Include,
+        );
         assert_failure(&output);
         assert!(
             stderr(&output).contains("private") || stderr(&output).contains("manifest"),
@@ -796,7 +972,13 @@ fn malformed_private_manifests_fail_before_touching_metadata() {
     // names the missing payload path.
     std::fs::write(&manifest_path, &valid).unwrap();
     std::fs::remove_file(backup.join("private/files/pivotal.pem")).unwrap();
-    let output = run_ctl(&installation.config, "restore", &backup, false, true);
+    let output = run_ctl(
+        &installation.config,
+        "restore",
+        &backup,
+        Bundle::Directory,
+        PrivateKeys::Include,
+    );
     assert_failure(&output);
     assert!(
         stderr(&output).contains("private/files/pivotal.pem"),
@@ -810,7 +992,13 @@ fn malformed_private_manifests_fail_before_touching_metadata() {
     value["entries"] = serde_json::json!([]);
     std::fs::write(&manifest_path, serde_json::to_vec(&value).unwrap()).unwrap();
     write_file(&backup.join("private/files/unreferenced.pem"), "x", 0o600);
-    let output = run_ctl(&installation.config, "restore", &backup, false, true);
+    let output = run_ctl(
+        &installation.config,
+        "restore",
+        &backup,
+        Bundle::Directory,
+        PrivateKeys::Include,
+    );
     assert_failure(&output);
     assert!(
         stderr(&output).contains("unreferenced private file"),
@@ -824,7 +1012,7 @@ fn malformed_private_manifests_fail_before_touching_metadata() {
 fn tar_restore_rejects_hostile_entries_before_touching_metadata() {
     use tar::{Builder, EntryType, Header};
 
-    let installation = Installation::new(false);
+    let installation = Installation::new(Tls::Disabled);
     let before = installation.seed_live_marker();
 
     let database_bytes = before.clone();
@@ -858,7 +1046,8 @@ fn tar_restore_rejects_hostile_entries_before_touching_metadata() {
         let mut builder = Builder::new(file);
 
         let mut database_header = Header::new_gnu();
-        database_header.set_size(database_bytes.len() as u64);
+        database_header
+            .set_size(u64::try_from(database_bytes.len()).expect("database size fits in u64"));
         database_header.set_mode(0o600);
         database_header.set_mtime(0);
         database_header.set_uid(0);
@@ -891,7 +1080,13 @@ fn tar_restore_rejects_hostile_entries_before_touching_metadata() {
         builder.append(&header, std::io::empty()).unwrap();
         builder.finish().unwrap();
 
-        let output = run_ctl(&installation.config, "restore", &archive_path, true, false);
+        let output = run_ctl(
+            &installation.config,
+            "restore",
+            &archive_path,
+            Bundle::Tar,
+            PrivateKeys::Omit,
+        );
         assert_failure(&output);
         let message = stderr(&output);
         assert!(
@@ -906,7 +1101,7 @@ fn tar_restore_rejects_hostile_entries_before_touching_metadata() {
 #[cfg(unix)]
 #[test]
 fn symlinked_data_dir_private_round_trip() {
-    let installation = Installation::with_symlinked_data_dir(true);
+    let installation = Installation::with_symlinked_data_dir(Tls::Enabled);
     let before = installation.seed_live_marker();
     installation.write_secrets();
     assert!(std::fs::symlink_metadata(&installation.data_dir)
@@ -915,14 +1110,26 @@ fn symlinked_data_dir_private_round_trip() {
         .is_symlink());
 
     let backup = installation.root.join("backup");
-    let output = run_ctl(&installation.config, "backup", &backup, false, true);
+    let output = run_ctl(
+        &installation.config,
+        "backup",
+        &backup,
+        Bundle::Directory,
+        PrivateKeys::Include,
+    );
     assert_success(&output);
     assert_no_secret_contents(&output);
 
     installation.seed_database("LIVE-DATABASE");
     installation.replace_live_secrets();
 
-    let output = run_ctl(&installation.config, "restore", &backup, false, true);
+    let output = run_ctl(
+        &installation.config,
+        "restore",
+        &backup,
+        Bundle::Directory,
+        PrivateKeys::Include,
+    );
     assert_success(&output);
     assert_no_secret_contents(&output);
     assert_eq!(installation.database_secret().as_deref(), Some(DB_SECRET));
@@ -951,12 +1158,18 @@ fn symlinked_data_dir_private_round_trip() {
 #[cfg(unix)]
 #[test]
 fn letsencrypt_tls_symlink_targets_are_replaced_at_their_canonical_files() {
-    let mut installation = Installation::new(true);
+    let mut installation = Installation::new(Tls::Enabled);
     installation.use_letsencrypt_tls_layout();
     installation.seed_live_marker();
 
     let backup = installation.root.join("backup");
-    let output = run_ctl(&installation.config, "backup", &backup, false, true);
+    let output = run_ctl(
+        &installation.config,
+        "backup",
+        &backup,
+        Bundle::Directory,
+        PrivateKeys::Include,
+    );
     assert_success(&output);
     let manifest = read_manifest(&backup);
     let targets = manifest_entries(&manifest)
@@ -972,7 +1185,13 @@ fn letsencrypt_tls_symlink_targets_are_replaced_at_their_canonical_files() {
     write_file(&archive_key, "LIVE-KEY", 0o644);
     installation.seed_database("LIVE-DATABASE");
 
-    let output = run_ctl(&installation.config, "restore", &backup, false, true);
+    let output = run_ctl(
+        &installation.config,
+        "restore",
+        &backup,
+        Bundle::Directory,
+        PrivateKeys::Include,
+    );
     assert_success(&output);
     assert_no_secret_contents(&output);
 
@@ -1001,12 +1220,18 @@ fn letsencrypt_tls_symlink_targets_are_replaced_at_their_canonical_files() {
 #[cfg(unix)]
 #[test]
 fn missing_tls_targets_beneath_a_symlinked_parent_are_pinned() {
-    let mut installation = Installation::new(true);
+    let mut installation = Installation::new(Tls::Enabled);
     installation.seed_database(DB_SECRET);
     installation.write_secrets();
 
     let backup = installation.root.join("backup");
-    let output = run_ctl(&installation.config, "backup", &backup, false, true);
+    let output = run_ctl(
+        &installation.config,
+        "backup",
+        &backup,
+        Bundle::Directory,
+        PrivateKeys::Include,
+    );
     assert_success(&output);
 
     installation.use_missing_tls_targets_under_symlinked_parent();
@@ -1015,7 +1240,7 @@ fn missing_tls_targets_beneath_a_symlinked_parent_are_pinned() {
     assert!(!archive_cert.exists());
     assert!(!archive_key.exists());
 
-    let output = run_private_only(&installation.config, &backup, false);
+    let output = run_private_only(&installation.config, &backup, Bundle::Directory);
     assert_success(&output);
     assert_no_secret_contents(&output);
     assert_eq!(
@@ -1038,12 +1263,18 @@ fn missing_tls_targets_beneath_a_symlinked_parent_are_pinned() {
 
 #[test]
 fn set_mode_failure_counts_the_renamed_entry_and_rolls_it_back() {
-    let installation = Installation::new(true);
+    let installation = Installation::new(Tls::Enabled);
     installation.seed_database(DB_SECRET);
     installation.write_secrets();
 
     let backup = installation.root.join("backup");
-    let output = run_ctl(&installation.config, "backup", &backup, false, true);
+    let output = run_ctl(
+        &installation.config,
+        "backup",
+        &backup,
+        Bundle::Directory,
+        PrivateKeys::Include,
+    );
     assert_success(&output);
 
     installation.replace_live_secrets();
@@ -1055,9 +1286,9 @@ fn set_mode_failure_counts_the_renamed_entry_and_rolls_it_back() {
         &installation.config,
         "restore",
         &backup,
-        false,
-        true,
-        true,
+        Bundle::Directory,
+        PrivateKeys::Include,
+        RestoreScope::PrivateKeysOnly,
         None,
         Some(0),
     );
@@ -1072,7 +1303,7 @@ fn set_mode_failure_counts_the_renamed_entry_and_rolls_it_back() {
 
 #[test]
 fn populated_private_trees_are_not_replaced_by_default_or_an_empty_include() {
-    let installation = Installation::new(false);
+    let installation = Installation::new(Tls::Disabled);
     installation.seed_database(DB_SECRET);
     let destination = installation.root.join("populated");
     write_file(
@@ -1087,7 +1318,13 @@ fn populated_private_trees_are_not_replaced_by_default_or_an_empty_include() {
     );
     let before = std::fs::read(destination.join("private/files/pivotal.pem")).unwrap();
 
-    let output = run_ctl(&installation.config, "backup", &destination, false, false);
+    let output = run_ctl(
+        &installation.config,
+        "backup",
+        &destination,
+        Bundle::Directory,
+        PrivateKeys::Omit,
+    );
     assert_failure(&output);
     assert!(
         stderr(&output).contains("populated private/")
@@ -1101,7 +1338,13 @@ fn populated_private_trees_are_not_replaced_by_default_or_an_empty_include() {
     );
     assert!(!destination.join("microwave.db").exists());
 
-    let output = run_ctl(&installation.config, "backup", &destination, false, true);
+    let output = run_ctl(
+        &installation.config,
+        "backup",
+        &destination,
+        Bundle::Directory,
+        PrivateKeys::Include,
+    );
     assert_failure(&output);
     assert!(
         stderr(&output).contains("refusing to replace a populated private/")
@@ -1118,13 +1361,19 @@ fn populated_private_trees_are_not_replaced_by_default_or_an_empty_include() {
 
 #[test]
 fn private_only_restores_keys_without_replaying_metadata() {
-    let installation = Installation::new(true);
+    let installation = Installation::new(Tls::Enabled);
     installation.seed_database(DB_SECRET);
     installation.write_secrets();
     installation.write_bookshelf_sentinel();
 
     let backup = installation.root.join("backup");
-    let output = run_ctl(&installation.config, "backup", &backup, false, true);
+    let output = run_ctl(
+        &installation.config,
+        "backup",
+        &backup,
+        Bundle::Directory,
+        PrivateKeys::Include,
+    );
     assert_success(&output);
 
     installation.seed_database("LIVE-DATABASE");
@@ -1135,7 +1384,7 @@ fn private_only_restores_keys_without_replaying_metadata() {
     );
     installation.replace_live_secrets();
 
-    let output = run_private_only(&installation.config, &backup, false);
+    let output = run_private_only(&installation.config, &backup, Bundle::Directory);
     assert_success(&output);
     assert_no_secret_contents(&output);
     let text = combined(&output);
@@ -1164,18 +1413,24 @@ fn private_only_restores_keys_without_replaying_metadata() {
 
 #[test]
 fn private_only_tar_restore_does_not_replay_metadata() {
-    let installation = Installation::new(true);
+    let installation = Installation::new(Tls::Enabled);
     installation.seed_database(DB_SECRET);
     installation.write_secrets();
 
     let archive = installation.root.join("backup.tar");
-    let output = run_ctl(&installation.config, "backup", &archive, true, true);
+    let output = run_ctl(
+        &installation.config,
+        "backup",
+        &archive,
+        Bundle::Tar,
+        PrivateKeys::Include,
+    );
     assert_success(&output);
 
     installation.seed_database("LIVE-DATABASE");
     installation.replace_live_secrets();
 
-    let output = run_private_only(&installation.config, &archive, true);
+    let output = run_private_only(&installation.config, &archive, Bundle::Tar);
     assert_success(&output);
     assert_eq!(
         installation.database_secret().as_deref(),
@@ -1193,13 +1448,26 @@ fn private_only_tar_restore_does_not_replay_metadata() {
 
 #[test]
 fn private_only_requires_restore_private_keys() {
-    let installation = Installation::new(false);
+    let installation = Installation::new(Tls::Disabled);
     installation.seed_database(DB_SECRET);
     let backup = installation.root.join("backup");
-    let output = run_ctl(&installation.config, "backup", &backup, false, true);
+    let output = run_ctl(
+        &installation.config,
+        "backup",
+        &backup,
+        Bundle::Directory,
+        PrivateKeys::Include,
+    );
     assert_success(&output);
 
-    let output = run_ctl_with(&installation.config, "restore", &backup, false, false, true);
+    let output = run_ctl_with(
+        &installation.config,
+        "restore",
+        &backup,
+        Bundle::Directory,
+        PrivateKeys::Omit,
+        RestoreScope::PrivateKeysOnly,
+    );
     assert_failure(&output);
     assert!(
         stderr(&output).contains("--private-only requires --restore-private-keys"),
@@ -1210,7 +1478,7 @@ fn private_only_requires_restore_private_keys() {
 
 #[test]
 fn default_backup_only_replaces_a_recognized_private_tree() {
-    let installation = Installation::new(false);
+    let installation = Installation::new(Tls::Disabled);
     installation.seed_database(DB_SECRET);
 
     let recognized = installation.root.join("recognized");
@@ -1220,14 +1488,26 @@ fn default_backup_only_replaces_a_recognized_private_tree() {
         0o600,
     );
     std::fs::create_dir_all(recognized.join("private/files")).unwrap();
-    let output = run_ctl(&installation.config, "backup", &recognized, false, false);
+    let output = run_ctl(
+        &installation.config,
+        "backup",
+        &recognized,
+        Bundle::Directory,
+        PrivateKeys::Omit,
+    );
     assert_success(&output);
     assert!(!recognized.join("private").exists());
     assert!(recognized.join("microwave.db").is_file());
 
     let unrelated = installation.root.join("unrelated");
     write_file(&unrelated.join("private/keep-me.txt"), "USER-DATA", 0o600);
-    let output = run_ctl(&installation.config, "backup", &unrelated, false, false);
+    let output = run_ctl(
+        &installation.config,
+        "backup",
+        &unrelated,
+        Bundle::Directory,
+        PrivateKeys::Omit,
+    );
     assert_failure(&output);
     assert!(
         stderr(&output).contains("not a recognizable microwave-ctl private backup tree"),
@@ -1248,7 +1528,13 @@ fn default_backup_only_replaces_a_recognized_private_tree() {
     );
     std::fs::create_dir_all(extra.join("private/files")).unwrap();
     write_file(&extra.join("private/extra.txt"), "EXTRA", 0o600);
-    let output = run_ctl(&installation.config, "backup", &extra, false, false);
+    let output = run_ctl(
+        &installation.config,
+        "backup",
+        &extra,
+        Bundle::Directory,
+        PrivateKeys::Omit,
+    );
     assert_failure(&output);
     assert!(
         stderr(&output).contains("not a recognizable microwave-ctl private backup tree"),
@@ -1280,14 +1566,20 @@ fn every_allowlisted_private_filename_is_backed_up_with_its_mode() {
         ("oc_id.pem", true),
     ];
 
-    let installation = Installation::new(false);
+    let installation = Installation::new(Tls::Disabled);
     installation.seed_database(DB_SECRET);
     for (name, _) in ALLOWLIST {
         installation.write_data_file(name, &format!("CONTENT-{name}"), 0o644);
     }
 
     let backup = installation.root.join("backup");
-    let output = run_ctl(&installation.config, "backup", &backup, false, true);
+    let output = run_ctl(
+        &installation.config,
+        "backup",
+        &backup,
+        Bundle::Directory,
+        PrivateKeys::Include,
+    );
     assert_success(&output);
     assert_no_secret_contents(&output);
 
@@ -1311,11 +1603,17 @@ fn every_allowlisted_private_filename_is_backed_up_with_its_mode() {
 
 #[test]
 fn an_empty_private_set_does_not_claim_key_material_was_included() {
-    let installation = Installation::new(false);
+    let installation = Installation::new(Tls::Disabled);
     installation.seed_database(DB_SECRET);
 
     let backup = installation.root.join("backup");
-    let output = run_ctl(&installation.config, "backup", &backup, false, true);
+    let output = run_ctl(
+        &installation.config,
+        "backup",
+        &backup,
+        Bundle::Directory,
+        PrivateKeys::Include,
+    );
     assert_success(&output);
     let text = stdout(&output);
     assert!(
@@ -1327,9 +1625,13 @@ fn an_empty_private_set_does_not_claim_key_material_was_included() {
         "stdout: {text}"
     );
     let manifest = read_manifest(&backup);
-    assert!(manifest_entries(&manifest).is_empty());
+    assert_eq!(
+        manifest_entries(&manifest).len(),
+        0,
+        "manifest should list no private payload files"
+    );
 
-    let output = run_private_only(&installation.config, &backup, false);
+    let output = run_private_only(&installation.config, &backup, Bundle::Directory);
     assert_success(&output);
     assert!(
         stdout(&output).contains("nothing to restore"),
@@ -1342,7 +1644,7 @@ fn an_empty_private_set_does_not_claim_key_material_was_included() {
 fn tar_restore_rejects_oversized_private_entries_before_extraction() {
     use tar::{Builder, EntryType, Header};
 
-    let installation = Installation::new(false);
+    let installation = Installation::new(Tls::Disabled);
     let before = installation.seed_live_marker();
     let database_bytes = before.clone();
 
@@ -1351,7 +1653,8 @@ fn tar_restore_rejects_oversized_private_entries_before_extraction() {
     let mut builder = Builder::new(file);
 
     let mut database_header = Header::new_gnu();
-    database_header.set_size(database_bytes.len() as u64);
+    database_header
+        .set_size(u64::try_from(database_bytes.len()).expect("database size fits in u64"));
     database_header.set_mode(0o600);
     database_header.set_mtime(0);
     database_header.set_uid(0);
@@ -1378,7 +1681,13 @@ fn tar_restore_rejects_oversized_private_entries_before_extraction() {
     builder.append(&header, std::io::empty()).unwrap();
     builder.finish().unwrap();
 
-    let output = run_ctl(&installation.config, "restore", &archive_path, true, false);
+    let output = run_ctl(
+        &installation.config,
+        "restore",
+        &archive_path,
+        Bundle::Tar,
+        PrivateKeys::Omit,
+    );
     assert_failure(&output);
     assert!(
         stderr(&output).contains("exceeds the 16777216-byte file limit"),
@@ -1390,12 +1699,18 @@ fn tar_restore_rejects_oversized_private_entries_before_extraction() {
 
 #[test]
 fn rerunning_a_full_backup_keeps_the_existing_private_tree_byte_identical() {
-    let installation = Installation::new(true);
+    let installation = Installation::new(Tls::Enabled);
     installation.seed_database(DB_SECRET);
     installation.write_secrets();
 
     let backup = installation.root.join("full-backup");
-    let output = run_ctl(&installation.config, "backup", &backup, false, true);
+    let output = run_ctl(
+        &installation.config,
+        "backup",
+        &backup,
+        Bundle::Directory,
+        PrivateKeys::Include,
+    );
     assert_success(&output);
 
     let manifest = read_manifest(&backup);
@@ -1408,7 +1723,13 @@ fn rerunning_a_full_backup_keeps_the_existing_private_tree_byte_identical() {
         .collect::<Vec<_>>();
     let manifest_before = std::fs::read(backup.join("private/manifest.json")).unwrap();
 
-    let output = run_ctl(&installation.config, "backup", &backup, false, true);
+    let output = run_ctl(
+        &installation.config,
+        "backup",
+        &backup,
+        Bundle::Directory,
+        PrivateKeys::Include,
+    );
     assert_failure(&output);
     assert!(
         stderr(&output).contains("destination already contains"),
@@ -1427,7 +1748,13 @@ fn rerunning_a_full_backup_keeps_the_existing_private_tree_byte_identical() {
 
     // A default re-run (without --include-private-keys) must also fail before
     // removing the populated private tree.
-    let output = run_ctl(&installation.config, "backup", &backup, false, false);
+    let output = run_ctl(
+        &installation.config,
+        "backup",
+        &backup,
+        Bundle::Directory,
+        PrivateKeys::Omit,
+    );
     assert_failure(&output);
     assert!(
         stderr(&output).contains("destination already contains"),
@@ -1444,22 +1771,40 @@ fn rerunning_a_full_backup_keeps_the_existing_private_tree_byte_identical() {
     }
 
     let archive = installation.root.join("full-backup.tar");
-    let output = run_ctl(&installation.config, "backup", &archive, true, true);
+    let output = run_ctl(
+        &installation.config,
+        "backup",
+        &archive,
+        Bundle::Tar,
+        PrivateKeys::Include,
+    );
     assert_success(&output);
     let archive_before = std::fs::read(&archive).unwrap();
-    let output = run_ctl(&installation.config, "backup", &archive, true, true);
+    let output = run_ctl(
+        &installation.config,
+        "backup",
+        &archive,
+        Bundle::Tar,
+        PrivateKeys::Include,
+    );
     assert_failure(&output);
     assert_eq!(std::fs::read(&archive).unwrap(), archive_before);
 }
 
 #[test]
 fn private_apply_failure_rolls_back_earlier_overwrites_and_cleans_successful_backups() {
-    let installation = Installation::new(true);
+    let installation = Installation::new(Tls::Enabled);
     installation.seed_database(DB_SECRET);
     installation.write_secrets();
 
     let backup = installation.root.join("backup");
-    let output = run_ctl(&installation.config, "backup", &backup, false, true);
+    let output = run_ctl(
+        &installation.config,
+        "backup",
+        &backup,
+        Bundle::Directory,
+        PrivateKeys::Include,
+    );
     assert_success(&output);
 
     installation.replace_live_secrets();
@@ -1474,9 +1819,9 @@ fn private_apply_failure_rolls_back_earlier_overwrites_and_cleans_successful_bac
         &installation.config,
         "restore",
         &backup,
-        false,
-        true,
-        true,
+        Bundle::Directory,
+        PrivateKeys::Include,
+        RestoreScope::PrivateKeysOnly,
         Some(1),
     );
     assert_failure(&output);
@@ -1490,7 +1835,7 @@ fn private_apply_failure_rolls_back_earlier_overwrites_and_cleans_successful_bac
     assert_no_staging_dirs(&installation.data_dir);
     assert_no_staging_dirs(installation.tls_key.parent().unwrap());
 
-    let output = run_private_only(&installation.config, &backup, false);
+    let output = run_private_only(&installation.config, &backup, Bundle::Directory);
     assert_success(&output);
     assert_eq!(std::fs::read_to_string(&pivotal).unwrap(), PIVOTAL_CONTENT);
     assert_eq!(std::fs::read_to_string(&tls_key).unwrap(), TLS_KEY_CONTENT);
@@ -1499,8 +1844,8 @@ fn private_apply_failure_rolls_back_earlier_overwrites_and_cleans_successful_bac
 }
 
 fn assert_no_staging_dirs(parent: &Path) {
-    for entry in std::fs::read_dir(parent).unwrap() {
-        let entry = entry.unwrap();
+    for entry in std::fs::read_dir(parent).expect("read directory") {
+        let entry = entry.expect("read directory entry");
         let name = entry.file_name().to_string_lossy().into_owned();
         assert!(
             !name.starts_with(".microwave-private-restore-")
@@ -1511,15 +1856,15 @@ fn assert_no_staging_dirs(parent: &Path) {
 }
 
 fn tar_entries(path: &Path) -> Vec<(PathBuf, tar::EntryType)> {
-    let file = std::fs::File::open(path).unwrap();
+    let file = std::fs::File::open(path).expect("open tar archive");
     let mut archive = tar::Archive::new(file);
     archive
         .entries()
-        .unwrap()
+        .expect("list tar entries")
         .map(|entry| {
-            let entry = entry.unwrap();
+            let entry = entry.expect("read tar entry");
             (
-                entry.path().unwrap().into_owned(),
+                entry.path().expect("tar entry path").into_owned(),
                 entry.header().entry_type(),
             )
         })

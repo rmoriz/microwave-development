@@ -1,3 +1,6 @@
+//! Search indexes, the supported query subset and the Chef grammar rendered
+//! into the backend query.
+
 mod support;
 
 use axum::http::StatusCode;
@@ -16,8 +19,12 @@ async fn create_org(app: &axum::Router) {
             "pivotal",
         ))
         .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::CREATED);
+        .expect("the router handles the organization create request");
+    assert_eq!(
+        response.status(),
+        StatusCode::CREATED,
+        "creating the acme fixture organization must succeed"
+    );
 }
 
 async fn request(app: &axum::Router, method: &str, path: &str, body: &[u8]) -> (StatusCode, Value) {
@@ -41,7 +48,7 @@ async fn request_as(
             user,
         ))
         .await
-        .unwrap();
+        .expect("the router handles the signed request");
     let status = response.status();
     let value = support::response_json(response).await;
     (status, value)
@@ -80,14 +87,14 @@ async fn search(app: &axum::Router, index: &str, query: &str) -> (StatusCode, Va
 }
 
 async fn create_node(app: &axum::Router, node: Value) {
-    let body = serde_json::to_vec(&node).unwrap();
+    let body = serde_json::to_vec(&node).expect("the node fixture serializes");
     let (status, response) = request(app, "POST", "/organizations/acme/nodes", &body).await;
     assert_eq!(status, StatusCode::CREATED, "{response}");
 }
 
 fn names(rows: &Value) -> Vec<String> {
     rows.as_array()
-        .unwrap()
+        .expect("a search response carries a rows array")
         .iter()
         .map(|row| row["name"].as_str().unwrap_or_default().to_string())
         .collect()
@@ -321,15 +328,15 @@ async fn rejects_empty_or_invalid_queries_and_unknown_indexes() {
 
     let (status, error) = request(&app, "GET", "/organizations/acme/search/node?q=", b"").await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
-    assert!(error["error"].as_array().unwrap().len() == 1);
+    assert_eq!(error["error"].as_array().unwrap().len(), 1, "{error}");
 
     let (status, error) = search(&app, "node", "name:").await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
-    assert!(error["error"].as_array().unwrap().len() == 1);
+    assert_eq!(error["error"].as_array().unwrap().len(), 1, "{error}");
 
     let (status, error) = search(&app, "node", "(name:web1").await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
-    assert!(error["error"].as_array().unwrap().len() == 1);
+    assert_eq!(error["error"].as_array().unwrap().len(), 1, "{error}");
 
     let (status, error) = search(&app, "no_such_index", "*:*").await;
     assert_eq!(status, StatusCode::NOT_FOUND);
@@ -622,7 +629,11 @@ async fn data_bag_search_rows_use_the_bag_read_acl() {
     .await;
     assert_eq!(status, StatusCode::OK);
     assert_eq!(result["total"], 1, "total is the pre-filter upstream count");
-    assert!(result["rows"].as_array().unwrap().is_empty());
+    assert_eq!(
+        result["rows"],
+        json!([]),
+        "strict ACLs drop the row the actor cannot read"
+    );
 
     let (status, result) = request(
         &app,

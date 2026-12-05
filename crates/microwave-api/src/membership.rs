@@ -1,3 +1,4 @@
+//! Organization membership, invitations and association requests.
 use crate::chef_json::ChefJson;
 use crate::helpers::{base_url, location_headers, organization, require_permission};
 use crate::{ApiError, ApiVersion, AppState, AuthContext};
@@ -9,6 +10,7 @@ use microwave_store::{Invitation, Org, Permission, User};
 use serde_json::{json, Value};
 use std::collections::HashSet;
 
+/// Build the router for the organization membership and invitation endpoints.
 pub fn routes() -> Router<AppState> {
     Router::new()
         .route(

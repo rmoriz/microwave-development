@@ -1,3 +1,5 @@
+//! The first search provisions the Chef index mapping on the search backend.
+
 mod support;
 
 use microwave_api::search::{IndexKind, SearchRequest};

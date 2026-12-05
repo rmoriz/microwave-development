@@ -1,3 +1,4 @@
+//! Organization environments and their cookbook version constraints.
 use crate::chef_json::NegotiatedChefJson;
 use crate::cookbooks::{parse_num_versions, sort_versions_descending, NumVersions};
 use crate::helpers::{
@@ -28,6 +29,7 @@ const VALID_KEYS: [&str; 7] = [
 
 const ATTRIBUTE_KEYS: [&str; 2] = ["default_attributes", "override_attributes"];
 
+/// Build the router for the organization environment endpoints.
 pub fn routes() -> Router<AppState> {
     Router::new()
         .route(
@@ -431,15 +433,12 @@ fn environment_constraints(
     Ok(constraints)
 }
 
-#[allow(clippy::ptr_arg)]
 fn filter_versions(versions: &mut Vec<StoredCookbookVersion>, constraint: Option<&Constraint>) {
     let Some(constraint) = constraint else {
         return;
     };
     versions.retain(|version| {
-        Version::parse(&version.version)
-            .map(|version| constraint.matches(&version))
-            .unwrap_or(false)
+        Version::parse(&version.version).is_ok_and(|version| constraint.matches(&version))
     });
 }
 

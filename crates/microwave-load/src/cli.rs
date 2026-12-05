@@ -7,6 +7,7 @@
 use clap::{Args, Parser, Subcommand};
 use std::path::PathBuf;
 
+/// The `microwave-load` command line.
 #[derive(Debug, Parser)]
 #[command(
     name = "microwave-load",
@@ -14,10 +15,18 @@ use std::path::PathBuf;
     version
 )]
 pub struct Cli {
+    /// The subcommand to run.
     #[command(subcommand)]
     pub command: Command,
 }
 
+/// What the binary was asked to do.
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "the load harness owns its own subcommands and matches on them \
+              exhaustively in `dispatch`; `#[non_exhaustive]` would only add an \
+              unreachable arm there"
+)]
 #[derive(Debug, Subcommand)]
 pub enum Command {
     /// Write the fixture into the store and the keys into the manifest
@@ -26,6 +35,7 @@ pub enum Command {
     Run(RunArgs),
 }
 
+/// Arguments of `seed`, with the reference-profile defaults.
 #[derive(Debug, Args)]
 pub struct SeedArgs {
     /// Base URL of the server the fixture is for
@@ -37,14 +47,19 @@ pub struct SeedArgs {
     /// Data directory holding the SQLite database and the bookshelf
     #[arg(long)]
     pub data_dir: PathBuf,
+    /// Nodes to seed; each one also gets a client and an ACL
     #[arg(long, default_value_t = 20_000)]
     pub nodes: usize,
+    /// Roles to seed; the node run lists name three of them
     #[arg(long, default_value_t = 1_000)]
     pub roles: usize,
+    /// Cookbook versions to seed, three per cookbook
     #[arg(long, default_value_t = 600)]
     pub versions: usize,
+    /// Clients that own one node each; must not exceed `--nodes`
     #[arg(long, default_value_t = 5_000)]
     pub targets: usize,
+    /// Canary nodes plus their client keys; `0` disables the canary
     #[arg(long, default_value_t = 20)]
     pub canary: usize,
     /// Reuse one keypair for every actor instead of generating one each
@@ -55,6 +70,7 @@ pub struct SeedArgs {
     pub postgres_url: Option<String>,
 }
 
+/// Arguments of `run`, with the reference-profile defaults.
 #[derive(Debug, Args)]
 pub struct RunArgs {
     /// Base URL of the server to converge
@@ -66,20 +82,25 @@ pub struct RunArgs {
     /// Directory for the report
     #[arg(long, default_value = ".")]
     pub out: PathBuf,
+    /// Sequences allowed in flight at once; the idle pool is sized to match
     #[arg(long, default_value_t = 5_000)]
     pub concurrency: usize,
     /// Seconds over which node starts are spread
     #[arg(long, default_value_t = 0)]
     pub ramp: u64,
+    /// Canary entries to run after the driver; `0` disables the canary
     #[arg(long, default_value_t = 20)]
     pub canary: usize,
+    /// The `chef-client` binary the canary runs
     #[arg(long, default_value = "chef-client")]
     pub chef_client: String,
     /// Upload one blob per sequence through a presigned URL
     #[arg(long)]
     pub upload: bool,
+    /// User of the `/_stats` pool poller; needs `--stats-pass` too
     #[arg(long)]
     pub stats_user: Option<String>,
+    /// Password of the `/_stats` pool poller; needs `--stats-user` too
     #[arg(long)]
     pub stats_pass: Option<String>,
     /// Sign every request as the manifest's superuser instead of the node's client

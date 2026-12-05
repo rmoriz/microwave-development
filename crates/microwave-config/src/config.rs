@@ -1,36 +1,68 @@
+//! The TOML configuration tree, its `MW_*` environment overrides, and the
+//! cross-field validation that runs before a configuration is used.
+
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use thiserror::Error;
 
 /// Top-level configuration for Microwave Server.
+///
+/// Every section is optional in the TOML file: a missing table keeps the
+/// section's [`Default`] value, so an empty file is a valid configuration.
 #[derive(Clone, Default, Serialize, Deserialize, PartialEq)]
 #[serde(default)]
 pub struct Config {
+    /// Listener address, TLS settings, and public identity.
     pub server: ServerConfig,
+    /// On-disk locations, currently only the data directory.
     pub paths: PathsConfig,
+    /// Metadata database driver, URL, and pool size.
     pub database: DatabaseConfig,
+    /// How metadata objects are serialized.
     pub storage: StorageConfig,
+    /// Embedded or remote search backend.
     pub search: SearchConfig,
+    /// Cookbook blob storage and the per-organization tenant map.
     pub object_store: ObjectStoreConfig,
+    /// Signature tolerance, superuser name, and password-reset behavior.
     pub auth: AuthConfig,
+    /// Outbound SMTP settings for password-reset mail.
     pub mail: MailConfig,
+    /// Pre-generated RSA keypair cache.
     pub keygen: KeygenConfig,
+    /// Dependency solver execution limits.
     pub depsolver: DepsolverConfig,
+    /// Process-local admission and rate limits.
     pub limits: LimitsConfig,
+    /// Optional hard ceilings on stored objects per organization.
     pub quotas: QuotasConfig,
+    /// Advertised node count and upgrade URL.
     pub license: LicenseConfig,
+    /// Optional HTTP Basic auth for `GET /_stats`.
     pub stats: StatsConfig,
+    /// Optional OpenTelemetry OTLP metric export.
     pub otel: OtelConfig,
+    /// Data Collector forwarding and local run storage.
     pub data_collector: DataCollectorConfig,
+    /// Forwarding of the Automate compliance profile routes.
     pub compliance_proxy: ComplianceProxyConfig,
+    /// Optional server-enforced recipe endpoint.
     pub required_recipe: RequiredRecipeConfig,
+    /// Chef compatibility telemetry stub; no sender is implemented.
     pub telemetry: TelemetryConfig,
+    /// Experimental per-organization MCP endpoint.
     pub mcp: McpConfig,
 }
 
 impl Config {
     /// Parse configuration from a TOML string.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ConfigError::Parse`] when the TOML does not match the schema,
+    /// and [`ConfigError::InvalidValue`] when [`Config::validate`] rejects a
+    /// value such as a malformed organization name or a zero timeout.
     pub fn from_toml_str(input: &str) -> Result<Self, ConfigError> {
         let config = Self::parse_toml(input)?;
         config.validate()?;
@@ -55,20 +87,20 @@ impl Config {
     pub fn redact_secrets(&mut self) {
         self.database.url = self.database.url.as_deref().map(redact_url_credentials);
         self.search.url = self.search.url.as_deref().map(redact_url_credentials);
-        self.data_collector.token = masked(&self.data_collector.token);
-        self.stats.password = masked(&self.stats.password);
-        self.mail.password = masked(&self.mail.password);
-        self.compliance_proxy.token = masked(&self.compliance_proxy.token);
+        self.data_collector.token = masked(self.data_collector.token.as_deref());
+        self.stats.password = masked(self.stats.password.as_deref());
+        self.mail.password = masked(self.mail.password.as_deref());
+        self.compliance_proxy.token = masked(self.compliance_proxy.token.as_deref());
         self.compliance_proxy.url = self
             .compliance_proxy
             .url
             .as_deref()
             .map(redact_url_credentials);
-        self.object_store.secret = masked(&self.object_store.secret);
-        self.object_store.access_key = masked(&self.object_store.access_key);
-        self.object_store.secret_key = masked(&self.object_store.secret_key);
+        self.object_store.secret = masked(self.object_store.secret.as_deref());
+        self.object_store.access_key = masked(self.object_store.access_key.as_deref());
+        self.object_store.secret_key = masked(self.object_store.secret_key.as_deref());
         for organization in self.mcp.organizations.values_mut() {
-            organization.token = masked(&organization.token);
+            organization.token = masked(organization.token.as_deref());
         }
         self.otel.headers = self
             .otel
@@ -82,7 +114,22 @@ impl Config {
     }
 
     /// Validate cross-field bounds that TOML types alone cannot express.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ConfigError::InvalidValue`] naming the offending key when a
+    /// nested block rejects its own values, for example an out-of-range
+    /// `keygen.size`, a malformed organization name, a zero timeout, a
+    /// non-origin `server.public_url`, or a `WebUI` key path that cannot be
+    /// used.
     pub fn validate(&self) -> Result<(), ConfigError> {
+        self.validate_backends()?;
+        self.validate_services()
+    }
+
+    /// Validate block-local settings: key generation, TLS, names, quotas, and
+    /// the object store.
+    fn validate_backends(&self) -> Result<(), ConfigError> {
         self.keygen
             .validate()
             .map_err(|message| ConfigError::InvalidValue {
@@ -116,6 +163,12 @@ impl Config {
             .validate()
             .map_err(|(key, value)| ConfigError::InvalidValue { key, value })?;
         self.object_store.validate()?;
+        Ok(())
+    }
+
+    /// Validate the outbound services and request-pipeline settings that
+    /// depend on each other, such as `server.public_url` and mail.
+    fn validate_services(&self) -> Result<(), ConfigError> {
         if self.search.timeout_ms == 0 {
             return Err(ConfigError::InvalidValue {
                 key: "search.timeout_ms".into(),
@@ -263,6 +316,13 @@ impl Config {
 
     /// Load configuration from an explicit path, `MW_CONFIG`, `./microwave.toml`,
     /// or built-in defaults, in that order. Environment overrides are applied last.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ConfigError::Read`] when the selected file cannot be read,
+    /// [`ConfigError::Parse`] when it is not valid TOML for this schema, and
+    /// [`ConfigError::InvalidValue`] when an `MW_*` override or the merged
+    /// result fails validation.
     pub fn load(path: Option<&Path>) -> Result<Self, ConfigError> {
         let candidate = path
             .map(Path::to_path_buf)
@@ -350,12 +410,34 @@ impl Config {
     /// - `MW_MCP__ENABLED`, `MW_MCP__MAX_RESULTS`, `MW_MCP__MAX_RESULT_BYTES`,
     ///   `MW_MCP__MAX_UPLOAD_BYTES`, `MW_MCP__ALLOWED_HOSTS`,
     ///   `MW_MCP__ALLOWED_ORIGINS`
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ConfigError::InvalidValue`] naming the variable when a value
+    /// cannot be parsed, does not name a known variant, or leaves the merged
+    /// configuration invalid; for example `MW_AUTH__WEBUI_KEY_PATH` without
+    /// `MW_AUTH__WEBUI_KEY=true`.
     pub fn apply_env(&mut self) -> Result<(), ConfigError> {
+        self.apply_listener_env()?;
+        self.apply_object_store_env()?;
+        self.apply_auth_env()?;
+        self.apply_mail_env()?;
+        self.apply_runtime_env()?;
+        self.apply_observability_env()?;
+        self.apply_integration_env()?;
+        self.apply_mcp_env()?;
+        self.mcp.clamp_bounds();
+        self.validate()
+    }
+
+    /// Apply `MW_SERVER__*`, `MW_PATHS__*`, `MW_DATABASE__*`, `MW_STORAGE__*`
+    /// and `MW_SEARCH__*` overrides.
+    fn apply_listener_env(&mut self) -> Result<(), ConfigError> {
         if let Ok(value) = std::env::var("MW_SERVER__BIND") {
             self.server.bind = value;
         }
         if let Ok(value) = std::env::var("MW_SERVER__DEFAULT_ORGNAME") {
-            self.server.default_orgname = non_empty(value);
+            self.server.default_orgname = non_empty(&value);
         }
         if let Ok(value) = std::env::var("MW_SERVER__WORKER_THREADS") {
             self.server.worker_threads = parse_value("MW_SERVER__WORKER_THREADS", value)?;
@@ -372,17 +454,17 @@ impl Config {
             self.server.tls.enabled = Some(parse_bool("MW_SERVER__TLS__ENABLED", &value)?);
         }
         if let Ok(value) = std::env::var("MW_SERVER__TLS__CERT_PATH") {
-            self.server.tls.cert_path = non_empty(value);
+            self.server.tls.cert_path = non_empty(&value);
         }
         if let Ok(value) = std::env::var("MW_SERVER__TLS__KEY_PATH") {
-            self.server.tls.key_path = non_empty(value);
+            self.server.tls.key_path = non_empty(&value);
         }
         if let Ok(value) = std::env::var("MW_SERVER__TLS__RELOAD_INTERVAL_SECONDS") {
             self.server.tls.reload_interval_seconds =
                 parse_value("MW_SERVER__TLS__RELOAD_INTERVAL_SECONDS", value)?;
         }
         if let Ok(value) = std::env::var("MW_SERVER__PUBLIC_URL") {
-            self.server.public_url = non_empty(value);
+            self.server.public_url = non_empty(&value);
         }
         if let Ok(value) = std::env::var("MW_PATHS__DATA_DIR") {
             self.paths.data_dir = value;
@@ -439,6 +521,12 @@ impl Config {
         if let Ok(value) = std::env::var("MW_SEARCH__TIMEOUT_MS") {
             self.search.timeout_ms = parse_value("MW_SEARCH__TIMEOUT_MS", value)?;
         }
+        Ok(())
+    }
+
+    /// Apply `MW_OBJECT_STORE__*` overrides, including the whole tenant map as
+    /// one JSON object.
+    fn apply_object_store_env(&mut self) -> Result<(), ConfigError> {
         if let Ok(value) = std::env::var("MW_OBJECT_STORE__BACKEND") {
             self.object_store.backend = match value.to_ascii_lowercase().as_str() {
                 "local" => ObjectStoreBackend::Local,
@@ -482,7 +570,7 @@ impl Config {
                 parse_bool("MW_OBJECT_STORE__REQUIRE_ORG_BUCKET", &value)?;
         }
         if let Ok(value) = std::env::var("MW_OBJECT_STORE__HEALTH_BUCKET") {
-            self.object_store.health_bucket = non_empty(value);
+            self.object_store.health_bucket = non_empty(&value);
         }
         if let Ok(value) = std::env::var("MW_OBJECT_STORE__RELOAD_INTERVAL_SECONDS") {
             self.object_store.reload_interval_seconds =
@@ -495,6 +583,12 @@ impl Config {
         if let Ok(value) = std::env::var("MW_OBJECT_STORE__SECRET") {
             self.object_store.secret = Some(value);
         }
+        Ok(())
+    }
+
+    /// Apply `MW_AUTH__*` overrides and re-check the `WebUI` key path, which
+    /// depends on the switch applied just before it.
+    fn apply_auth_env(&mut self) -> Result<(), ConfigError> {
         if let Ok(value) = std::env::var("MW_AUTH__SKEW_SECONDS") {
             self.auth.skew_seconds = parse_value("MW_AUTH__SKEW_SECONDS", value)?;
         }
@@ -513,14 +607,19 @@ impl Config {
             self.auth.webui_key = parse_bool("MW_AUTH__WEBUI_KEY", &value)?;
         }
         if let Ok(value) = std::env::var("MW_AUTH__WEBUI_KEY_PATH") {
-            self.auth.webui_key_path = non_empty(value).map(PathBuf::from);
+            self.auth.webui_key_path = non_empty(&value).map(PathBuf::from);
         }
         self.validate_webui_key()?;
+        Ok(())
+    }
+
+    /// Apply `MW_MAIL__*` overrides.
+    fn apply_mail_env(&mut self) -> Result<(), ConfigError> {
         if let Ok(value) = std::env::var("MW_MAIL__ENABLED") {
             self.mail.enabled = parse_bool("MW_MAIL__ENABLED", &value)?;
         }
         if let Ok(value) = std::env::var("MW_MAIL__HOST") {
-            self.mail.host = non_empty(value);
+            self.mail.host = non_empty(&value);
         }
         if let Ok(value) = std::env::var("MW_MAIL__PORT") {
             self.mail.port = Some(parse_value("MW_MAIL__PORT", value)?);
@@ -539,10 +638,10 @@ impl Config {
             };
         }
         if let Ok(value) = std::env::var("MW_MAIL__USERNAME") {
-            self.mail.username = non_empty(value);
+            self.mail.username = non_empty(&value);
         }
         if let Ok(value) = std::env::var("MW_MAIL__PASSWORD") {
-            self.mail.password = non_empty(value);
+            self.mail.password = non_empty(&value);
         }
         if let Ok(value) = std::env::var("MW_MAIL__AUTH") {
             self.mail.auth = match value.to_ascii_lowercase().as_str() {
@@ -559,20 +658,25 @@ impl Config {
             };
         }
         if let Ok(value) = std::env::var("MW_MAIL__FROM") {
-            self.mail.from = non_empty(value);
+            self.mail.from = non_empty(&value);
         }
         if let Ok(value) = std::env::var("MW_MAIL__REPLY_TO") {
-            self.mail.reply_to = non_empty(value);
+            self.mail.reply_to = non_empty(&value);
         }
         if let Ok(value) = std::env::var("MW_MAIL__TIMEOUT_MS") {
             self.mail.timeout_ms = parse_value("MW_MAIL__TIMEOUT_MS", value)?;
         }
         if let Ok(value) = std::env::var("MW_MAIL__HELLO_NAME") {
-            self.mail.hello_name = non_empty(value);
+            self.mail.hello_name = non_empty(&value);
         }
         if let Ok(value) = std::env::var("MW_MAIL__TLS_CA_PATH") {
-            self.mail.tls_ca_path = non_empty(value);
+            self.mail.tls_ca_path = non_empty(&value);
         }
+        Ok(())
+    }
+
+    /// Apply the key-cache, solver, limit, quota, license and stats overrides.
+    fn apply_runtime_env(&mut self) -> Result<(), ConfigError> {
         if let Ok(value) = std::env::var("MW_KEYGEN__SIZE") {
             self.keygen.size = parse_value("MW_KEYGEN__SIZE", value)?;
         }
@@ -645,16 +749,21 @@ impl Config {
             self.license.upgrade_url = value;
         }
         if let Ok(value) = std::env::var("MW_STATS__USERNAME") {
-            self.stats.username = non_empty(value);
+            self.stats.username = non_empty(&value);
         }
         if let Ok(value) = std::env::var("MW_STATS__PASSWORD") {
-            self.stats.password = non_empty(value);
+            self.stats.password = non_empty(&value);
         }
+        Ok(())
+    }
+
+    /// Apply `MW_OTEL__*` overrides.
+    fn apply_observability_env(&mut self) -> Result<(), ConfigError> {
         if let Ok(value) = std::env::var("MW_OTEL__ENABLED") {
             self.otel.enabled = parse_bool("MW_OTEL__ENABLED", &value)?;
         }
         if let Ok(value) = std::env::var("MW_OTEL__ENDPOINT") {
-            self.otel.endpoint = non_empty(value);
+            self.otel.endpoint = non_empty(&value);
         }
         if let Ok(value) = std::env::var("MW_OTEL__PROTOCOL") {
             self.otel.protocol = value;
@@ -675,23 +784,29 @@ impl Config {
             self.otel.service_name = value;
         }
         if let Ok(value) = std::env::var("MW_OTEL__ENVIRONMENT") {
-            self.otel.environment = non_empty(value);
+            self.otel.environment = non_empty(&value);
         }
         if let Ok(value) = std::env::var("MW_OTEL__HEADERS") {
-            self.otel.headers = parse_string_list(value);
+            self.otel.headers = parse_string_list(&value);
         }
         if let Ok(value) = std::env::var("MW_OTEL__TLS_CA_PATH") {
-            self.otel.tls_ca_path = non_empty(value).map(PathBuf::from);
+            self.otel.tls_ca_path = non_empty(&value).map(PathBuf::from);
         }
         if let Ok(value) = std::env::var("MW_OTEL__INSECURE_SKIP_TLS_VERIFY") {
             self.otel.insecure_skip_tls_verify =
                 parse_bool("MW_OTEL__INSECURE_SKIP_TLS_VERIFY", &value)?;
         }
+        Ok(())
+    }
+
+    /// Apply the Data Collector, compliance proxy, required recipe and
+    /// telemetry overrides.
+    fn apply_integration_env(&mut self) -> Result<(), ConfigError> {
         if let Ok(value) = std::env::var("MW_DATA_COLLECTOR__ROOT_URL") {
-            self.data_collector.root_url = non_empty(value);
+            self.data_collector.root_url = non_empty(&value);
         }
         if let Ok(value) = std::env::var("MW_DATA_COLLECTOR__TOKEN") {
-            self.data_collector.token = non_empty(value);
+            self.data_collector.token = non_empty(&value);
         }
         if let Ok(value) = std::env::var("MW_DATA_COLLECTOR__TIMEOUT")
             .or_else(|_| std::env::var("MW_DATA_COLLECTOR__TIMEOUT_MS"))
@@ -703,7 +818,7 @@ impl Config {
                 parse_bool("MW_DATA_COLLECTOR__ACTIONS_ENABLED", &value)?;
         }
         if let Ok(value) = std::env::var("MW_DATA_COLLECTOR__SERVICE_HOSTNAME") {
-            self.data_collector.service_hostname = non_empty(value);
+            self.data_collector.service_hostname = non_empty(&value);
         }
         if let Ok(value) = std::env::var("MW_DATA_COLLECTOR__STORE") {
             self.data_collector.store = match value.trim().to_ascii_lowercase().as_str() {
@@ -722,13 +837,13 @@ impl Config {
             self.data_collector.keep_runs = parse_value("MW_DATA_COLLECTOR__KEEP_RUNS", value)?;
         }
         if let Ok(value) = std::env::var("MW_COMPLIANCE_PROXY__URL") {
-            self.compliance_proxy.url = non_empty(value);
+            self.compliance_proxy.url = non_empty(&value);
         }
         if let Ok(value) = std::env::var("MW_COMPLIANCE_PROXY__TOKEN") {
-            self.compliance_proxy.token = non_empty(value);
+            self.compliance_proxy.token = non_empty(&value);
         }
         if let Ok(value) = std::env::var("MW_COMPLIANCE_PROXY__TOKEN_HEADER") {
-            self.compliance_proxy.token_header = non_empty(value);
+            self.compliance_proxy.token_header = non_empty(&value);
         }
         if let Ok(value) = std::env::var("MW_COMPLIANCE_PROXY__TIMEOUT")
             .or_else(|_| std::env::var("MW_COMPLIANCE_PROXY__TIMEOUT_MS"))
@@ -745,17 +860,22 @@ impl Config {
             self.required_recipe.enabled = parse_bool("MW_REQUIRED_RECIPE__ENABLED", &value)?;
         }
         if let Ok(value) = std::env::var("MW_REQUIRED_RECIPE__PATH") {
-            self.required_recipe.path = non_empty(value);
+            self.required_recipe.path = non_empty(&value);
         }
         if let Ok(value) = std::env::var("MW_TELEMETRY__ENABLED") {
             self.telemetry.enabled = parse_bool("MW_TELEMETRY__ENABLED", &value)?;
         }
         if let Ok(value) = std::env::var("MW_TELEMETRY__REPORTING_URL") {
-            self.telemetry.reporting_url = non_empty(value);
+            self.telemetry.reporting_url = non_empty(&value);
         }
         if let Ok(value) = std::env::var("MW_TELEMETRY__INTERVAL_SECONDS") {
             self.telemetry.interval_seconds = parse_value("MW_TELEMETRY__INTERVAL_SECONDS", value)?;
         }
+        Ok(())
+    }
+
+    /// Apply `MW_MCP__*` overrides, including both allowlists.
+    fn apply_mcp_env(&mut self) -> Result<(), ConfigError> {
         if let Ok(value) = std::env::var("MW_MCP__ENABLED") {
             self.mcp.enabled = parse_bool("MW_MCP__ENABLED", &value)?;
         }
@@ -769,13 +889,12 @@ impl Config {
             self.mcp.max_upload_bytes = parse_value("MW_MCP__MAX_UPLOAD_BYTES", value)?;
         }
         if let Ok(value) = std::env::var("MW_MCP__ALLOWED_HOSTS") {
-            self.mcp.allowed_hosts = parse_string_list(value);
+            self.mcp.allowed_hosts = parse_string_list(&value);
         }
         if let Ok(value) = std::env::var("MW_MCP__ALLOWED_ORIGINS") {
-            self.mcp.allowed_origins = parse_string_list(value);
+            self.mcp.allowed_origins = parse_string_list(&value);
         }
-        self.mcp.clamp_bounds();
-        self.validate()
+        Ok(())
     }
 
     /// Resolve the database URL. When no URL is configured, SQLite lives under the
@@ -791,7 +910,7 @@ impl Config {
     }
 }
 
-fn parse_string_list(value: String) -> Vec<String> {
+fn parse_string_list(value: &str) -> Vec<String> {
     value
         .split(',')
         .map(str::trim)
@@ -810,7 +929,7 @@ where
     })
 }
 
-fn non_empty(value: String) -> Option<String> {
+fn non_empty(value: &str) -> Option<String> {
     let trimmed = value.trim();
     (!trimmed.is_empty()).then(|| trimmed.to_string())
 }
@@ -901,10 +1020,15 @@ fn validate_public_url(input: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// Listener address, TLS settings, and the server's public identity.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
 pub struct ServerConfig {
+    /// Address the listener binds to, for example `0.0.0.0:8000`. The default
+    /// serves plain HTTP on all interfaces.
     pub bind: String,
+    /// Tokio worker threads. `0` (the default) sizes the pool from the
+    /// available CPUs.
     pub worker_threads: usize,
     /// Organization that receives top-level compatibility paths such as
     /// `/nodes` and `/search`. These are routed as
@@ -925,6 +1049,7 @@ pub struct ServerConfig {
     /// password-reset links never depend on the unauthenticated `Host` header.
     /// Must be an `https` origin; loopback hosts may use `http`.
     pub public_url: Option<String>,
+    /// The TLS listener block. Plain HTTP when unset.
     pub tls: TlsConfig,
 }
 
@@ -972,6 +1097,12 @@ impl TlsConfig {
     }
 
     /// Reject reload settings that cannot take effect.
+    ///
+    /// # Errors
+    ///
+    /// Returns a message when `reload_interval_seconds` exceeds
+    /// [`Self::MAX_RELOAD_INTERVAL_SECONDS`], or when a non-zero interval is
+    /// configured while TLS is disabled.
     pub fn validate(&self) -> Result<(), String> {
         if self.reload_interval_seconds > Self::MAX_RELOAD_INTERVAL_SECONDS {
             return Err(format!(
@@ -1003,9 +1134,13 @@ impl TlsConfig {
 /// secrets have been rotated. Lives in `paths.data_dir`.
 pub const CREDENTIAL_ROTATION_MARKER: &str = "credential_rotation_required";
 
+/// On-disk locations. Only the data directory exists at runtime; everything
+/// else the server writes lives inside it.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
 pub struct PathsConfig {
+    /// All mutable state (database, keypairs, cookbook blobs). Defaults to
+    /// `./data`.
     pub data_dir: String,
 }
 
@@ -1017,10 +1152,14 @@ impl Default for PathsConfig {
     }
 }
 
+/// Metadata database selection and connection pool.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
 pub struct DatabaseConfig {
+    /// Backend that stores metadata. Defaults to SQLite.
     pub driver: DatabaseDriver,
+    /// Full connection URL. When unset (or empty),
+    /// [`Config::resolved_database_url`] builds `sqlite://<data_dir>/microwave.db`.
     pub url: Option<String>,
     /// PostgreSQL connection-pool size for this process. Each server process
     /// opens this many connections, so the sum over all processes must stay
@@ -1038,11 +1177,19 @@ impl Default for DatabaseConfig {
     }
 }
 
+/// Metadata database backend.
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "the driver set is closed by the configuration schema; exhaustive matching in the workspace turns a new driver into a compile error"
+)]
 pub enum DatabaseDriver {
+    /// In-process SQLite file under `paths.data_dir`; the default and best
+    /// tested deployment.
     #[default]
     Sqlite,
+    /// External PostgreSQL server, for replicas sharing one database.
     Postgres,
 }
 
@@ -1063,8 +1210,13 @@ impl Default for StorageConfig {
     }
 }
 
+/// Serialization format for stored metadata objects.
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "the compression set is closed by the storage format; exhaustive matching keeps every encoder paired with a decoder"
+)]
 pub enum StorageCompression {
     /// Custom MWZ1 envelope: `mwz1:` + base64(zlib(JSON)). This is not
     /// byte-compatible with upstream storage; legacy plain JSON remains
@@ -1075,10 +1227,14 @@ pub enum StorageCompression {
     None,
 }
 
+/// Search backend selection and its remote connection settings.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
 pub struct SearchConfig {
+    /// Where the search index lives. Defaults to the embedded backend.
     pub backend: SearchBackend,
+    /// Remote cluster URL, for example `http://opensearch:9200`. Required by
+    /// the remote backends and ignored by the embedded one.
     pub url: Option<String>,
     /// Request timeout in milliseconds for remote backends.
     ///
@@ -1103,28 +1259,49 @@ impl Default for SearchConfig {
     }
 }
 
+/// Search backend implementation.
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "the backend set is closed by the configuration schema; exhaustive matching in the workspace catches a new backend"
+)]
 pub enum SearchBackend {
+    /// In-process index stored with the metadata; no external service.
     #[default]
     Embedded,
+    /// External `OpenSearch` cluster reached over HTTP.
     OpenSearch,
+    /// External Elasticsearch cluster reached over HTTP.
     Elasticsearch,
 }
 
+/// Cookbook blob storage plus the per-organization bucket map.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
 pub struct ObjectStoreConfig {
+    /// Backend that stores cookbook blobs. Defaults to the local filesystem
+    /// under `paths.data_dir`.
     pub backend: ObjectStoreBackend,
     /// Shared bucket. It is also the fallback for organizations without an
     /// entry; strict mode (`require_org_bucket`) forbids it.
     pub bucket: Option<String>,
+    /// S3-compatible endpoint URL. Required by the `s3` and `garage`
+    /// backends and ignored by the local one.
     pub endpoint: Option<String>,
     /// Shared secret for local `/bookshelf` HMAC tokens.
     pub secret: Option<String>,
+    /// Bucket region. Defaults to `us-east-1` and must match the gateway.
     pub region: String,
+    /// S3 access key ID. When unset the `bookshelf.access_key_id` secret is
+    /// used instead.
     pub access_key: Option<String>,
+    /// S3 secret access key. When unset the `bookshelf.secret_access_key`
+    /// secret is used instead.
     pub secret_key: Option<String>,
+    /// Address buckets as `<endpoint>/<bucket>/<key>` instead of
+    /// `<bucket>.<endpoint>/<key>`. Defaults to `true`, which is what Garage
+    /// and `MinIO` need.
     pub path_style: bool,
     /// Per-organization target buckets, keyed by organization name. Optional
     /// fields fall back to the global value field by field.
@@ -1165,6 +1342,14 @@ impl Default for ObjectStoreConfig {
 impl ObjectStoreConfig {
     /// Structural validation only: no store access and no organization table.
     /// The table-dependent checks live in `tenant_map`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`ConfigError::InvalidValue`] naming the offending key when the
+    /// local backend is combined with a tenant map or strict mode, when strict
+    /// mode lacks a `health_bucket`, when a bucket or organization name breaks
+    /// the naming rules, when an optional field is present but blank, or when
+    /// two organizations resolve to the same endpoint and bucket.
     pub fn validate(&self) -> Result<(), ConfigError> {
         if self.backend == ObjectStoreBackend::Local {
             if !self.organizations.is_empty() {
@@ -1274,9 +1459,14 @@ impl ObjectStoreConfig {
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
 pub struct ObjectStoreOrgConfig {
+    /// Bucket that holds this organization's cookbook blobs. Required and
+    /// validated against the S3 bucket naming rules.
     pub bucket: String,
+    /// Endpoint override; falls back to the global `object_store.endpoint`.
     pub endpoint: Option<String>,
+    /// Region override; falls back to the global `object_store.region`.
     pub region: Option<String>,
+    /// Path-style override; falls back to the global `object_store.path_style`.
     pub path_style: Option<bool>,
 }
 
@@ -1285,23 +1475,40 @@ pub struct ObjectStoreOrgConfig {
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
 pub struct OrgCredentials {
+    /// S3 access key ID for the organization's bucket.
     pub access_key: String,
+    /// S3 secret access key for the organization's bucket.
     pub secret_key: String,
 }
 
+/// Where cookbook blobs are stored.
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "the backend set is closed by the configuration schema; exhaustive matching in the workspace catches a new backend"
+)]
 pub enum ObjectStoreBackend {
+    /// Files under `<paths.data_dir>/bookshelf`, addressed by HMAC-signed
+    /// `/bookshelf` URLs. The default.
     #[default]
     Local,
+    /// External S3 or S3-compatible object storage.
     S3,
+    /// A Garage cluster; behaves like `s3` but matches the bundled deployment.
     Garage,
 }
 
+/// Request-signature tolerance, the protected superuser account, and
+/// password-reset behavior.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
 pub struct AuthConfig {
+    /// Tolerance in seconds for `X-Ops-Timestamp` when verifying signed
+    /// requests. Defaults to `900`; `0` accepts only the exact second.
     pub skew_seconds: u64,
+    /// Account that cannot be demoted and receives platform-superuser
+    /// privileges. Defaults to `pivotal`.
     pub superuser_name: String,
     /// Development-only: include a usable password-reset URL in the HTTP
     /// response. Off by default because the caller is unauthenticated.
@@ -1309,7 +1516,7 @@ pub struct AuthConfig {
     /// How long a password-reset token stays valid, in seconds. Must be
     /// greater than zero and at most [`Self::MAX_PASSWORD_RESET_TTL_SECONDS`].
     pub password_reset_ttl_seconds: u64,
-    /// Generate and trust a dedicated WebUI keypair for
+    /// Generate and trust a dedicated `WebUI` keypair for
     /// `X-Ops-Request-Source: web` impersonation. Default `false`: web
     /// impersonation trusts the superuser key.
     pub webui_key: bool,
@@ -1341,10 +1548,17 @@ impl Default for AuthConfig {
 /// plaintext for trusted local relays.
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "the transport-security set is closed by the mail configuration; a missing port or TLS branch must not fall back silently"
+)]
 pub enum MailSecurity {
+    /// Speak plaintext first and upgrade with STARTTLS. The default; port 587.
     #[default]
     Starttls,
+    /// Implicit TLS from the first byte (SMTPS); port 465.
     Tls,
+    /// Explicit plaintext on port 25, allowed only for trusted local relays.
     None,
 }
 
@@ -1352,11 +1566,19 @@ pub enum MailSecurity {
 /// and password; unauthenticated relays must set `auth = "none"` explicitly.
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "the SMTP auth mechanism set is closed; an unknown mechanism must not silently become auto-negotiation"
+)]
 pub enum MailAuth {
+    /// Pick a mechanism from the server's EHLO capabilities. The default.
     #[default]
     Auto,
+    /// AUTH PLAIN only.
     Plain,
+    /// AUTH LOGIN only.
     Login,
+    /// No authentication; rejects a configured username or password.
     None,
 }
 
@@ -1368,21 +1590,34 @@ pub enum MailAuth {
 #[derive(Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
 pub struct MailConfig {
+    /// Master switch. While false, every other field is ignored.
     pub enabled: bool,
+    /// SMTP relay hostname. Required when mail is enabled.
     pub host: Option<String>,
     /// Defaults to 587 for STARTTLS, 465 for implicit TLS, and 25 for plaintext
     /// when omitted.
     pub port: Option<u16>,
+    /// Transport security used to reach the relay.
     pub security: MailSecurity,
+    /// SMTP AUTH username. Requires `password`.
     pub username: Option<String>,
     /// Never printed, logged, or serialized.
     #[serde(skip_serializing)]
     pub password: Option<String>,
+    /// SMTP AUTH mechanism.
     pub auth: MailAuth,
+    /// `From` header, for example `Chef Infra Server <chef@example.com>`.
+    /// Required when mail is enabled.
     pub from: Option<String>,
+    /// Optional `Reply-To` header.
     pub reply_to: Option<String>,
+    /// SMTP timeout in milliseconds. Defaults to `10000` and must be greater
+    /// than zero.
     pub timeout_ms: u64,
+    /// EHLO/HELO name. Unset uses the mail library's default.
     pub hello_name: Option<String>,
+    /// Extra PEM CA certificate used to verify a relay behind a private CA.
+    /// System roots stay trusted. Read when the mailer is built at startup.
     pub tls_ca_path: Option<String>,
 }
 
@@ -1433,6 +1668,14 @@ impl MailConfig {
 
     /// Validate the SMTP configuration. Called by [`Config::validate`] so a
     /// broken mail setup fails at startup instead of at the first reset email.
+    ///
+    /// # Errors
+    ///
+    /// Returns a message when mail is enabled and `host` or `from` is blank,
+    /// `timeout_ms` or `port` is zero, the credentials do not match `auth`
+    /// (a half-configured pair, or credentials with `auth = "none"`), or
+    /// credentials are combined with `security = "none"` for a non-loopback
+    /// host.
     pub fn validate(&self) -> Result<(), String> {
         if !self.enabled {
             return Ok(());
@@ -1523,6 +1766,12 @@ impl KeygenConfig {
     pub const MAX_WORKERS: usize = 8;
 
     /// Reject combinations that would make startup allocate or spawn too much.
+    ///
+    /// # Errors
+    ///
+    /// Returns a message when `size` exceeds [`Self::MAX_SIZE`], `workers`
+    /// exceeds [`Self::MAX_WORKERS`] or exceeds `size`, or `warm_up` is set
+    /// while caching is disabled.
     pub fn validate(&self) -> Result<(), String> {
         if self.size > Self::MAX_SIZE {
             return Err(format!(
@@ -1583,6 +1832,8 @@ impl Default for DepsolverConfig {
     }
 }
 
+/// Process-local admission control and rate limiting, split into global,
+/// source, organization, and principal buckets.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
 pub struct LimitsConfig {
@@ -1592,9 +1843,13 @@ pub struct LimitsConfig {
     pub queue_timeout_ms: u64,
     /// Upper bound for each in-memory bucket map, divided across shards.
     pub max_entries: usize,
+    /// Process-wide concurrency gate.
     pub global: LimitsGlobalConfig,
+    /// Per-client-address gate, applied before authentication.
     pub source: LimitsRateConfig,
+    /// Per-organization gate across all of its principals.
     pub org: LimitsOrgConfig,
+    /// Per-principal gate.
     pub principal: LimitsPrincipalConfig,
     /// Per-organization overrides, keyed by organization name.
     pub organizations: std::collections::BTreeMap<String, LimitsOrgOverride>,
@@ -1602,6 +1857,13 @@ pub struct LimitsConfig {
 
 impl LimitsConfig {
     /// Reject zero rates and bounds that would make the limiter unusable.
+    ///
+    /// # Errors
+    ///
+    /// Returns the offending key and its value when `max_entries` is below
+    /// 100, when `global.in_flight` is zero, when a source, org or principal
+    /// rate or bound is zero, or when an override names an invalid
+    /// organization or sets a zero value.
     pub fn validate(&self) -> Result<(), (String, String)> {
         if self.max_entries < 100 {
             return Err(("limits.max_entries".into(), self.max_entries.to_string()));
@@ -1673,6 +1935,11 @@ impl QuotasConfig {
     }
 
     /// Reject organization names that violate the naming rules.
+    ///
+    /// # Errors
+    ///
+    /// Returns the offending key and the name when a `quotas.organizations`
+    /// entry does not satisfy [`valid_org_name`].
     pub fn validate(&self) -> Result<(), (String, String)> {
         for name in self.organizations.keys() {
             if !valid_org_name(name) {
@@ -1688,10 +1955,17 @@ impl QuotasConfig {
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
 pub struct OrgQuotas {
+    /// Maximum nodes; unset is unlimited.
     pub max_nodes: Option<u64>,
+    /// Maximum cookbook versions, counting artifact versions against the same
+    /// ceiling; unset is unlimited.
     pub max_cookbook_versions: Option<u64>,
+    /// Maximum custom environments; `_default` is exempt and unset is
+    /// unlimited.
     pub max_environments: Option<u64>,
+    /// Maximum roles; unset is unlimited.
     pub max_roles: Option<u64>,
+    /// Maximum policy revisions; unset is unlimited.
     pub max_policy_revisions: Option<u64>,
 }
 
@@ -1710,10 +1984,12 @@ impl Default for LimitsConfig {
     }
 }
 
+/// Process-wide concurrency gate.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
 pub struct LimitsGlobalConfig {
-    /// Concurrent requests admitted per process.
+    /// Concurrent requests admitted per process. Defaults to `32` and must be
+    /// greater than zero.
     pub in_flight: usize,
 }
 
@@ -1723,15 +1999,18 @@ impl Default for LimitsGlobalConfig {
     }
 }
 
+/// Per-client-address rate limiting, applied before authentication.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
 pub struct LimitsRateConfig {
+    /// Sustained requests per second per client address. Defaults to `500`.
     pub rate_per_second: u32,
+    /// Short burst allowance per client address. Defaults to `1000`.
     pub burst: u32,
 }
 
 impl LimitsRateConfig {
-    fn validate(&self) -> Result<(), (&'static str, String)> {
+    fn validate(self) -> Result<(), (&'static str, String)> {
         if self.rate_per_second == 0 {
             return Err(("rate_per_second", self.rate_per_second.to_string()));
         }
@@ -1751,11 +2030,16 @@ impl Default for LimitsRateConfig {
     }
 }
 
+/// Per-organization rate limiting across all of the organization's principals.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
 pub struct LimitsOrgConfig {
+    /// Sustained requests per second. Defaults to `200` and must be greater
+    /// than zero.
     pub rate_per_second: u32,
+    /// Short burst allowance. Defaults to `400`.
     pub burst: u32,
+    /// Concurrent requests per organization. Defaults to `16`.
     pub in_flight: usize,
 }
 
@@ -1784,11 +2068,15 @@ impl Default for LimitsOrgConfig {
     }
 }
 
+/// Per-principal rate limiting, deliberately tighter than the org bucket.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
 pub struct LimitsPrincipalConfig {
+    /// Sustained requests per second per principal. Defaults to `20`.
     pub rate_per_second: u32,
+    /// Short burst allowance. Defaults to `40`.
     pub burst: u32,
+    /// Concurrent requests per principal. Defaults to `4`.
     pub in_flight: usize,
 }
 
@@ -1817,14 +2105,20 @@ impl Default for LimitsPrincipalConfig {
     }
 }
 
+/// Per-organization override of the org limits. Only the keys that are set
+/// replace the global `limits.org` values.
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Default)]
 #[serde(default)]
 pub struct LimitsOrgOverride {
+    /// Sustained requests per second; unset keeps `limits.org.rate_per_second`.
     pub rate_per_second: Option<u32>,
+    /// Burst allowance; unset keeps `limits.org.burst`.
     pub burst: Option<u32>,
+    /// Concurrent requests; unset keeps `limits.org.in_flight`.
     pub in_flight: Option<usize>,
 }
 
+/// Values advertised by `GET /license`; nothing is enforced against them.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
 pub struct LicenseConfig {
@@ -1853,7 +2147,11 @@ impl Default for LicenseConfig {
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
 pub struct StatsConfig {
+    /// Username enforced by the Basic auth check. A non-empty value enables
+    /// the check; unset leaves `/_stats` public.
     pub username: Option<String>,
+    /// Password enforced by the Basic auth check. Unset is treated as the
+    /// empty password, so a username alone never opens the endpoint.
     pub password: Option<String>,
 }
 
@@ -1866,6 +2164,8 @@ pub struct StatsConfig {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
 pub struct OtelConfig {
+    /// Turns metric export on. Off by default; enabling it is the first
+    /// outbound connection the server makes.
     pub enabled: bool,
     /// Base collector URL, for example `http://127.0.0.1:4318`.
     pub endpoint: Option<String>,
@@ -1917,6 +2217,14 @@ impl OtelConfig {
     /// The failing key is returned alongside the message because one block can
     /// fail on several keys; [`Config::validate`] maps it onto
     /// [`ConfigError::InvalidValue`].
+    ///
+    /// # Errors
+    ///
+    /// Returns the offending key and message when the export is enabled
+    /// without an endpoint, the endpoint is not an `http`/`https` URL, an
+    /// interval or timeout is zero, `protocol` is not `http/protobuf`, a
+    /// header is not `Name: value`, the CA path or the TLS-skip switch is used
+    /// with an `http` endpoint, or the CA file does not exist.
     pub fn validate(&self) -> Result<(), (&'static str, String)> {
         let endpoint = self
             .endpoint
@@ -1993,6 +2301,11 @@ impl OtelConfig {
     ///
     /// Every entry must contain a colon and a non-empty name; the value may be
     /// empty. Later entries win when a collector receives duplicates.
+    ///
+    /// # Errors
+    ///
+    /// Returns a message naming the offending entry when it has no colon or
+    /// the part before the colon is empty.
     pub fn headers_parsed(&self) -> Result<Vec<(String, String)>, String> {
         self.headers
             .iter()
@@ -2014,12 +2327,24 @@ impl OtelConfig {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
 pub struct McpConfig {
+    /// Mounts `POST /organizations/<org>/mcp`. Off by default.
     pub enabled: bool,
+    /// Caps the `limit` of every list tool that accepts one. Defaults to
+    /// `100`; clamped to 1-1000 by [`Self::clamp_bounds`].
     pub max_results: usize,
+    /// Maximum serialized result size in bytes. Defaults to 1 MiB; clamped to
+    /// 1 KiB-16 MiB. A larger result is an error, never a truncated one.
     pub max_result_bytes: usize,
+    /// Maximum decoded cookbook upload size in bytes. Defaults to 10 MiB;
+    /// clamped to 1 byte-250 MiB.
     pub max_upload_bytes: usize,
+    /// Hostnames accepted in the `Host` header. Empty derives them from
+    /// `server.public_url`.
     pub allowed_hosts: Vec<String>,
+    /// Origins accepted in the `Origin` header. Empty disables the check.
     pub allowed_origins: Vec<String>,
+    /// Per-organization credentials and permissions, keyed by organization
+    /// name. An organization without an entry answers `404`.
     pub organizations: std::collections::HashMap<String, McpOrgConfig>,
 }
 
@@ -2079,8 +2404,13 @@ impl Default for McpConfig {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
 pub struct McpOrgConfig {
+    /// Inline bearer token. Wins over the `mcp.<org>.token` secret and
+    /// requires a restart to change.
     pub token: Option<String>,
+    /// User the token acts as. Unset uses `auth.superuser_name`.
     pub principal: Option<String>,
+    /// Registers the eight write tools. `false` hides and rejects them; the
+    /// principal's ACLs still apply when this is on.
     #[serde(default = "default_true")]
     pub writes: bool,
 }
@@ -2121,18 +2451,29 @@ impl StatsConfig {
 /// `local` stores run reports in this server, and `both` does both.
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "lowercase")]
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "the data-collector target set is closed by the configuration schema; exhaustive matching in the workspace catches a new target"
+)]
 pub enum DataCollectorStore {
+    /// Send payloads to the external collector only; the historic behavior and
+    /// the default.
     #[default]
     Forward,
+    /// Keep run reports on this server only.
     Local,
+    /// Keep them locally and forward them.
     Both,
 }
 
 impl DataCollectorStore {
+    /// True when run reports are persisted on this server (`local` or `both`).
     pub fn stores_locally(self) -> bool {
         matches!(self, Self::Local | Self::Both)
     }
 
+    /// True when the mode permits forwarding (`forward` or `both`), whether or
+    /// not a `root_url` is configured.
     pub fn forwards(self) -> bool {
         matches!(self, Self::Forward | Self::Both)
     }
@@ -2258,6 +2599,13 @@ impl ComplianceProxyConfig {
     /// Validate the upstream URL and token header. Called by
     /// [`Config::validate`] so a bad value fails at startup, not on the first
     /// proxied request.
+    ///
+    /// # Errors
+    ///
+    /// Returns a message when the URL does not parse, is not `http`/`https`,
+    /// or has no host, and when `token_header` is not a valid header name or
+    /// is a framing, routing, or hop-by-hop header (see
+    /// `FORBIDDEN_TOKEN_HEADERS`).
     pub fn validate(&self) -> Result<(), String> {
         if let Some(url) = self
             .url
@@ -2350,6 +2698,8 @@ impl Default for ComplianceProxyConfig {
 #[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
 pub struct RequiredRecipeConfig {
+    /// Enables `GET /organizations/:org/required_recipe`. The TOML alias is
+    /// `enable`.
     #[serde(alias = "enable")]
     pub enabled: bool,
     /// Path to the recipe file served by `GET /organizations/:org/required_recipe`.
@@ -2362,8 +2712,12 @@ pub struct RequiredRecipeConfig {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(default)]
 pub struct TelemetryConfig {
+    /// Reserved toggle for the Chef compatibility stub. Enabling it does not
+    /// start an outbound sender.
     pub enabled: bool,
+    /// Reserved reporting destination for a future opt-in exporter.
     pub reporting_url: Option<String>,
+    /// Reserved exporter interval in seconds. Defaults to `86400`.
     pub interval_seconds: u64,
 }
 
@@ -2377,23 +2731,36 @@ impl Default for TelemetryConfig {
     }
 }
 
+/// Everything that can go wrong while locating, parsing, or validating a
+/// configuration.
 #[derive(Debug, Error)]
+#[non_exhaustive]
 pub enum ConfigError {
+    /// The selected configuration file could not be read.
     #[error("failed to read config file {path}: {source}")]
     Read {
+        /// Path that was attempted.
         path: String,
+        /// Underlying I/O failure.
         #[source]
         source: std::io::Error,
     },
+    /// The file is not valid TOML for the configuration schema.
     #[error("failed to parse config: {0}")]
     Parse(#[from] toml::de::Error),
+    /// A value was rejected by validation or by an `MW_*` override.
     #[error("invalid value for {key}: {value}")]
-    InvalidValue { key: String, value: String },
+    InvalidValue {
+        /// Dotted configuration key or environment variable name.
+        key: String,
+        /// Rejected value or the reason it was rejected.
+        value: String,
+    },
 }
 
 /// Replace a present secret with a fixed marker, keeping `None` as `None`.
-fn masked(secret: &Option<String>) -> Option<String> {
-    secret.as_ref().map(|_| "***".to_string())
+fn masked(secret: Option<&str>) -> Option<String> {
+    secret.map(|_| "***".to_string())
 }
 
 /// Hide the userinfo password and secret-bearing query parameters of a URL.

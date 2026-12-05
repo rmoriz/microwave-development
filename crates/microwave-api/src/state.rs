@@ -1,3 +1,5 @@
+//! Shared application state, the authenticated principal and API version
+//! negotiation.
 use crate::health::HealthCache;
 use crate::search::{build_search_backend, SearchBackend, SearchError, TimedSearch};
 use microwave_config::{Config, MailSecurity};
@@ -10,13 +12,20 @@ use std::time::Duration;
 
 /// Errors that can occur while building application state.
 #[derive(Debug, thiserror::Error)]
+#[non_exhaustive]
 pub enum StateError {
+    /// The configured search backend could not be built.
     #[error(transparent)]
     Search(#[from] SearchError),
+    /// The configured mailer could not be built.
     #[error(transparent)]
     Mail(#[from] microwave_mail::MailError),
 }
 
+/// Everything a handler needs, cloned per request.
+///
+/// All heavy members are behind [`Arc`], so cloning the state never copies a
+/// store, a client or a search index.
 #[derive(Clone)]
 pub struct AppState {
     /// Backend-neutral metadata store. API handlers must only use this handle.
@@ -25,7 +34,9 @@ pub struct AppState {
     /// `None` when the server runs against PostgreSQL.
     #[doc(hidden)]
     pub sqlite: Option<Arc<SqliteStore>>,
+    /// Live server configuration.
     pub config: Arc<Config>,
+    /// Object store behind `/bookshelf`.
     pub object_store: Arc<dyn ObjectStore + Send + Sync>,
     /// HMAC key for local `/bookshelf` tokens. Shared with the reloader, which
     /// stores the rotated key after a reload swaps in the matching local store.
@@ -33,6 +44,7 @@ pub struct AppState {
     /// Quota section of the live configuration. Shared with the reloader, so an
     /// entry added by a reload applies to the next organization creation.
     pub quotas: Arc<arc_swap::ArcSwap<microwave_config::QuotasConfig>>,
+    /// Configured search backend, wrapped in the timing decorator.
     pub search: Arc<dyn SearchBackend>,
     /// Process-local request metrics served by `GET /_stats`.
     pub metrics: Arc<Metrics>,
@@ -55,13 +67,29 @@ pub struct AppState {
     pub limits: Arc<crate::limits::Limiter>,
     /// Outbound mail surface for notifications and password resets.
     pub mailer: Arc<dyn microwave_mail::Mailer>,
-    /// Public PEM of the dedicated WebUI key when `auth.webui_key` is enabled.
+    /// Public PEM of the dedicated `WebUI` key when `auth.webui_key` is enabled.
     pub webui_key: Option<String>,
+}
+
+impl std::fmt::Debug for AppState {
+    /// Print the identifying backend names and never the secret material.
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("AppState")
+            .field("search", &self.search.name())
+            .field("webui_key", &self.webui_key.as_ref().map(|_| "<set>"))
+            .finish_non_exhaustive()
+    }
 }
 
 impl AppState {
     /// Build application state for any metadata backend and select the
     /// configured search backend.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StateError`] when the search backend or the mailer cannot be
+    /// built from `config`.
     pub fn new(
         store: Arc<dyn MetadataStore>,
         config: Arc<Config>,
@@ -74,6 +102,11 @@ impl AppState {
     ///
     /// The server creates the registry before the OTLP provider, so the
     /// provider's recorder and the `/_stats` view share one catalogue.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StateError`] when the search backend, the mailer or one of the
+    /// shared HTTP clients cannot be built from `config`.
     pub fn with_metrics(
         store: Arc<dyn MetadataStore>,
         config: Arc<Config>,
@@ -84,15 +117,19 @@ impl AppState {
             config.object_store.secret.clone().unwrap_or_default(),
         ));
         let mailer = microwave_mail::build_mailer(&config.mail)?;
-        let search = build_search_backend(&config.search, store.clone())?;
-        let search: Arc<dyn SearchBackend> = Arc::new(TimedSearch::new(search, metrics.clone()));
+        let search = build_search_backend(&config.search, Arc::clone(&store))?;
+        let search: Arc<dyn SearchBackend> =
+            Arc::new(TimedSearch::new(search, Arc::clone(&metrics)));
         let http_client = build_http_client(&config)?;
         let compliance_client = build_compliance_client(&config)?;
         let keygen = build_keygen_cache(&config);
         let actions =
-            crate::actions::ActionDispatcher::new(&config, http_client.clone(), store.clone());
+            crate::actions::ActionDispatcher::new(&config, http_client.clone(), Arc::clone(&store));
         let depsolver = build_depsolver_semaphore(&config);
-        let limits = Arc::new(crate::limits::Limiter::new(&config.limits, metrics.clone()));
+        let limits = Arc::new(crate::limits::Limiter::new(
+            &config.limits,
+            Arc::clone(&metrics),
+        ));
         if config.mail.is_enabled() {
             if let Some(url) = config.server.public_url.as_deref() {
                 if url.trim().starts_with("http://") {
@@ -132,17 +169,18 @@ impl AppState {
     /// SQLite remains the default backend and this constructor keeps the
     /// concrete handle available through [`AppState::sqlite`] for tests and
     /// migration-only helpers.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StateError`] under the same conditions as
+    /// [`AppState::with_metrics`].
     pub fn from_sqlite(
         store: Arc<SqliteStore>,
         config: Arc<Config>,
         object_store: Arc<dyn ObjectStore + Send + Sync>,
     ) -> Result<Self, StateError> {
-        let mut state = Self::with_metrics(
-            store.clone(),
-            config,
-            object_store,
-            Arc::new(Metrics::new()),
-        )?;
+        let sqlite = Arc::clone(&store);
+        let mut state = Self::with_metrics(sqlite, config, object_store, Arc::new(Metrics::new()))?;
         state.sqlite = Some(store);
         Ok(state)
     }
@@ -181,12 +219,14 @@ impl AppState {
     /// This is doc-hidden test support: it allows tests to inject a recording or
     /// stub mailer without changing the configuration.
     #[doc(hidden)]
+    #[must_use]
     pub fn with_mailer(mut self, mailer: Arc<dyn microwave_mail::Mailer>) -> Self {
         self.mailer = mailer;
         self
     }
 
-    /// Load the dedicated WebUI public key used for web impersonation.
+    /// Load the dedicated `WebUI` public key used for web impersonation.
+    #[must_use]
     pub fn with_webui_key(mut self, public_key_pem: String) -> Self {
         self.webui_key = Some(public_key_pem);
         self
@@ -197,11 +237,16 @@ impl AppState {
     /// A cached keypair is returned immediately. On a cache miss, generation
     /// runs on Tokio's blocking pool so the async runtime is never stalled by
     /// RSA key generation.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CryptoError`] when the blocking generation task is cancelled or
+    /// fails to produce a keypair.
     pub async fn generate_keypair(&self) -> Result<(String, String), CryptoError> {
         if let Some(pair) = self.keygen.try_take() {
             return Ok(pair);
         }
-        let cache = self.keygen.clone();
+        let cache = Arc::clone(&self.keygen);
         tokio::task::spawn_blocking(move || cache.take())
             .await
             .map_err(|_| CryptoError::InvalidKey("key generation task failed".into()))?
@@ -213,7 +258,7 @@ impl AppState {
     /// integration tests can simulate an overloaded solver.
     #[doc(hidden)]
     pub fn try_acquire_depsolver(&self) -> Option<tokio::sync::OwnedSemaphorePermit> {
-        self.depsolver.clone().try_acquire_owned().ok()
+        Arc::clone(&self.depsolver).try_acquire_owned().ok()
     }
 }
 
@@ -264,12 +309,16 @@ fn build_compliance_client(config: &Config) -> Result<reqwest::Client, SearchErr
     })
 }
 
+/// The Chef Server API version negotiated for the current request.
 #[derive(Debug, Clone, Copy)]
 pub struct ApiVersion(pub u8);
 
-#[derive(Clone)]
+/// The authenticated principal of the current request.
+#[derive(Debug, Clone)]
 pub struct AuthContext {
+    /// The user or client that signed the request.
     pub principal: Principal,
+    /// The organization the request is scoped to, when it is org-scoped.
     pub org: Option<Org>,
     /// Name of the actor key that verified the request signature, when known.
     pub key_name: Option<String>,
@@ -280,10 +329,10 @@ pub struct AuthContext {
 impl microwave_oauth::ProvidesOAuthState for AppState {
     fn oauth_state(&self) -> microwave_oauth::OAuthState {
         microwave_oauth::OAuthState {
-            store: self.store.clone(),
-            config: self.config.clone(),
-            keygen: self.keygen.clone(),
-            mailer: self.mailer.clone(),
+            store: Arc::clone(&self.store),
+            config: Arc::clone(&self.config),
+            keygen: Arc::clone(&self.keygen),
+            mailer: Arc::clone(&self.mailer),
         }
     }
 }
@@ -371,7 +420,7 @@ mod tests {
         let recording = Arc::new(RecordingMailer::new());
         let state = AppState::from_sqlite(store, config, object_store)
             .unwrap()
-            .with_mailer(recording.clone());
+            .with_mailer(recording);
 
         assert!(state.mailer.is_enabled());
         assert!(state.oauth_state().mailer.is_enabled());

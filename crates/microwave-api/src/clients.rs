@@ -1,3 +1,4 @@
+//! Organization clients and the principal lookup route.
 use crate::chef_json::ChefJson;
 use crate::helpers::{
     base_url, is_superuser, location_headers, organization, parse_public_key, require_permission,
@@ -7,9 +8,10 @@ use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::routing::get;
 use axum::{Extension, Json, Router};
-use microwave_store::{ActorType, Client, Org, Principal, StoreError};
+use microwave_store::{ActorType, Admin, Client, Org, Principal, StoreError, Validator};
 use serde_json::{json, Map, Value};
 
+/// Build the router for the organization client and principal endpoints.
 pub fn routes() -> Router<AppState> {
     Router::new()
         .route(
@@ -75,7 +77,12 @@ async fn create_client(
         ));
     }
 
-    authorize_create(&state, &auth, org, validator).await?;
+    let creator = if validator {
+        Creator::Validator
+    } else {
+        Creator::Ordinary
+    };
+    authorize_create(&state, &auth, org, creator).await?;
 
     // A validator performs the create with system privilege upstream: the new
     // client itself, not the validator, is added to its ACL. Normal creators
@@ -105,8 +112,8 @@ async fn create_client(
         .create_client_provisioned(
             &org.id,
             &name,
-            validator,
-            admin,
+            Validator::from(validator),
+            Admin::from(admin),
             creator,
             key_material
                 .as_ref()
@@ -165,8 +172,39 @@ async fn get_client(
     authorize_client(&state, &auth, &client, microwave_store::Permission::Read).await?;
     let base = base_url(&headers, &state);
     Ok(Json(
-        client_json(&state, org, &client, &base, api_version.0 == 0).await?,
+        client_json(
+            &state,
+            org,
+            &client,
+            &base,
+            PublicKey::for_api_version(api_version.0),
+        )
+        .await?,
     ))
+}
+
+/// A normal client may manage itself, but may not promote itself to validator
+/// or admin.
+async fn authorize_self_update(
+    state: &AppState,
+    auth: &AuthContext,
+    org: &Org,
+    client: &Client,
+    validator: Option<bool>,
+    admin: Option<bool>,
+) -> Result<(), ApiError> {
+    if auth.principal.actor_type != ActorType::Client || auth.principal.name != client.name {
+        return Ok(());
+    }
+    if validator == Some(true) && !client.validator {
+        return Err(ApiError::forbidden());
+    }
+    // An existing admin re-sending `true` stays valid, so a read-modify-write
+    // of its own document keeps working.
+    if admin == Some(true) && !client_is_admin(state, org, client).await? {
+        return Err(ApiError::forbidden());
+    }
+    Ok(())
 }
 
 async fn update_client(
@@ -198,26 +236,7 @@ async fn update_client(
         }
     }
 
-    // A normal client may manage itself, but must not be able to promote
-    // itself to a validator.
-    if validator == Some(true)
-        && !client.validator
-        && auth.principal.actor_type == ActorType::Client
-        && auth.principal.name == client.name
-    {
-        return Err(ApiError::forbidden());
-    }
-
-    // A normal client may manage itself, but must not be able to promote
-    // itself to admin. An existing admin re-sending `true` stays valid, so a
-    // read-modify-write of its own document keeps working.
-    if admin == Some(true)
-        && auth.principal.actor_type == ActorType::Client
-        && auth.principal.name == client.name
-        && !client_is_admin(&state, org, &client).await?
-    {
-        return Err(ApiError::forbidden());
-    }
+    authorize_self_update(&state, &auth, org, &client, validator, admin).await?;
 
     let private_key_flag = match body.get("private_key") {
         None => false,
@@ -245,6 +264,7 @@ async fn update_client(
         client
     };
     if let Some(admin) = admin {
+        let admin = if admin { Admins::Joined } else { Admins::Left };
         set_admin_membership(&state, org, &client, admin).await?;
     }
 
@@ -275,7 +295,14 @@ async fn update_client(
     crate::search::index::index_client(&state, org, &client).await;
 
     let base = base_url(&headers, &state);
-    let mut response = client_json(&state, org, &client, &base, api_version.0 == 0).await?;
+    let mut response = client_json(
+        &state,
+        org,
+        &client,
+        &base,
+        PublicKey::for_api_version(api_version.0),
+    )
+    .await?;
     response["private_key"] = match private_key {
         Some(private_key) => json!(private_key),
         None => json!(false),
@@ -305,7 +332,14 @@ async fn delete_client(
     let client = find_client(&state, org, &client_name).await?;
     authorize_client(&state, &auth, &client, microwave_store::Permission::Delete).await?;
     let base = base_url(&headers, &state);
-    let response = client_json(&state, org, &client, &base, api_version.0 == 0).await?;
+    let response = client_json(
+        &state,
+        org,
+        &client,
+        &base,
+        PublicKey::for_api_version(api_version.0),
+    )
+    .await?;
     state
         .store
         .delete_client(&org.id, &client_name)
@@ -352,17 +386,26 @@ async fn get_principal(
     }
 }
 
+/// Who performs a client create.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Creator {
+    /// A validator creates with system privilege upstream.
+    Validator,
+    /// An ordinary client or user is creating.
+    Ordinary,
+}
+
 async fn authorize_create(
     state: &AppState,
     auth: &AuthContext,
     org: &Org,
-    creating_validator: bool,
+    creating: Creator,
 ) -> Result<(), ApiError> {
     if is_superuser(auth) {
         return Ok(());
     }
     if auth.principal.actor_type == ActorType::Client {
-        if creating_validator {
+        if creating == Creator::Validator {
             return Err(ApiError::forbidden());
         }
         if is_validator_requestor(state, auth, org).await? {
@@ -533,11 +576,20 @@ async fn client_is_admin(state: &AppState, org: &Org, client: &Client) -> Result
 }
 
 /// Adds or removes the client from the org's `admins` group to match `admin`.
+/// Whether the client is being added to or removed from the `admins` group.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Admins {
+    /// The client becomes an admin.
+    Joined,
+    /// The client stops being an admin.
+    Left,
+}
+
 async fn set_admin_membership(
     state: &AppState,
     org: &Org,
     client: &Client,
-    admin: bool,
+    admin: Admins,
 ) -> Result<(), ApiError> {
     let Some(group) = state
         .store
@@ -552,10 +604,10 @@ async fn set_admin_membership(
         .list_group_members(&org.id, &group.authz_id)
         .await
         .map_err(ApiError::from)?;
-    if members.clients.iter().any(|name| name == &client.name) == admin {
+    if (members.clients.iter().any(|name| name == &client.name)) == (admin == Admins::Joined) {
         return Ok(());
     }
-    if admin {
+    if admin == Admins::Joined {
         state
             .store
             .add_group_member(&group.authz_id, &client.authz_id)
@@ -570,12 +622,32 @@ async fn set_admin_membership(
     }
 }
 
+/// Whether the rendered client document carries the `public_key` member.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PublicKey {
+    /// Include `public_key`, as API v0 does.
+    Included,
+    /// Omit `public_key`, as API v1 and later do.
+    Omitted,
+}
+
+impl PublicKey {
+    /// Both Chef API v0 endpoints include `public_key`; v1 and later omit it.
+    fn for_api_version(version: u8) -> Self {
+        if version == 0 {
+            Self::Included
+        } else {
+            Self::Omitted
+        }
+    }
+}
+
 async fn client_json(
     state: &AppState,
     org: &Org,
     client: &Client,
     _base: &str,
-    include_public_key: bool,
+    public_key: PublicKey,
 ) -> Result<Value, ApiError> {
     let mut value = json!({
         "name": client.name,
@@ -585,7 +657,7 @@ async fn client_json(
         "json_class": "Chef::ApiClient",
         "chef_type": "client",
     });
-    if include_public_key {
+    if public_key == PublicKey::Included {
         let keys = state
             .store
             .find_actor_keys(&client.id, ActorType::Client)

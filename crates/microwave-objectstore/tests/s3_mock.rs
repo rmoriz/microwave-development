@@ -9,6 +9,7 @@ use axum::Router;
 use microwave_objectstore::{ObjectStore, ObjectStoreError, S3Config, S3ObjectStore};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
+use std::fmt::Write as _;
 use std::sync::{Arc, Mutex};
 
 const HELLO: &[u8] = b"hello";
@@ -47,7 +48,10 @@ impl MockState {
     }
 
     fn requests(&self) -> Vec<Captured> {
-        self.requests.lock().unwrap().clone()
+        self.requests
+            .lock()
+            .expect("request log mutex poisoned")
+            .clone()
     }
 
     fn last_request(&self) -> Captured {
@@ -62,15 +66,19 @@ async fn handler(State(state): State<MockState>, request: Request) -> Response {
     let headers = header_pairs(request.headers());
     let body = axum::body::to_bytes(request.into_body(), usize::MAX)
         .await
-        .unwrap()
+        .expect("mock S3 reads the request body")
         .to_vec();
 
-    state.requests.lock().unwrap().push(Captured {
-        method: method.clone(),
-        path: path.clone(),
-        query: query.clone(),
-        headers,
-    });
+    state
+        .requests
+        .lock()
+        .expect("request log mutex poisoned")
+        .push(Captured {
+            method: method.clone(),
+            path: path.clone(),
+            query: query.clone(),
+            headers,
+        });
 
     if method == "GET"
         && path == "/chef"
@@ -78,7 +86,10 @@ async fn handler(State(state): State<MockState>, request: Request) -> Response {
     {
         let prefix =
             query_parameter(query.as_deref().unwrap_or_default(), "prefix").unwrap_or_default();
-        let objects = state.objects.lock().unwrap();
+        let objects = state
+            .objects
+            .lock()
+            .expect("mock object map mutex poisoned");
         let mut contents = String::new();
         let mut count = 0;
         for (key, data) in objects.iter() {
@@ -87,11 +98,13 @@ async fn handler(State(state): State<MockState>, request: Request) -> Response {
                 continue;
             }
             count += 1;
-            contents.push_str(&format!(
+            write!(
+                &mut contents,
                 "<Contents><Key>{}</Key><Size>{}</Size><ETag>&quot;etag-{object_key}&quot;</ETag></Contents>",
                 escape_xml(object_key),
                 data.len()
-            ));
+            )
+            .expect("writing the listing XML to a String cannot fail");
         }
         drop(objects);
         let xml = format!(
@@ -103,22 +116,43 @@ async fn handler(State(state): State<MockState>, request: Request) -> Response {
 
     match method.as_str() {
         "PUT" => {
-            state.objects.lock().unwrap().insert(path, body);
+            state
+                .objects
+                .lock()
+                .expect("mock object map mutex poisoned")
+                .insert(path, body);
             StatusCode::OK.into_response()
         }
-        "GET" => match state.objects.lock().unwrap().get(&path).cloned() {
+        "GET" => match state
+            .objects
+            .lock()
+            .expect("mock object map mutex poisoned")
+            .get(&path)
+            .cloned()
+        {
             Some(data) => (StatusCode::OK, data).into_response(),
             None => StatusCode::NOT_FOUND.into_response(),
         },
         "HEAD" => {
-            if state.objects.lock().unwrap().contains_key(&path) {
+            if state
+                .objects
+                .lock()
+                .expect("mock object map mutex poisoned")
+                .contains_key(&path)
+            {
                 StatusCode::OK.into_response()
             } else {
                 StatusCode::NOT_FOUND.into_response()
             }
         }
         "DELETE" => {
-            if state.objects.lock().unwrap().remove(&path).is_some() {
+            if state
+                .objects
+                .lock()
+                .expect("mock object map mutex poisoned")
+                .remove(&path)
+                .is_some()
+            {
                 StatusCode::NO_CONTENT.into_response()
             } else {
                 StatusCode::NOT_FOUND.into_response()
@@ -175,12 +209,14 @@ fn escape_xml(value: &str) -> String {
 }
 
 async fn start_mock() -> (String, MockState) {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("mock S3 listener binds");
+    let address = listener.local_addr().expect("mock S3 listener address");
     let state = MockState::new();
     let app = Router::new().fallback(handler).with_state(state.clone());
     tokio::spawn(async move {
-        axum::serve(listener, app).await.unwrap();
+        axum::serve(listener, app).await.expect("mock S3 serves");
     });
     (format!("http://{address}"), state)
 }
@@ -194,12 +230,14 @@ fn store(endpoint: &str) -> Arc<S3ObjectStore> {
             "AKIAEXAMPLE",
             "SECRETEXAMPLE",
         ))
-        .unwrap(),
+        .expect("mock S3 store config is valid"),
     )
 }
 
 async fn run_blocking<T: Send + 'static>(operation: impl FnOnce() -> T + Send + 'static) -> T {
-    tokio::task::spawn_blocking(operation).await.unwrap()
+    tokio::task::spawn_blocking(operation)
+        .await
+        .expect("blocking store call does not panic")
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -207,7 +245,7 @@ async fn put_get_head_delete_round_trip_through_mock() {
     let (endpoint, mock) = start_mock().await;
     let store = store(&endpoint);
 
-    let put_store = store.clone();
+    let put_store = Arc::clone(&store);
     run_blocking(move || put_store.put("acme", HELLO_CHECKSUM, HELLO))
         .await
         .unwrap();
@@ -233,7 +271,7 @@ async fn put_get_head_delete_round_trip_through_mock() {
         .unwrap()
         .starts_with("AWS4-HMAC-SHA256 Credential=AKIAEXAMPLE/"));
 
-    let get_store = store.clone();
+    let get_store = Arc::clone(&store);
     let data = run_blocking(move || get_store.get("acme", HELLO_CHECKSUM))
         .await
         .unwrap();
@@ -245,11 +283,11 @@ async fn put_get_head_delete_round_trip_through_mock() {
         format!("/chef/organization-acme/checksum-{HELLO_CHECKSUM}")
     );
 
-    let head_store = store.clone();
+    let head_store = Arc::clone(&store);
     assert!(run_blocking(move || head_store.exists("acme", HELLO_CHECKSUM)).await);
     assert_eq!(mock.last_request().method, "HEAD");
 
-    let delete_store = store.clone();
+    let delete_store = Arc::clone(&store);
     assert!(
         run_blocking(move || delete_store.delete("acme", HELLO_CHECKSUM))
             .await
@@ -257,9 +295,9 @@ async fn put_get_head_delete_round_trip_through_mock() {
     );
     assert_eq!(mock.last_request().method, "DELETE");
 
-    let head_store = store.clone();
+    let head_store = Arc::clone(&store);
     assert!(!run_blocking(move || head_store.exists("acme", HELLO_CHECKSUM)).await);
-    let get_store = store.clone();
+    let get_store = Arc::clone(&store);
     assert!(matches!(
         run_blocking(move || get_store.get("acme", HELLO_CHECKSUM)).await,
         Err(ObjectStoreError::NotFound)
@@ -325,24 +363,27 @@ async fn list_uses_signed_list_objects_v2_and_returns_entries() {
     let (endpoint, mock) = start_mock().await;
     let store = store(&endpoint);
 
-    let put_store = store.clone();
+    let put_store = Arc::clone(&store);
     run_blocking(move || put_store.put("acme", HELLO_CHECKSUM, HELLO))
         .await
         .unwrap();
     let world_checksum = "7d793037a0760186574b0282f2f435e7";
-    let put_store = store.clone();
+    let put_store = Arc::clone(&store);
     run_blocking(move || put_store.put("acme", world_checksum, b"world"))
         .await
         .unwrap();
 
-    let list_store = store.clone();
+    let list_store = Arc::clone(&store);
     let entries = run_blocking(move || list_store.list("acme")).await.unwrap();
     assert_eq!(entries.len(), 2);
     let hello = entries
         .iter()
         .find(|entry| entry.key.ends_with(HELLO_CHECKSUM))
         .expect("hello entry");
-    assert_eq!(hello.size, HELLO.len() as u64);
+    assert_eq!(
+        hello.size,
+        u64::try_from(HELLO.len()).expect("blob length fits in u64")
+    );
     assert!(hello.etag.as_deref().unwrap().contains("etag-"));
     assert!(entries
         .iter()

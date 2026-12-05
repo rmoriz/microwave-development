@@ -1,3 +1,6 @@
+//! OpenTelemetry request metrics: route templates, organization labels,
+//! unmatched paths, and the post-run converge status.
+
 mod support;
 
 use axum::body::Body;
@@ -7,9 +10,14 @@ use tower::ServiceExt;
 
 async fn get(app: &axum::Router, path: &str) -> axum::response::Response {
     app.clone()
-        .oneshot(Request::builder().uri(path).body(Body::empty()).unwrap())
+        .oneshot(
+            Request::builder()
+                .uri(path)
+                .body(Body::empty())
+                .expect("the request builder accepts the URI"),
+        )
         .await
-        .unwrap()
+        .expect("the router handles the request")
 }
 
 /// A Chef client marker, so the landing page does not answer instead of the API.
@@ -20,10 +28,10 @@ async fn get_as_client(app: &axum::Router, path: &str) -> axum::response::Respon
                 .uri(path)
                 .header("x-chef-version", "15.0.0")
                 .body(Body::empty())
-                .unwrap(),
+                .expect("the request builder accepts the URI"),
         )
         .await
-        .unwrap()
+        .expect("the router handles the request")
 }
 
 #[tokio::test]
@@ -102,10 +110,10 @@ async fn post_run_converge(app: &axum::Router, org: &str, status: &str) {
                 .header("x-data-collector-token", "t")
                 .header("x-data-collector-auth", "version=1.0")
                 .body(Body::from(body.to_string()))
-                .unwrap(),
+                .expect("the request builder accepts the body"),
         )
         .await
-        .unwrap();
+        .expect("the router handles the data collector request");
     assert!(
         response.status().is_success(),
         "data collector rejected the run: {}",
@@ -138,11 +146,17 @@ async fn converge_runs_record_their_status() {
 /// A throwaway upstream that acknowledges any forwarded payload, so a
 /// forward-only run finishes quickly and answers 2xx.
 async fn stub_collector() -> String {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("the stub collector binds an ephemeral port");
+    let address = listener
+        .local_addr()
+        .expect("the bound stub listener reports its address");
     let app = axum::Router::new().fallback(|| async { "{}" });
     tokio::spawn(async move {
-        axum::serve(listener, app).await.unwrap();
+        axum::serve(listener, app)
+            .await
+            .expect("the stub collector serves until the test ends");
     });
     format!("http://{address}/data-collector/v0/")
 }

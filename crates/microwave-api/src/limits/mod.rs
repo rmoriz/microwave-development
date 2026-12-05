@@ -22,14 +22,23 @@ use tokio::time::timeout;
 
 /// The limit that rejected a request.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "the rate-limit scopes are a closed set; each must resolve to one bucket key"
+)]
 pub enum Scope {
+    /// The whole process: one in-flight semaphore for every request.
     Global,
+    /// One client address, from the trusted-proxy chain.
     Source,
+    /// One organization.
     Org,
+    /// One principal inside an organization.
     Principal,
 }
 
 impl Scope {
+    /// The stable label used in metrics and log lines.
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Global => "global",
@@ -43,7 +52,9 @@ impl Scope {
 /// A rejected acquisition.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Rejection {
+    /// Which limit rejected the request.
     pub scope: Scope,
+    /// Whole seconds until the caller may retry, always at least 1.
     pub retry_after: u64,
 }
 
@@ -79,7 +90,7 @@ impl std::fmt::Debug for LimitPermit {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("LimitPermit")
             .field("scope", &self.scope)
-            .finish()
+            .finish_non_exhaustive()
     }
 }
 
@@ -98,7 +109,17 @@ pub struct Limiter {
     source_rate: RateSpec,
 }
 
+impl std::fmt::Debug for Limiter {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Limiter")
+            .field("enabled", &self.enabled)
+            .field("queue_timeout", &self.queue_timeout)
+            .finish_non_exhaustive()
+    }
+}
+
 impl Limiter {
+    /// Build the limiter from configuration.
     pub fn new(config: &LimitsConfig, metrics: Arc<Metrics>) -> Self {
         Self {
             enabled: config.enabled,
@@ -112,22 +133,28 @@ impl Limiter {
             principal_defaults: config.principal,
             organizations: config.organizations.clone(),
             source_rate: RateSpec {
-                rate_per_second: config.source.rate_per_second as f64,
-                burst: config.source.burst as f64,
+                rate_per_second: f64::from(config.source.rate_per_second),
+                burst: f64::from(config.source.burst),
             },
         }
     }
 
+    /// Whether any limit is enforced at all.
     pub fn enabled(&self) -> bool {
         self.enabled
     }
 
     /// Take one global in-flight slot, waiting up to the queue timeout.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`Rejection`] with the global scope when the semaphore is
+    /// closed or the queue timeout elapses.
     pub async fn global(&self) -> Result<LimitPermit, Rejection> {
         if !self.enabled {
             return Ok(LimitPermit::empty());
         }
-        let permit = match self.global.clone().try_acquire_owned() {
+        let permit = match Arc::clone(&self.global).try_acquire_owned() {
             Ok(permit) => permit,
             Err(TryAcquireError::Closed) => {
                 return Err(Rejection {
@@ -136,10 +163,12 @@ impl Limiter {
                 })
             }
             Err(TryAcquireError::NoPermits) => {
-                self.wait(self.global.clone()).await?.ok_or(Rejection {
-                    scope: Scope::Global,
-                    retry_after: 1,
-                })?
+                self.wait(Arc::clone(&self.global))
+                    .await?
+                    .ok_or(Rejection {
+                        scope: Scope::Global,
+                        retry_after: 1,
+                    })?
             }
         };
         Ok(self.held(None, Scope::Global, permit))
@@ -147,30 +176,45 @@ impl Limiter {
 
     /// Take one token for a source address. The source bucket has no separate
     /// in-flight cap, so its semaphore is effectively unlimited.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`Rejection`] with the source scope when the bucket is empty
+    /// and the caller may not wait.
     pub async fn source(&self, address: IpAddr) -> Result<LimitPermit, Rejection> {
         if !self.enabled {
             return Ok(LimitPermit::empty());
         }
-        let slot = self
-            .take(self.source.acquire(
-                IpKey::from(address),
-                self.source_rate,
-                Semaphore::MAX_PERMITS,
-                std::time::Instant::now(),
-            ))
-            .map_err(|retry_after| Rejection {
-                scope: Scope::Source,
-                retry_after,
-            })?;
+        let slot = Self::take(self.source.acquire(
+            &IpKey::from(address),
+            self.source_rate,
+            Semaphore::MAX_PERMITS,
+            std::time::Instant::now(),
+        ))
+        .map_err(|retry_after| Rejection {
+            scope: Scope::Source,
+            retry_after,
+        })?;
         self.enter(slot, Scope::Source).await
     }
 
+    /// Take one token for an organization, using its name for any override.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`Rejection`] with the organization scope when the bucket is
+    /// empty and the caller may not wait.
     pub async fn org(&self, org: &Org) -> Result<LimitPermit, Rejection> {
         self.org_by_key(&org.id, Some(&org.name)).await
     }
 
     /// Org limit addressed by its internal key. `name` resolves an optional
     /// per-org override; it is `None` when the caller has no name at hand.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`Rejection`] with the organization scope when the bucket is
+    /// empty and the caller may not wait.
     pub async fn org_by_key(
         &self,
         key: &str,
@@ -180,18 +224,25 @@ impl Limiter {
             return Ok(LimitPermit::empty());
         }
         let (spec, in_flight) = self.org_quota(name);
-        let slot = self
-            .take(
-                self.org
-                    .acquire(key.to_string(), spec, in_flight, std::time::Instant::now()),
-            )
-            .map_err(|retry_after| Rejection {
-                scope: Scope::Org,
-                retry_after,
-            })?;
+        let slot = Self::take(self.org.acquire(
+            &key.to_string(),
+            spec,
+            in_flight,
+            std::time::Instant::now(),
+        ))
+        .map_err(|retry_after| Rejection {
+            scope: Scope::Org,
+            retry_after,
+        })?;
         self.enter(slot, Scope::Org).await
     }
 
+    /// Take one token for a principal inside an organization.
+    ///
+    /// # Errors
+    ///
+    /// Returns a [`Rejection`] with the principal scope when the bucket is
+    /// empty and the caller may not wait.
     pub async fn principal(
         &self,
         org: &Org,
@@ -201,20 +252,19 @@ impl Limiter {
             return Ok(LimitPermit::empty());
         }
         let spec = RateSpec {
-            rate_per_second: self.principal_defaults.rate_per_second as f64,
-            burst: self.principal_defaults.burst as f64,
+            rate_per_second: f64::from(self.principal_defaults.rate_per_second),
+            burst: f64::from(self.principal_defaults.burst),
         };
-        let slot = self
-            .take(self.principal.acquire(
-                (org.id.clone(), principal.actor_id.clone()),
-                spec,
-                self.principal_defaults.in_flight,
-                std::time::Instant::now(),
-            ))
-            .map_err(|retry_after| Rejection {
-                scope: Scope::Principal,
-                retry_after,
-            })?;
+        let slot = Self::take(self.principal.acquire(
+            &(org.id.clone(), principal.actor_id.clone()),
+            spec,
+            self.principal_defaults.in_flight,
+            std::time::Instant::now(),
+        ))
+        .map_err(|retry_after| Rejection {
+            scope: Scope::Principal,
+            retry_after,
+        })?;
         self.enter(slot, Scope::Principal).await
     }
 
@@ -235,14 +285,14 @@ impl Limiter {
         }
         (
             RateSpec {
-                rate_per_second: rate_per_second as f64,
-                burst: burst as f64,
+                rate_per_second: f64::from(rate_per_second),
+                burst: f64::from(burst),
             },
             in_flight,
         )
     }
 
-    fn take(&self, result: Result<(Slot, Arc<Semaphore>), BucketRejection>) -> Result<Slot, u64> {
+    fn take(result: Result<(Slot, Arc<Semaphore>), BucketRejection>) -> Result<Slot, u64> {
         match result {
             Ok((slot, _)) => Ok(slot),
             Err(rejection) => Err(rejection.retry_after),
@@ -252,14 +302,11 @@ impl Limiter {
     /// Wait for in-flight capacity of a bucket. A timed-out wait drops the
     /// slot, releasing the bucket for eviction.
     async fn enter(&self, slot: Slot, scope: Scope) -> Result<LimitPermit, Rejection> {
-        let permit = match self.wait(slot.in_flight()).await? {
-            Some(permit) => permit,
-            None => {
-                return Err(Rejection {
-                    scope,
-                    retry_after: 1,
-                })
-            }
+        let Some(permit) = self.wait(slot.in_flight()).await? else {
+            return Err(Rejection {
+                scope,
+                retry_after: 1,
+            });
         };
         Ok(self.held(Some(slot), scope, permit))
     }
@@ -269,7 +316,7 @@ impl Limiter {
         &self,
         semaphore: Arc<Semaphore>,
     ) -> Result<Option<OwnedSemaphorePermit>, Rejection> {
-        match semaphore.clone().try_acquire_owned() {
+        match Arc::clone(&semaphore).try_acquire_owned() {
             Ok(permit) => Ok(Some(permit)),
             Err(TryAcquireError::Closed) => Ok(None),
             Err(TryAcquireError::NoPermits) if self.queue_timeout.is_zero() => Ok(None),
@@ -287,7 +334,7 @@ impl Limiter {
         LimitPermit {
             _permit: Some(permit),
             _slot: slot,
-            metrics: Some(self.metrics.clone()),
+            metrics: Some(Arc::clone(&self.metrics)),
             scope,
         }
     }

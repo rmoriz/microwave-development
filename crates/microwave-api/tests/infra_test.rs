@@ -1,3 +1,6 @@
+//! CRUD coverage for the organization-scoped infrastructure routes:
+//! environments, roles and data bags.
+
 mod support;
 
 use axum::http::StatusCode;
@@ -15,8 +18,12 @@ async fn create_org(app: &axum::Router) {
             "pivotal",
         ))
         .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::CREATED);
+        .expect("the router handles the organization create request");
+    assert_eq!(
+        response.status(),
+        StatusCode::CREATED,
+        "creating the test organization must succeed"
+    );
 }
 
 async fn request(
@@ -35,7 +42,7 @@ async fn request(
             "pivotal",
         ))
         .await
-        .unwrap();
+        .expect("the router handles the signed request");
     let status = response.status();
     let value = support::response_json(response).await;
     (status, value)

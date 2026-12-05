@@ -1,3 +1,4 @@
+//! Canonical request strings and `X-Ops-Sign` header parsing, checked through the public API.
 use microwave_crypto::{
     canonical_path, canonical_request, content_hash, parse_sign_header, CanonicalRequest,
     CryptoError, SignVersion,

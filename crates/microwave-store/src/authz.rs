@@ -2,17 +2,27 @@ use crate::sqlite::{SqliteStore, StoreError};
 use rusqlite::{params, OptionalExtension, Transaction, TransactionBehavior};
 use uuid::Uuid;
 
+/// An organization-scoped container: the authz object whose ACL new members of
+/// that object type inherit at creation (`clients`, `groups`, `nodes`, …).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Container {
+    /// Generated primary key.
     pub id: String,
+    /// Authz entity that holds the container's ACL.
     pub authz_id: String,
+    /// Container name, unique inside the organization.
     pub name: String,
 }
 
+/// An organization-scoped group: a named set of actors and child groups that
+/// can hold ACL grants.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Group {
+    /// Generated primary key.
     pub id: String,
+    /// Authz entity that holds the group's memberships and grants.
     pub authz_id: String,
+    /// Group name, unique inside the organization.
     pub name: String,
 }
 
@@ -24,8 +34,11 @@ pub struct Group {
 /// route reads or edits their ACL today.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GlobalContainer {
+    /// Generated primary key.
     pub id: String,
+    /// Authz entity that holds the container's ACL.
     pub authz_id: String,
+    /// Container name, unique among global containers.
     pub name: String,
 }
 
@@ -33,8 +46,12 @@ pub struct GlobalContainer {
 /// API exposes.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct GroupMembers {
+    /// Usernames of the member users, sorted.
     pub users: Vec<String>,
+    /// Names of the member clients of this organization, sorted.
     pub clients: Vec<String>,
+    /// Member group names, sorted and scoped as `name`, `org::name` or
+    /// `::name`.
     pub groups: Vec<String>,
 }
 
@@ -44,23 +61,41 @@ pub type Acl = Vec<(Permission, Vec<String>, Vec<String>)>;
 /// One permission's ACE with actor names split by actor type.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct AclEntry {
+    /// Permission this entry grants.
     pub permission: Permission,
+    /// Usernames granted the permission, sorted.
     pub users: Vec<String>,
+    /// Client names granted the permission, sorted.
     pub clients: Vec<String>,
+    /// Group names granted the permission, sorted and scoped as `name`,
+    /// `org::name` or `::name`.
     pub groups: Vec<String>,
 }
 
 /// The five Chef permissions.
+///
+/// The string form is the one the Chef API and the database use (`create`,
+/// `read`, `update`, `delete`, `grant`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "the ACL verb set is closed by the Chef authorization model; each verb maps to one SQL predicate"
+)]
 pub enum Permission {
+    /// Create new objects of the guarded type.
     Create,
+    /// Read the guarded object.
     Read,
+    /// Modify the guarded object.
     Update,
+    /// Delete the guarded object.
     Delete,
+    /// Change the guarded object's ACL.
     Grant,
 }
 
 impl Permission {
+    /// Every permission, in the order Chef Server evaluates and renders them.
     pub const ALL: [Permission; 5] = [
         Permission::Create,
         Permission::Read,
@@ -69,6 +104,7 @@ impl Permission {
         Permission::Grant,
     ];
 
+    /// Parse the wire form, or `None` when `value` is not a permission name.
     pub fn parse(value: &str) -> Option<Self> {
         match value {
             "create" => Some(Self::Create),
@@ -80,6 +116,7 @@ impl Permission {
         }
     }
 
+    /// The wire form that [`Self::parse`] accepts.
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Create => "create",
@@ -92,22 +129,46 @@ impl Permission {
 }
 
 impl SqliteStore {
+    /// Create a bare authz entity of type `actor` and return its authz id.
+    ///
+    /// # Errors
+    /// Returns [`StoreError::Sqlite`] when the insert fails.
     pub fn create_actor(&self) -> Result<String, StoreError> {
         self.create_authz_entity("actor")
     }
 
+    /// Create a bare authz entity of type `object` and return its authz id.
+    ///
+    /// # Errors
+    /// Returns [`StoreError::Sqlite`] when the insert fails.
     pub fn create_object(&self) -> Result<String, StoreError> {
         self.create_authz_entity("object")
     }
 
+    /// Create a bare authz entity of type `group` and return its authz id.
+    ///
+    /// The name is not stored here; the caller owns the matching `groups` row.
+    ///
+    /// # Errors
+    /// Returns [`StoreError::Sqlite`] when the insert fails.
     pub fn create_group(&self, _name: &str) -> Result<String, StoreError> {
         self.create_authz_entity("group")
     }
 
+    /// Create a bare authz entity of type `container` and return its authz id.
+    ///
+    /// # Errors
+    /// Returns [`StoreError::Sqlite`] when the insert fails.
     pub fn create_container(&self) -> Result<String, StoreError> {
         self.create_authz_entity("container")
     }
 
+    /// Create an organization container without an inherited ACL.
+    ///
+    /// # Errors
+    /// Returns [`StoreError::Conflict`] when the container name is already used
+    /// in that organization and [`StoreError::Sqlite`] when the transaction
+    /// fails.
     pub fn create_container_for_org(
         &self,
         org_id: &str,
@@ -140,6 +201,11 @@ impl SqliteStore {
         })
     }
 
+    /// Create an organization group without an inherited ACL.
+    ///
+    /// # Errors
+    /// Returns [`StoreError::Conflict`] when the group name is already used in
+    /// that organization and [`StoreError::Sqlite`] when the transaction fails.
     pub fn create_group_for_org(&self, org_id: &str, name: &str) -> Result<Group, StoreError> {
         let id = Uuid::new_v4().simple().to_string();
         let authz_id = Uuid::new_v4().simple().to_string();
@@ -170,6 +236,11 @@ impl SqliteStore {
 
     /// Create a group that inherits the org's `groups` container ACL and then
     /// grants the creating actor all permissions on it.
+    ///
+    /// # Errors
+    /// Returns [`StoreError::NotFound`] when the organization has no `groups`
+    /// container, [`StoreError::Conflict`] when the group name is taken, and
+    /// [`StoreError::Sqlite`] when the transaction fails.
     pub fn create_group_for_org_with_acl(
         &self,
         org_id: &str,
@@ -239,6 +310,14 @@ impl SqliteStore {
     /// Upstream uses these for `server-admins` and the per-organization
     /// `<org>_read_access_group`; ACL responses render them with a `::`
     /// prefix.
+    ///
+    /// A new group grants itself every permission, and a concurrent creator that
+    /// wins the unique name is returned instead of an error.
+    ///
+    /// # Errors
+    /// Returns [`StoreError::Conflict`] only when the winning row disappears
+    /// before it can be read back, and [`StoreError::Sqlite`] when a query or
+    /// the commit fails.
     pub fn ensure_global_group(&self, name: &str) -> Result<Group, StoreError> {
         if let Some(group) = self.find_global_group(name)? {
             return Ok(group);
@@ -290,6 +369,11 @@ impl SqliteStore {
     /// and grants `server-admins` create/read/update/delete on `users` only.
     /// The grant is seeded here, on creation, so every caller (bootstrap,
     /// organization creation, the first user) ends up with the same graph.
+    ///
+    /// # Errors
+    /// Returns [`StoreError::Conflict`] only when the winning row disappears
+    /// before it can be read back, and [`StoreError::Sqlite`] when a query or
+    /// the commit fails.
     pub fn ensure_global_container(&self, name: &str) -> Result<GlobalContainer, StoreError> {
         if let Some(container) = self.find_global_container(name)? {
             return Ok(container);
@@ -430,7 +514,7 @@ struct LegacyAclTarget {
 /// Returns whether the target gained an ACE. A target whose container has none
 /// stays ACL-less, so it is not counted and is retried on the next start.
 fn backfill_acl_target(
-    transaction: &Transaction,
+    transaction: &Transaction<'_>,
     candidate: &LegacyAclTarget,
     now: &str,
 ) -> Result<bool, StoreError> {
@@ -488,48 +572,7 @@ fn backfill_acl_target(
     // therefore gets full management rights for the organization's admins,
     // which is what creation grants besides the creator.
     if candidate.entity_type == "container" {
-        if let Some(org_id) = candidate.org_id.as_deref() {
-            let admins: Option<String> = transaction
-                .query_row(
-                    "SELECT authz_id FROM groups WHERE org_id = ?1 AND name = 'admins'",
-                    [org_id],
-                    |row| row.get(0),
-                )
-                .optional()?;
-            if let Some(admins) = admins {
-                // The groups row may outlive its entity in imported data; the
-                // ACE trigger requires a group entity, so recreate it first.
-                let existing_type: Option<String> = transaction
-                    .query_row(
-                        "SELECT entity_type FROM authz_entities WHERE authz_id = ?1",
-                        [&admins],
-                        |row| row.get(0),
-                    )
-                    .optional()?;
-                let usable = match existing_type.as_deref() {
-                    Some(kind) => kind == "group",
-                    None => {
-                        transaction.execute(
-                            "INSERT INTO authz_entities
-                             (authz_id, entity_type, org_id, created_at)
-                             VALUES (?1, 'group', ?2, ?3)",
-                            params![&admins, org_id, now],
-                        )?;
-                        true
-                    }
-                };
-                if usable {
-                    for permission in crate::Permission::ALL {
-                        wrote |= transaction.execute(
-                            "INSERT OR IGNORE INTO authz_acl_group
-                             (target_authz_id, permission, group_authz_id)
-                             VALUES (?1, ?2, ?3)",
-                            params![&candidate.authz_id, permission.as_str(), &admins],
-                        )? > 0;
-                    }
-                }
-            }
-        }
+        wrote |= repair_container_admins(transaction, candidate, now)?;
         return Ok(wrote);
     }
 
@@ -572,6 +615,64 @@ fn backfill_acl_target(
                 )? > 0;
             }
         }
+    }
+    Ok(wrote)
+}
+
+/// Grant an organization's `admins` group full management of a legacy
+/// container, recreating the group's authz entity when imported data lost it.
+///
+/// Returns whether any ACE was written; a container without a usable `admins`
+/// group stays untouched and is retried on the next start.
+fn repair_container_admins(
+    transaction: &Transaction<'_>,
+    candidate: &LegacyAclTarget,
+    now: &str,
+) -> Result<bool, StoreError> {
+    let Some(org_id) = candidate.org_id.as_deref() else {
+        return Ok(false);
+    };
+    let admins: Option<String> = transaction
+        .query_row(
+            "SELECT authz_id FROM groups WHERE org_id = ?1 AND name = 'admins'",
+            [org_id],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let Some(admins) = admins else {
+        return Ok(false);
+    };
+    // The groups row may outlive its entity in imported data; the ACE trigger
+    // requires a group entity, so recreate it first.
+    let existing_type: Option<String> = transaction
+        .query_row(
+            "SELECT entity_type FROM authz_entities WHERE authz_id = ?1",
+            [&admins],
+            |row| row.get(0),
+        )
+        .optional()?;
+    let usable = if let Some(kind) = existing_type.as_deref() {
+        kind == "group"
+    } else {
+        transaction.execute(
+            "INSERT INTO authz_entities
+             (authz_id, entity_type, org_id, created_at)
+             VALUES (?1, 'group', ?2, ?3)",
+            params![&admins, org_id, now],
+        )?;
+        true
+    };
+    if !usable {
+        return Ok(false);
+    }
+    let mut wrote = false;
+    for permission in crate::Permission::ALL {
+        wrote |= transaction.execute(
+            "INSERT OR IGNORE INTO authz_acl_group
+             (target_authz_id, permission, group_authz_id)
+             VALUES (?1, ?2, ?3)",
+            params![&candidate.authz_id, permission.as_str(), &admins],
+        )? > 0;
     }
     Ok(wrote)
 }
@@ -623,7 +724,11 @@ fn is_transient(error: &StoreError) -> bool {
 
 impl SqliteStore {
     /// Count authorization entities that no identity or object table
-    /// references. See [`ORPHAN_AUTHZ_ENTITY_PREDICATE`] for the definition.
+    /// references. See the private `ORPHAN_AUTHZ_ENTITY_PREDICATE` constant for
+    /// the definition.
+    ///
+    /// # Errors
+    /// Returns [`StoreError::Sqlite`] when the query fails.
     pub fn count_orphan_authz_entities(&self) -> Result<u64, StoreError> {
         let connection = self.connection();
         let count: i64 = connection.query_row(
@@ -631,7 +736,7 @@ impl SqliteStore {
             [],
             |row| row.get(0),
         )?;
-        Ok(count as u64)
+        u64::try_from(count).map_err(|_| StoreError::Invalid("negative authz entity count".into()))
     }
 
     /// Repair records written before object ACLs were inherited at creation.
@@ -640,6 +745,11 @@ impl SqliteStore {
     /// actor and group ACEs and, for users, global groups and non-validator
     /// clients, every permission on itself. Returns the number of targets that
     /// gained an ACE.
+    ///
+    /// # Errors
+    /// Returns [`StoreError::Invalid`] naming the first record that cannot be
+    /// repaired and [`StoreError::Sqlite`] when a query fails. Batches before
+    /// the failing one stay repaired; the pass is idempotent and safe to retry.
     pub fn backfill_inherited_acls(&self) -> Result<u64, StoreError> {
         let mut connection = self.connection();
         let candidates: Vec<LegacyAclTarget> = {
@@ -707,6 +817,10 @@ impl SqliteStore {
     /// The relation deletes are explicit so cleanup stays correct even when a
     /// connection was opened with `PRAGMA foreign_keys = OFF`; the schema's
     /// cascades normally do the same work.
+    ///
+    /// # Errors
+    /// Returns [`StoreError::Sqlite`] when the transaction fails; nothing is
+    /// removed in that case.
     pub fn delete_orphan_authz_entities(&self) -> Result<u64, StoreError> {
         let orphans =
             format!("SELECT authz_id FROM authz_entities WHERE {ORPHAN_AUTHZ_ENTITY_PREDICATE}");
@@ -731,7 +845,8 @@ impl SqliteStore {
             [],
         )?;
         transaction.commit()?;
-        Ok(removed as u64)
+        u64::try_from(removed)
+            .map_err(|_| StoreError::Invalid("deleted row count does not fit in u64".into()))
     }
 }
 
@@ -771,6 +886,10 @@ fn delete_global_group_in_transaction(
 }
 
 impl SqliteStore {
+    /// Look a global group up by name, or `None` when it does not exist.
+    ///
+    /// # Errors
+    /// Returns [`StoreError::Sqlite`] when the query fails.
     pub fn find_global_group(&self, name: &str) -> Result<Option<Group>, StoreError> {
         let connection = self.connection();
         Ok(connection
@@ -788,6 +907,10 @@ impl SqliteStore {
             .optional()?)
     }
 
+    /// List every global group ordered by name.
+    ///
+    /// # Errors
+    /// Returns [`StoreError::Sqlite`] when the query fails.
     pub fn list_global_groups(&self) -> Result<Vec<Group>, StoreError> {
         let connection = self.connection();
         let mut statement =
@@ -804,6 +927,10 @@ impl SqliteStore {
         Ok(groups)
     }
 
+    /// Look a global container up by name, or `None` when it does not exist.
+    ///
+    /// # Errors
+    /// Returns [`StoreError::Sqlite`] when the query fails.
     pub fn find_global_container(&self, name: &str) -> Result<Option<GlobalContainer>, StoreError> {
         let connection = self.connection();
         Ok(connection
@@ -821,6 +948,10 @@ impl SqliteStore {
             .optional()?)
     }
 
+    /// List every global container ordered by name.
+    ///
+    /// # Errors
+    /// Returns [`StoreError::Sqlite`] when the query fails.
     pub fn list_global_containers(&self) -> Result<Vec<GlobalContainer>, StoreError> {
         let connection = self.connection();
         let mut statement =
@@ -842,6 +973,9 @@ impl SqliteStore {
     /// Used to keep the bootstrap superuser account unmanageable by the
     /// `server-admins` group, the way upstream creates it outside the object
     /// path and therefore without inherited ACEs. Missing rows are a no-op.
+    ///
+    /// # Errors
+    /// Returns [`StoreError::Sqlite`] when the delete fails.
     pub fn revoke_group_acl(
         &self,
         target_authz_id: &str,
@@ -861,6 +995,9 @@ impl SqliteStore {
     /// The explicit ACL/membership deletes keep this reliable even when a
     /// caller opens SQLite without `foreign_keys = ON`; the store itself
     /// normally enables cascades.
+    ///
+    /// # Errors
+    /// Returns [`StoreError::Sqlite`] when the transaction fails.
     pub fn delete_global_group(&self, name: &str) -> Result<(), StoreError> {
         let mut connection = self.connection();
         let transaction = connection.transaction()?;
@@ -872,6 +1009,10 @@ impl SqliteStore {
     /// Resolve an ACL group name in the syntax used by Chef Server:
     /// `name` (the target organization), `org::name` (another organization) or
     /// `::name` (a global group).
+    ///
+    /// # Errors
+    /// Returns [`StoreError::Sqlite`] when a lookup fails; an unknown name is
+    /// reported as `None`, not as an error.
     pub fn find_scoped_group(
         &self,
         org_id: Option<&str>,
@@ -893,6 +1034,10 @@ impl SqliteStore {
         }
     }
 
+    /// Grant every permission on a target to one actor.
+    ///
+    /// # Errors
+    /// Returns [`StoreError::Sqlite`] when the transaction fails.
     pub fn grant_actor_all(
         &self,
         target_authz_id: &str,
@@ -905,6 +1050,10 @@ impl SqliteStore {
         Ok(())
     }
 
+    /// List an organization's groups ordered by name.
+    ///
+    /// # Errors
+    /// Returns [`StoreError::Sqlite`] when the query fails.
     pub fn list_groups(&self, org_id: &str) -> Result<Vec<Group>, StoreError> {
         let connection = self.connection();
         let mut statement = connection
@@ -923,6 +1072,12 @@ impl SqliteStore {
         Ok(groups)
     }
 
+    /// Rename a group, keeping its authz id, memberships and grants.
+    ///
+    /// # Errors
+    /// Returns [`StoreError::NotFound`] when the group does not exist,
+    /// [`StoreError::Conflict`] when the new name is taken, and
+    /// [`StoreError::Sqlite`] when the write or the read-back fails.
     pub fn rename_group(
         &self,
         org_id: &str,
@@ -947,6 +1102,11 @@ impl SqliteStore {
             .ok_or_else(|| StoreError::NotFound(format!("group {new_name}")))
     }
 
+    /// Delete a group's authz entity, which drops its memberships and grants.
+    ///
+    /// # Errors
+    /// Returns [`StoreError::NotFound`] when the group does not exist and
+    /// [`StoreError::Sqlite`] when the delete fails.
     pub fn delete_group(&self, org_id: &str, name: &str) -> Result<(), StoreError> {
         let group = self
             .find_group(org_id, name)?
@@ -959,6 +1119,11 @@ impl SqliteStore {
         Ok(())
     }
 
+    /// List a group's direct members in the three buckets the upstream API
+    /// exposes: usernames, client names and scoped group names.
+    ///
+    /// # Errors
+    /// Returns [`StoreError::Sqlite`] when a query fails.
     pub fn list_group_members(
         &self,
         org_id: &str,
@@ -1023,6 +1188,12 @@ impl SqliteStore {
     /// Replace the members in each provided bucket. Buckets passed as `None`
     /// keep their existing membership, matching the upstream PATCH-like PUT
     /// semantics.
+    ///
+    /// # Errors
+    /// Returns [`StoreError::Invalid`] when a name does not resolve in the
+    /// organization, when a group would contain itself or when the change would
+    /// create a cycle, and [`StoreError::Sqlite`] when the write fails. Nothing
+    /// is changed in that case.
     pub fn replace_group_members(
         &self,
         org_id: &str,
@@ -1138,6 +1309,11 @@ impl SqliteStore {
 
     /// Create a container and grant the creator every permission on it.
     /// Containers do not inherit their parent container's ACL upstream.
+    ///
+    /// # Errors
+    /// Returns [`StoreError::Conflict`] when the container name is already used
+    /// in that organization and [`StoreError::Sqlite`] when the transaction
+    /// fails.
     pub fn create_container_for_org_with_acl(
         &self,
         org_id: &str,
@@ -1179,6 +1355,10 @@ impl SqliteStore {
         })
     }
 
+    /// List an organization's containers ordered by name.
+    ///
+    /// # Errors
+    /// Returns [`StoreError::Sqlite`] when the query fails.
     pub fn list_containers(&self, org_id: &str) -> Result<Vec<Container>, StoreError> {
         let connection = self.connection();
         let mut statement = connection
@@ -1197,6 +1377,11 @@ impl SqliteStore {
         Ok(containers)
     }
 
+    /// Delete a container's authz entity, which drops its grants.
+    ///
+    /// # Errors
+    /// Returns [`StoreError::NotFound`] when the container does not exist and
+    /// [`StoreError::Sqlite`] when the delete fails.
     pub fn delete_container(&self, org_id: &str, name: &str) -> Result<(), StoreError> {
         let container = self
             .find_container(org_id, name)?
@@ -1209,6 +1394,10 @@ impl SqliteStore {
         Ok(())
     }
 
+    /// Look an organization container up by name, or `None` when it is absent.
+    ///
+    /// # Errors
+    /// Returns [`StoreError::Sqlite`] when the query fails.
     pub fn find_container(
         &self,
         org_id: &str,
@@ -1231,6 +1420,10 @@ impl SqliteStore {
             .optional()?)
     }
 
+    /// Look an organization group up by name, or `None` when it is absent.
+    ///
+    /// # Errors
+    /// Returns [`StoreError::Sqlite`] when the query fails.
     pub fn find_group(&self, org_id: &str, name: &str) -> Result<Option<Group>, StoreError> {
         use rusqlite::OptionalExtension;
         let connection = self.connection();
@@ -1249,6 +1442,12 @@ impl SqliteStore {
             .optional()?)
     }
 
+    /// Add a user to an organization and grant the org's read-access group
+    /// `read` on it. Adding an existing member is a no-op.
+    ///
+    /// # Errors
+    /// Returns [`StoreError::Sqlite`] when the transaction or the user lookup
+    /// fails.
     pub fn associate_user_org(&self, org_id: &str, user_id: &str) -> Result<(), StoreError> {
         let now = crate::identity::now();
         let mut connection = self.connection();
@@ -1269,6 +1468,11 @@ impl SqliteStore {
         Ok(())
     }
 
+    /// Delete an organization and every row that belongs to it.
+    ///
+    /// # Errors
+    /// Returns [`StoreError::Sqlite`] when the transaction fails; the delete is
+    /// atomic, so a failure leaves the organization intact.
     pub fn delete_org(&self, org_id: &str) -> Result<(), StoreError> {
         let mut connection = self.connection();
         let transaction = connection.transaction()?;
@@ -1320,6 +1524,11 @@ impl SqliteStore {
         Ok(authz_id)
     }
 
+    /// Add one actor to a group. Adding an existing member is a no-op.
+    ///
+    /// # Errors
+    /// Returns [`StoreError::Sqlite`] when the insert fails, for example when
+    /// either authz id does not exist.
     pub fn add_group_member(
         &self,
         group_authz_id: &str,
@@ -1334,6 +1543,10 @@ impl SqliteStore {
         Ok(())
     }
 
+    /// Remove one actor from a group. Removing a non-member is a no-op.
+    ///
+    /// # Errors
+    /// Returns [`StoreError::Sqlite`] when the delete fails.
     pub fn remove_group_member(
         &self,
         group_authz_id: &str,
@@ -1348,6 +1561,11 @@ impl SqliteStore {
         Ok(())
     }
 
+    /// Make `parent_group_authz_id` contain `child_group_authz_id`.
+    ///
+    /// # Errors
+    /// Returns [`StoreError::Invalid`] for a self-reference or a cycle and
+    /// [`StoreError::Sqlite`] when the transaction fails.
     pub fn add_group_child(
         &self,
         parent_group_authz_id: &str,
@@ -1369,6 +1587,13 @@ impl SqliteStore {
         Ok(())
     }
 
+    /// Reject the edge when the child already reaches the parent.
+    ///
+    /// Read-only: the check runs in a transaction that is rolled back.
+    ///
+    /// # Errors
+    /// Returns [`StoreError::Invalid`] for a self-reference or a cycle and
+    /// [`StoreError::Sqlite`] when the query fails.
     pub fn ensure_acyclic(
         &self,
         parent_group_authz_id: &str,
@@ -1381,6 +1606,12 @@ impl SqliteStore {
         Ok(())
     }
 
+    /// Grant one permission on a target to an actor, a group, or both.
+    /// Granting what is already granted is a no-op.
+    ///
+    /// # Errors
+    /// Returns [`StoreError::Sqlite`] when an insert fails, for example when a
+    /// referenced authz id does not exist.
     pub fn set_acl(
         &self,
         target_authz_id: &str,
@@ -1411,6 +1642,10 @@ impl SqliteStore {
     /// Read the full ACL of a target. Every permission is present, even when
     /// its ACE is empty. Actor names are ordered clients first, then users,
     /// matching the upstream API's non-granular representation.
+    ///
+    /// # Errors
+    /// Returns [`StoreError::NotFound`] when the target is unknown and
+    /// [`StoreError::Sqlite`] when a query fails.
     pub fn get_acl(&self, target_authz_id: &str) -> Result<Acl, StoreError> {
         Ok(self
             .get_acl_entries(target_authz_id)?
@@ -1428,6 +1663,10 @@ impl SqliteStore {
     /// Group names are scoped relative to the target's organization: local
     /// groups are unqualified, groups from other organizations are
     /// `org::name`, and global groups are `::name`.
+    ///
+    /// # Errors
+    /// Returns [`StoreError::NotFound`] when the target is unknown and
+    /// [`StoreError::Sqlite`] when a query fails.
     pub fn get_acl_entries(&self, target_authz_id: &str) -> Result<Vec<AclEntry>, StoreError> {
         let connection = self.connection();
         let exists: i64 = connection.query_row(
@@ -1511,6 +1750,11 @@ impl SqliteStore {
     /// Replace the ACE for a single permission. Actor and group names are
     /// resolved in the target's organization; unknown names are rejected
     /// without changing the existing ACE.
+    ///
+    /// # Errors
+    /// Returns [`StoreError::NotFound`] when the target is unknown,
+    /// [`StoreError::Invalid`] when a name does not resolve or is ambiguous, and
+    /// [`StoreError::Sqlite`] when the transaction fails.
     pub fn set_acl_for_permission(
         &self,
         target_authz_id: &str,
@@ -1546,6 +1790,12 @@ impl SqliteStore {
     /// Replace one permission's ACE from explicit `users`/`clients` lists.
     /// Unlike the legacy actor form this never treats a shared name as
     /// ambiguous, because the caller has named each actor's type.
+    ///
+    /// # Errors
+    /// Returns [`StoreError::NotFound`] when the target is unknown,
+    /// [`StoreError::Invalid`] when a user or client does not resolve or when a
+    /// client is named for a target without an organization, and
+    /// [`StoreError::Sqlite`] when the transaction fails.
     pub fn set_acl_for_permission_split(
         &self,
         target_authz_id: &str,
@@ -1583,6 +1833,11 @@ impl SqliteStore {
         Ok(())
     }
 
+    /// True when the actor holds `permission` on the target, either directly or
+    /// through a group it belongs to at any depth.
+    ///
+    /// # Errors
+    /// Returns [`StoreError::Sqlite`] when the query fails.
     pub fn check_permission(
         &self,
         actor_authz_id: &str,
@@ -1620,6 +1875,9 @@ impl SqliteStore {
     }
 
     /// The subset of `target_authz_ids` the actor may access with `permission`.
+    ///
+    /// # Errors
+    /// Returns [`StoreError::Sqlite`] when a query fails.
     pub fn check_permissions(
         &self,
         actor_authz_id: &str,
@@ -1674,7 +1932,11 @@ impl SqliteStore {
     ///
     /// Supported types mirror the `/_acl` route table: clients, groups,
     /// containers, data (data bags), nodes, roles, environments, cookbooks,
-    /// policies, policy_groups, and cookbook_artifacts.
+    /// policies, `policy_groups`, and `cookbook_artifacts`.
+    ///
+    /// # Errors
+    /// Returns [`StoreError::Sqlite`] when the query fails; an unknown object
+    /// type is reported as `None`, not as an error.
     pub fn find_acl_target(
         &self,
         org_id: &str,

@@ -1,3 +1,4 @@
+//! Client address resolution for the per-source rate bucket.
 use crate::middleware::proxy_matches;
 use axum::extract::connect_info::ConnectInfo;
 use axum::extract::Request;
@@ -15,7 +16,9 @@ impl From<IpAddr> for IpKey {
     fn from(address: IpAddr) -> Self {
         match address.to_canonical() {
             IpAddr::V4(address) => Self::V4(u32::from(address)),
-            IpAddr::V6(address) => Self::V6((u128::from(address) >> 64) as u64),
+            IpAddr::V6(address) => Self::V6(
+                u64::try_from(u128::from(address) >> 64).expect("the high half fits into a u64"),
+            ),
         }
     }
 }

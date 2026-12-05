@@ -1,3 +1,5 @@
+//! Schema creation, migration from older databases and the resulting columns.
+
 use microwave_store::{SqliteStore, UserPatch};
 
 #[test]
@@ -298,14 +300,14 @@ fn adds_the_environment_constraints_column_to_fresh_and_legacy_databases() {
 }
 
 fn environment_columns(path: &std::path::Path) -> Vec<String> {
-    let connection = rusqlite::Connection::open(path).unwrap();
+    let connection = rusqlite::Connection::open(path).expect("open the migrated database directly");
     let mut statement = connection
         .prepare("PRAGMA table_info(environments)")
-        .unwrap();
+        .expect("prepare the environments pragma");
     let columns = statement
         .query_map([], |row| row.get(1))
-        .unwrap()
+        .expect("query environments columns")
         .collect::<Result<Vec<String>, _>>()
-        .unwrap();
+        .expect("collect environments columns");
     columns
 }

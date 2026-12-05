@@ -9,9 +9,11 @@
 //! (`delete` returns exactly one row) deterministic even when other test
 //! binaries run concurrently against the same database.
 
-use microwave_store::{AuthzRepository, IdentityRepository, NewNode, ObjectRepository, Permission};
+use microwave_store::{
+    Admin, AuthzRepository, IdentityRepository, NewNode, ObjectRepository, Permission, Validator,
+};
 use microwave_store_postgres::PostgresStore;
-use sqlx::postgres::PgPoolOptions;
+use sqlx::postgres::{PgPool, PgPoolOptions};
 use sqlx::AssertSqlSafe;
 
 fn test_url() -> Option<String> {
@@ -20,55 +22,87 @@ fn test_url() -> Option<String> {
         .filter(|url| !url.trim().is_empty())
 }
 
-#[tokio::test]
-async fn cleanup_bifrost_removes_only_unreferenced_entities() {
-    let Some(url) = test_url() else {
-        eprintln!(
-            "SKIP: MICROWAVE_TEST_POSTGRES_URL is not set; start a disposable \
-             PostgreSQL with scripts/run-postgres-tests.sh"
+/// An isolated schema and the store whose pool searches only that schema.
+struct IsolatedSchema {
+    admin: PgPool,
+    schema: String,
+    store: PostgresStore,
+}
+
+impl IsolatedSchema {
+    /// Create a fresh schema and migrate the store into it.
+    async fn create(url: &str) -> Self {
+        let schema = format!(
+            "cleanup_{}",
+            &uuid::Uuid::new_v4().simple().to_string()[..12]
         );
-        return;
-    };
+        let admin = PgPoolOptions::new()
+            .max_connections(1)
+            .connect(url)
+            .await
+            .expect("connect to configured PostgreSQL");
+        sqlx::query(AssertSqlSafe(format!("CREATE SCHEMA \"{schema}\"")))
+            .execute(&admin)
+            .await
+            .expect("create isolated test schema");
 
-    let schema = format!(
-        "cleanup_{}",
-        &uuid::Uuid::new_v4().simple().to_string()[..12]
-    );
-    let admin = PgPoolOptions::new()
-        .max_connections(1)
-        .connect(&url)
-        .await
-        .expect("connect to configured PostgreSQL");
-    sqlx::query(AssertSqlSafe(format!("CREATE SCHEMA \"{schema}\"")))
-        .execute(&admin)
-        .await
-        .expect("create isolated test schema");
-
-    let store = {
-        let schema = schema.clone();
-        let pool = PgPoolOptions::new()
-            .max_connections(4)
-            .after_connect(move |connection, _metadata| {
-                let statement = format!("SET search_path TO \"{schema}\"");
-                Box::pin(async move {
-                    sqlx::query(AssertSqlSafe(statement))
-                        .execute(connection)
-                        .await?;
-                    Ok(())
+        let store = {
+            let schema = schema.clone();
+            let pool = PgPoolOptions::new()
+                .max_connections(4)
+                .after_connect(move |connection, _metadata| {
+                    let statement = format!("SET search_path TO \"{schema}\"");
+                    Box::pin(async move {
+                        sqlx::query(AssertSqlSafe(statement))
+                            .execute(connection)
+                            .await?;
+                        Ok(())
+                    })
                 })
-            })
-            .connect(&url)
-            .await
-            .expect("connect to isolated test schema");
-        let store = PostgresStore::from_pool(pool);
-        store
-            .migrate()
-            .await
-            .expect("apply schema in isolated test schema");
-        store
-    };
+                .connect(url)
+                .await
+                .expect("connect to isolated test schema");
+            let store = PostgresStore::from_pool(pool);
+            store
+                .migrate()
+                .await
+                .expect("apply schema in isolated test schema");
+            store
+        };
+        Self {
+            admin,
+            schema,
+            store,
+        }
+    }
 
-    let suffix = &uuid::Uuid::new_v4().simple().to_string()[..12];
+    /// Close the pools and drop the schema.
+    async fn drop(self) {
+        self.store.pool().close().await;
+        sqlx::query(AssertSqlSafe(format!(
+            "DROP SCHEMA \"{}\" CASCADE",
+            self.schema
+        )))
+        .execute(&self.admin)
+        .await
+        .expect("drop isolated test schema");
+        self.admin.close().await;
+    }
+}
+
+/// Entities seeded for the cleanup assertions.
+struct SeedEntities {
+    org_id: String,
+    org_name: String,
+    user: microwave_store::User,
+    client: microwave_store::Client,
+    group: microwave_store::Group,
+    node: microwave_store::StoredNode,
+    global_users: microwave_store::GlobalContainer,
+}
+
+/// Create the referenced rows plus one unreferenced actor.
+async fn seed_entities(store: &PostgresStore, suffix: &str) -> (SeedEntities, String) {
     let org = store
         .create_org(&format!("org-{suffix}"), "Cleanup Org")
         .await
@@ -80,12 +114,17 @@ async fn cleanup_bifrost_removes_only_unreferenced_entities() {
             "bcrypt",
             "$2b$12$hash",
             "salt",
-            false,
+            Admin::No,
         )
         .await
         .expect("create user");
     let client = store
-        .create_client(&org.id, &format!("client-{suffix}"), false, false)
+        .create_client(
+            &org.id,
+            &format!("client-{suffix}"),
+            Validator::No,
+            Admin::No,
+        )
         .await
         .expect("create client");
     let group = store
@@ -115,6 +154,34 @@ async fn cleanup_bifrost_removes_only_unreferenced_entities() {
         .await
         .expect("create node");
     let orphan_authz_id = store.create_actor().await.expect("create orphan actor");
+    (
+        SeedEntities {
+            org_id: org.id.clone(),
+            org_name: org.name,
+            user,
+            client,
+            group,
+            node,
+            global_users,
+        },
+        orphan_authz_id,
+    )
+}
+
+#[tokio::test]
+async fn cleanup_bifrost_removes_only_unreferenced_entities() {
+    let Some(url) = test_url() else {
+        eprintln!(
+            "SKIP: MICROWAVE_TEST_POSTGRES_URL is not set; start a disposable \
+             PostgreSQL with scripts/run-postgres-tests.sh"
+        );
+        return;
+    };
+
+    let isolated = IsolatedSchema::create(&url).await;
+    let store = &isolated.store;
+    let suffix = &uuid::Uuid::new_v4().simple().to_string()[..12];
+    let (seeded, orphan_authz_id) = seed_entities(store, suffix).await;
 
     assert_eq!(
         store.count_orphan_authz_entities().await.unwrap(),
@@ -122,10 +189,10 @@ async fn cleanup_bifrost_removes_only_unreferenced_entities() {
         "only the unreferenced actor is an orphan"
     );
     for authz_id in [
-        &user.authz_id,
-        &client.authz_id,
-        &group.authz_id,
-        &node.authz_id,
+        &seeded.user.authz_id,
+        &seeded.client.authz_id,
+        &seeded.group.authz_id,
+        &seeded.node.authz_id,
     ] {
         store
             .get_acl_entries(authz_id)
@@ -139,7 +206,7 @@ async fn cleanup_bifrost_removes_only_unreferenced_entities() {
         .set_acl(
             &orphan_authz_id,
             Permission::Read,
-            Some(&user.authz_id),
+            Some(&seeded.user.authz_id),
             None,
         )
         .await
@@ -165,44 +232,69 @@ async fn cleanup_bifrost_removes_only_unreferenced_entities() {
         "ACL rows pointing at an orphan must be removed"
     );
 
-    // Referenced entities and their rows are untouched.
-    assert!(store.find_org(&org.name).await.unwrap().is_some());
-    assert!(store.find_user(&user.username).await.unwrap().is_some());
-    assert!(store
-        .find_client(&org.id, &client.name)
-        .await
-        .unwrap()
-        .is_some());
-    assert!(store
-        .find_group(&org.id, &group.name)
-        .await
-        .unwrap()
-        .is_some());
-    assert!(store
-        .find_node(&org.id, &node.name)
-        .await
-        .unwrap()
-        .is_some());
-    assert!(
-        store
-            .find_global_container("users")
-            .await
-            .unwrap()
-            .is_some(),
-        "a global container must survive cleanup"
-    );
-    assert!(
-        store.get_acl_entries(&global_users.authz_id).await.is_ok(),
-        "a global container's authz entity must survive cleanup"
-    );
+    assert_referenced_entities_survive(store, &seeded).await;
 
     // A second run is idempotent in the isolated schema.
     assert_eq!(store.delete_orphan_authz_entities().await.unwrap(), 0);
 
-    store.pool().close().await;
-    sqlx::query(AssertSqlSafe(format!("DROP SCHEMA \"{schema}\" CASCADE")))
-        .execute(&admin)
-        .await
-        .expect("drop isolated test schema");
-    admin.close().await;
+    isolated.drop().await;
+}
+
+/// Referenced entities and their rows must be untouched by the cleanup.
+async fn assert_referenced_entities_survive(store: &PostgresStore, seeded: &SeedEntities) {
+    assert!(
+        store
+            .find_org(&seeded.org_name)
+            .await
+            .expect("look up the org")
+            .is_some(),
+        "the referenced org must survive cleanup"
+    );
+    assert!(
+        store
+            .find_user(&seeded.user.username)
+            .await
+            .expect("look up the user")
+            .is_some(),
+        "the referenced user must survive cleanup"
+    );
+    assert!(
+        store
+            .find_client(&seeded.org_id, &seeded.client.name)
+            .await
+            .expect("look up the client")
+            .is_some(),
+        "the referenced client must survive cleanup"
+    );
+    assert!(
+        store
+            .find_group(&seeded.org_id, &seeded.group.name)
+            .await
+            .expect("look up the group")
+            .is_some(),
+        "the referenced group must survive cleanup"
+    );
+    assert!(
+        store
+            .find_node(&seeded.org_id, &seeded.node.name)
+            .await
+            .expect("look up the node")
+            .is_some(),
+        "the referenced node must survive cleanup"
+    );
+    assert!(
+        store
+            .find_global_container("users")
+            .await
+            .expect("look up the global users container")
+            .is_some(),
+        "a global container must survive cleanup"
+    );
+    assert!(
+        store
+            .get_acl_entries(&seeded.global_users.authz_id)
+            .await
+            .is_ok(),
+        "a global container's authz entity must survive cleanup"
+    );
 }

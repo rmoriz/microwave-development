@@ -24,13 +24,20 @@ use std::fmt;
 
 /// A parsed search query.
 #[derive(Debug, Clone, PartialEq, Eq)]
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "the parsed query AST is a closed set owned by this crate; adding a node must update every evaluator"
+)]
 pub enum Query {
     /// Every document matches (`*:*`).
     MatchAll,
     /// A value match. `field` is `None` for a bare term and `Some("*")` for
     /// the `*:value` wildcard-field form.
     Term {
+        /// Field to match, `None` for a bare term and `Some("*")` for the
+        /// `*:value` wildcard-field form.
         field: Option<String>,
+        /// Value, glob or fuzzy pattern to compare against.
         pattern: String,
         /// `Some("")` for a bare `~` (Lucene's default distance), otherwise
         /// the numeric edit distance. `None` means an exact term.
@@ -40,26 +47,39 @@ pub enum Query {
     },
     /// A field existence check (`field:*`).
     Exists {
+        /// Field that must exist and be non-empty.
         field: String,
     },
     /// An inclusive (`[a TO b]`) or exclusive (`{a TO b}`) range.
     Range {
+        /// Field tested against the bounds.
         field: String,
+        /// Lower bound, `None` when the range is open below.
         start: Option<String>,
+        /// Upper bound, `None` when the range is open above.
         end: Option<String>,
+        /// Whether the bounds themselves match.
         inclusive: bool,
     },
+    /// Both operands must match.
     And(Box<Query>, Box<Query>),
+    /// Either operand may match.
     Or(Box<Query>, Box<Query>),
+    /// The operand must not match.
     Not(Box<Query>),
 }
 
 /// Flattened document fields: field name to values. Field lookups are
 /// case-insensitive.
-pub type Fields = BTreeMap<String, Vec<String>>;
+pub(super) type Fields = BTreeMap<String, Vec<String>>;
 
 impl Query {
     /// Parses a Chef search query string.
+    ///
+    /// # Errors
+    ///
+    /// Returns a query error describing the syntax problem when the query is
+    /// empty, unbalanced or contains an unexpected token.
     pub fn parse(input: &str) -> Result<Self, QueryError> {
         let tokens = tokenize(input)?;
         if tokens.is_empty() {
@@ -77,7 +97,7 @@ impl Query {
     }
 
     /// Renders the parsed query in the upstream Chef/Lucene form used by the
-    /// OpenSearch and Elasticsearch backends.
+    /// `OpenSearch` and Elasticsearch backends.
     ///
     /// Chef indexes each document as a single whitespace-tokenized `content`
     /// field holding `key__=__value` pairs, so `field:value` becomes
@@ -99,10 +119,10 @@ impl Query {
                 ..
             } => match field.as_deref() {
                 Some(name) => match_values(fields, name, |candidate| {
-                    value_matches(pattern, candidate, false, fuzzy.as_deref())
+                    value_matches(pattern, candidate, TermScope::Field, fuzzy.as_deref())
                 }),
                 None => match_values(fields, "*", |candidate| {
-                    value_matches(pattern, candidate, true, fuzzy.as_deref())
+                    value_matches(pattern, candidate, TermScope::Bare, fuzzy.as_deref())
                 }),
             },
             Query::Exists { field } => fields
@@ -114,7 +134,16 @@ impl Query {
                 end,
                 inclusive,
             } => match_values(fields, field, |candidate| {
-                range_matches(start.as_deref(), end.as_deref(), *inclusive, candidate)
+                range_matches(
+                    start.as_deref(),
+                    end.as_deref(),
+                    if *inclusive {
+                        Bounds::Inclusive
+                    } else {
+                        Bounds::Exclusive
+                    },
+                    candidate,
+                )
             }),
             Query::And(left, right) => left.matches(fields) && right.matches(fields),
             Query::Or(left, right) => left.matches(fields) || right.matches(fields),
@@ -123,7 +152,7 @@ impl Query {
     }
 }
 
-/// Field holding the flattened `key__=__value` document in Chef's OpenSearch
+/// Field holding the flattened `key__=__value` document in Chef's `OpenSearch`
 /// mapping (see `opensearch-index-init.json` upstream).
 const CONTENT_FIELD: &str = "content";
 const PAIR_SEPARATOR: &str = "__=__";
@@ -167,12 +196,10 @@ fn render_upstream(query: &Query) -> String {
             let (open, close) = if *inclusive { ("[", "]") } else { ("{", "}") };
             let start = start
                 .as_deref()
-                .map(escape_value)
-                .unwrap_or_else(|| "*".to_string());
+                .map_or_else(|| "*".to_string(), escape_value);
             let end = end
                 .as_deref()
-                .map(escape_value)
-                .unwrap_or_else(|| RANGE_MAX.to_string());
+                .map_or_else(|| RANGE_MAX.to_string(), escape_value);
             format!(
                 "{CONTENT_FIELD}:{open}{field}{PAIR_SEPARATOR}{start} TO {field}{PAIR_SEPARATOR}{end}{close}"
             )
@@ -194,12 +221,12 @@ fn render_term_with_pair(field: &str, pattern: &str) -> String {
     if pattern.chars().any(char::is_whitespace) {
         format!(
             "{CONTENT_FIELD}:\"{field}{PAIR_SEPARATOR}{}\"",
-            escape_with_wildcards(pattern, true)
+            escape_with_wildcards(pattern, Wildcards::Kept)
         )
     } else {
         format!(
             "{CONTENT_FIELD}:{field}{PAIR_SEPARATOR}{}",
-            escape_with_wildcards(pattern, true)
+            escape_with_wildcards(pattern, Wildcards::Kept)
         )
     }
 }
@@ -207,22 +234,31 @@ fn render_term_with_pair(field: &str, pattern: &str) -> String {
 fn escape_field(field: &str) -> String {
     // Field names may contain `*`/`?` wildcards; they must reach the remote
     // query parser unescaped so `*:value` and `key*:value` keep their meaning.
-    escape_with_wildcards(field, true)
+    escape_with_wildcards(field, Wildcards::Kept)
 }
 
 /// Escapes a value while preserving `*`/`?` wildcards, matching Lucene's
 /// `query_string` syntax.
 fn escape_value(value: &str) -> String {
-    let escaped = escape_with_wildcards(value, true);
+    let escaped = escape_with_wildcards(value, Wildcards::Kept);
     if escaped.chars().any(char::is_whitespace) {
         // Bare terms containing whitespace only make sense as phrases.
-        format!("\"{}\"", escape_with_wildcards(value, false))
+        format!("\"{}\"", escape_with_wildcards(value, Wildcards::Escaped))
     } else {
         escaped
     }
 }
 
-fn escape_with_wildcards(value: &str, wildcards: bool) -> String {
+/// How [`escape_with_wildcards`] treats `*` and `?`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Wildcards {
+    /// `*` and `?` keep their meaning as wildcards.
+    Kept,
+    /// `*` and `?` are escaped like every other control character.
+    Escaped,
+}
+
+fn escape_with_wildcards(value: &str, wildcards: Wildcards) -> String {
     let mut escaped = String::with_capacity(value.len());
     for character in value.chars() {
         match character {
@@ -231,7 +267,7 @@ fn escape_with_wildcards(value: &str, wildcards: bool) -> String {
                 escaped.push('\\');
                 escaped.push(character);
             }
-            '*' | '?' if !wildcards => {
+            '*' | '?' if wildcards == Wildcards::Escaped => {
                 escaped.push('\\');
                 escaped.push(character);
             }
@@ -255,8 +291,17 @@ fn field_name_matches(pattern: &str, name: &str) -> bool {
     }
 }
 
-fn value_matches(pattern: &str, candidate: &str, bare: bool, fuzzy: Option<&str>) -> bool {
-    if bare {
+/// Where a term is matched, which decides whether the value is tokenized.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TermScope {
+    /// A bare term, matched against the whitespace tokens of `content`.
+    Bare,
+    /// A `field:value` term, matched against the whole field value.
+    Field,
+}
+
+fn value_matches(pattern: &str, candidate: &str, scope: TermScope, fuzzy: Option<&str>) -> bool {
+    if scope == TermScope::Bare {
         // Upstream evaluates bare terms against the whitespace-tokenized
         // `content` field. Match whole tokens only, so `bar` does not match
         // the `foo-bar` token (Chef's `foo* AND NOT bar` case).
@@ -298,7 +343,11 @@ fn fuzzy_distance(value: &str) -> usize {
     if !parsed.is_finite() || parsed <= 0.0 {
         return 0;
     }
-    parsed.ceil().min(2.0) as usize
+    if parsed > 1.0 {
+        2
+    } else {
+        1
+    }
 }
 
 /// Case-insensitive Levenshtein distance check with an early exit.
@@ -327,14 +376,23 @@ fn levenshtein_within(left: &str, right: &str, max_distance: usize) -> bool {
     previous[right.len()] <= max_distance
 }
 
-fn range_matches(start: Option<&str>, end: Option<&str>, inclusive: bool, candidate: &str) -> bool {
+/// Whether a range includes its own bounds.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Bounds {
+    /// Both bounds match.
+    Inclusive,
+    /// Neither bound matches.
+    Exclusive,
+}
+
+fn range_matches(start: Option<&str>, end: Option<&str>, bounds: Bounds, candidate: &str) -> bool {
     let numeric = start.and_then(parse_number);
     let numeric_end = end.and_then(parse_number);
     if let Some(candidate) = parse_number(candidate) {
         let lower_ok = match (start, numeric) {
             (None, _) => true,
             (Some(_), Some(start)) => {
-                if inclusive {
+                if bounds == Bounds::Inclusive {
                     candidate >= start
                 } else {
                     candidate > start
@@ -345,7 +403,7 @@ fn range_matches(start: Option<&str>, end: Option<&str>, inclusive: bool, candid
         let upper_ok = match (end, numeric_end) {
             (None, _) => true,
             (Some(_), Some(end)) => {
-                if inclusive {
+                if bounds == Bounds::Inclusive {
                     candidate <= end
                 } else {
                     candidate < end
@@ -361,7 +419,7 @@ fn range_matches(start: Option<&str>, end: Option<&str>, inclusive: bool, candid
         None => true,
         Some(start) => {
             let start = start.to_lowercase();
-            if inclusive {
+            if bounds == Bounds::Inclusive {
                 candidate >= start
             } else {
                 candidate > start
@@ -372,7 +430,7 @@ fn range_matches(start: Option<&str>, end: Option<&str>, inclusive: bool, candid
         None => true,
         Some(end) => {
             let end = end.to_lowercase();
-            if inclusive {
+            if bounds == Bounds::Inclusive {
                 candidate <= end
             } else {
                 candidate < end
@@ -712,7 +770,7 @@ impl Parser {
 
     fn parse_unary(&mut self) -> Result<Query, QueryError> {
         match self.peek() {
-            Some(Token::Bang) => {
+            Some(Token::Bang | Token::Minus) => {
                 self.position += 1;
                 Ok(Query::Not(Box::new(self.parse_unary()?)))
             }
@@ -723,10 +781,6 @@ impl Parser {
             Some(Token::Plus) => {
                 self.position += 1;
                 self.parse_unary()
-            }
-            Some(Token::Minus) => {
-                self.position += 1;
-                Ok(Query::Not(Box::new(self.parse_unary()?)))
             }
             _ => self.parse_primary(),
         }
@@ -800,10 +854,13 @@ impl Parser {
                     })
                 }
             }
-            Some(Token::LeftBracket) => self.parse_range(field, true, Token::RightBracket),
-            Some(Token::LeftBrace) => self.parse_range(field, false, Token::RightBrace),
-            Some(_) => Err(QueryError::new("expected a value after ':'")),
-            None => Err(QueryError::new("expected a value after ':'")),
+            Some(Token::LeftBracket) => {
+                self.parse_range(field, Bounds::Inclusive, &Token::RightBracket)
+            }
+            Some(Token::LeftBrace) => {
+                self.parse_range(field, Bounds::Exclusive, &Token::RightBrace)
+            }
+            _ => Err(QueryError::new("expected a value after ':'")),
         }
     }
 
@@ -843,8 +900,8 @@ impl Parser {
     fn parse_range(
         &mut self,
         field: String,
-        inclusive: bool,
-        closing: Token,
+        bounds: Bounds,
+        closing: &Token,
     ) -> Result<Query, QueryError> {
         let start = self.parse_range_bound()?;
         if !self.peek_word_is("TO") {
@@ -852,7 +909,7 @@ impl Parser {
         }
         self.position += 1;
         let end = self.parse_range_bound()?;
-        if !matches!(self.next(), Some(token) if token == closing) {
+        if !matches!(self.next(), Some(token) if &token == closing) {
             return Err(QueryError::new("range is missing its closing bracket"));
         }
 
@@ -863,15 +920,14 @@ impl Parser {
             field,
             start,
             end,
-            inclusive,
+            inclusive: bounds == Bounds::Inclusive,
         })
     }
 
     fn parse_range_bound(&mut self) -> Result<Option<String>, QueryError> {
         match self.next() {
             Some(Token::Word(value)) if value == "*" => Ok(None),
-            Some(Token::Word(value)) => Ok(Some(value)),
-            Some(Token::Phrase(value)) => Ok(Some(value)),
+            Some(Token::Word(value) | Token::Phrase(value)) => Ok(Some(value)),
             Some(_) => Err(QueryError::new("invalid range bound")),
             None => Err(QueryError::new("unterminated range")),
         }

@@ -189,6 +189,11 @@ impl PostgresStore {
     /// between leaves the column `NULL`. The solver reader then parses
     /// `serialized_object`, which makes that a cost problem, not a correctness
     /// one.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Postgres`] when the update fails. A missing id is
+    /// not an error: the statement simply changes no rows.
     pub async fn set_environment_constraints(
         &self,
         id: &str,
@@ -389,7 +394,7 @@ impl ObjectRepository for PostgresStore {
                 .fetch_one(self.pool())
                 .await
                 .map_err(db)?;
-            Ok(count as u64)
+            u64::try_from(count).map_err(|_| StoreError::Invalid("negative node count".into()))
         }
         .await;
         timer.finish(result)

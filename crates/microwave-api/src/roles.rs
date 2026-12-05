@@ -1,3 +1,4 @@
+//! Organization roles and their environment run lists.
 use crate::chef_json::NegotiatedChefJson;
 use crate::helpers::{
     base_url, container_authz, location_headers, organization, require_permission,
@@ -26,6 +27,7 @@ const VALID_KEYS: [&str; 8] = [
 
 const ATTRIBUTE_KEYS: [&str; 2] = ["default_attributes", "override_attributes"];
 
+/// Build the router for the organization role endpoints.
 pub fn routes() -> Router<AppState> {
     Router::new()
         .route(

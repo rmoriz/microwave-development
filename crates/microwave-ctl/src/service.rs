@@ -26,15 +26,15 @@ const DEFAULT_SERVER_BIN: &str = "microwave-server";
 /// Execute a service action against a systemd unit, or run the server in the
 /// foreground when `start --foreground` (or `MW_SERVICE_FOREGROUND=1`) is
 /// requested.
-pub fn run(
+pub(crate) fn run(
     action: ServiceAction,
     unit: Option<&str>,
     lines: usize,
-    follow: bool,
+    follow: JournalMode,
     config: Option<&Path>,
-    foreground: bool,
+    foreground: Foreground,
 ) -> Result<(), CtlError> {
-    if foreground && action != ServiceAction::Start {
+    if foreground.is_on() && action != ServiceAction::Start {
         return Err(CtlError::message(
             "--foreground is only valid for `service start`; use `service stop`, `restart`, `status`, or `tail` for the systemd unit",
         ));
@@ -42,7 +42,8 @@ pub fn run(
 
     // The environment alternative is scoped to `start` so a container image can
     // set it globally without breaking `service status` and friends.
-    let foreground = foreground || (action == ServiceAction::Start && foreground_from_env()?);
+    let foreground =
+        foreground.is_on() || (action == ServiceAction::Start && foreground_from_env()?);
     if foreground {
         if unit.is_some() {
             return Err(CtlError::message(
@@ -53,24 +54,22 @@ pub fn run(
     }
 
     let unit = resolve_unit(unit)?;
-    match action {
-        // Reading the journal does not require a running systemctl binary.
-        ServiceAction::Tail => tail(&unit, lines, follow),
-        _ => {
-            let systemctl = std::env::var(SYSTEMCTL_ENV).unwrap_or_else(|_| "systemctl".into());
-            if !program_available(&systemctl) {
-                return Err(unavailable(&systemctl));
-            }
-            let verb = match action {
-                ServiceAction::Start => "start",
-                ServiceAction::Stop => "stop",
-                ServiceAction::Restart => "restart",
-                ServiceAction::Status => "status",
-                ServiceAction::Tail => unreachable!("tail was handled above"),
-            };
-            systemctl_action(&systemctl, verb, &unit)
-        }
+    // Reading the journal does not require a running systemctl binary.
+    if action == ServiceAction::Tail {
+        return tail(&unit, lines, follow);
     }
+    let systemctl = std::env::var(SYSTEMCTL_ENV).unwrap_or_else(|_| "systemctl".into());
+    if !program_available(&systemctl) {
+        return Err(unavailable(&systemctl));
+    }
+    let verb = match action {
+        ServiceAction::Start => "start",
+        ServiceAction::Stop => "stop",
+        ServiceAction::Restart => "restart",
+        ServiceAction::Status => "status",
+        ServiceAction::Tail => unreachable!("tail was handled above"),
+    };
+    systemctl_action(&systemctl, verb, &unit)
 }
 
 /// The exit-4 message shared by every "nothing was signalled" path.
@@ -344,7 +343,54 @@ fn systemctl_action(program: &str, verb: &str, unit: &str) -> Result<(), CtlErro
     run_inherited(command, "systemctl", unit)
 }
 
-fn tail(unit: &str, lines: usize, follow: bool) -> Result<(), CtlError> {
+/// Whether `service tail` prints the requested lines and exits or keeps
+/// streaming.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum JournalMode {
+    /// Print the requested lines and exit.
+    Once,
+    /// Keep streaming new entries (`journalctl -f`).
+    Follow,
+}
+
+impl From<bool> for JournalMode {
+    fn from(follow: bool) -> Self {
+        if follow {
+            Self::Follow
+        } else {
+            Self::Once
+        }
+    }
+}
+
+/// Whether `service start` runs the server in the foreground instead of
+/// handing it to systemd.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Foreground {
+    /// Run the server as a child process.
+    Yes,
+    /// Let systemd own the process.
+    No,
+}
+
+impl From<bool> for Foreground {
+    fn from(foreground: bool) -> Self {
+        if foreground {
+            Self::Yes
+        } else {
+            Self::No
+        }
+    }
+}
+
+impl Foreground {
+    /// Whether the server should run in the foreground.
+    fn is_on(self) -> bool {
+        matches!(self, Self::Yes)
+    }
+}
+
+fn tail(unit: &str, lines: usize, mode: JournalMode) -> Result<(), CtlError> {
     if lines == 0 {
         return Err(CtlError::message(
             "--lines must be greater than zero for `service tail`",
@@ -359,7 +405,7 @@ fn tail(unit: &str, lines: usize, follow: bool) -> Result<(), CtlError> {
 
     let mut command = Command::new(&journalctl);
     command.args(["-u", unit, "-n", &lines.to_string()]);
-    if follow {
+    if mode == JournalMode::Follow {
         command.arg("-f");
     }
     run_inherited(command, "journalctl", unit)

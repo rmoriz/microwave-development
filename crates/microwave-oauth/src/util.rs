@@ -8,22 +8,22 @@ use microwave_store::{OAuthAccessToken, User};
 use serde_json::Value;
 use std::collections::HashMap;
 
-pub const SESSION_COOKIE: &str = "_oc_id_session";
-pub const ACCESS_TOKEN_TTL_SECONDS: i64 = 7_200;
-pub const AUTHORIZATION_CODE_TTL_SECONDS: i64 = 600;
+pub(crate) const SESSION_COOKIE: &str = "_oc_id_session";
+pub(crate) const ACCESS_TOKEN_TTL_SECONDS: i64 = 7_200;
+pub(crate) const AUTHORIZATION_CODE_TTL_SECONDS: i64 = 600;
 
 /// Parsed form or JSON request body.
-pub struct Params {
+pub(crate) struct Params {
     form: HashMap<String, String>,
     json: Option<Value>,
 }
 
 impl Params {
-    pub fn is_json(&self) -> bool {
+    pub(crate) fn is_json(&self) -> bool {
         self.json.is_some()
     }
 
-    pub fn get(&self, key: &str) -> Option<String> {
+    pub(crate) fn get(&self, key: &str) -> Option<String> {
         if let Some(value) = self.form.get(key).filter(|value| !value.is_empty()) {
             return Some(value.clone());
         }
@@ -33,7 +33,7 @@ impl Params {
             .and_then(value_to_string)
     }
 
-    pub fn get_path(&self, path: &[&str]) -> Option<String> {
+    pub(crate) fn get_path(&self, path: &[&str]) -> Option<String> {
         let mut form_key = path.first()?.to_string();
         for part in &path[1..] {
             form_key.push('[');
@@ -61,7 +61,7 @@ fn value_to_string(value: &Value) -> Option<String> {
 }
 
 /// Parse a form-encoded or JSON body. Empty bodies yield empty params.
-pub async fn parse_params(request: Request) -> Result<Params, OAuthError> {
+pub(crate) async fn parse_params(request: Request) -> Result<Params, OAuthError> {
     let content_type = request
         .headers()
         .get(header::CONTENT_TYPE)
@@ -92,14 +92,14 @@ pub async fn parse_params(request: Request) -> Result<Params, OAuthError> {
     }
 }
 
-pub fn wants_json(headers: &HeaderMap) -> bool {
+pub(crate) fn wants_json(headers: &HeaderMap) -> bool {
     headers
         .get(header::ACCEPT)
         .and_then(|value| value.to_str().ok())
         .is_some_and(|value| value.to_ascii_lowercase().contains("application/json"))
 }
 
-pub fn bearer_token(headers: &HeaderMap) -> Option<String> {
+pub(crate) fn bearer_token(headers: &HeaderMap) -> Option<String> {
     headers
         .get(header::AUTHORIZATION)
         .and_then(|value| value.to_str().ok())
@@ -109,7 +109,7 @@ pub fn bearer_token(headers: &HeaderMap) -> Option<String> {
         .map(ToString::to_string)
 }
 
-pub fn session_token(headers: &HeaderMap) -> Option<String> {
+pub(crate) fn session_token(headers: &HeaderMap) -> Option<String> {
     headers
         .get(header::COOKIE)
         .and_then(|value| value.to_str().ok())
@@ -121,7 +121,7 @@ pub fn session_token(headers: &HeaderMap) -> Option<String> {
         })
 }
 
-pub async fn current_user(
+pub(crate) async fn current_user(
     state: &OAuthState,
     headers: &HeaderMap,
 ) -> Result<Option<User>, OAuthError> {
@@ -140,7 +140,10 @@ pub async fn current_user(
     Ok(None)
 }
 
-pub async fn bearer_user(state: &OAuthState, token: &str) -> Result<Option<User>, OAuthError> {
+pub(crate) async fn bearer_user(
+    state: &OAuthState,
+    token: &str,
+) -> Result<Option<User>, OAuthError> {
     let Some(access_token) = state.store.find_oauth_access_token(token).await? else {
         return Ok(None);
     };
@@ -157,13 +160,19 @@ pub async fn bearer_user(state: &OAuthState, token: &str) -> Result<Option<User>
         .map_err(OAuthError::from)
 }
 
-pub async fn require_user(state: &OAuthState, headers: &HeaderMap) -> Result<User, OAuthError> {
+pub(crate) async fn require_user(
+    state: &OAuthState,
+    headers: &HeaderMap,
+) -> Result<User, OAuthError> {
     current_user(state, headers)
         .await?
         .ok_or_else(|| OAuthError::unauthorized("authentication is required"))
 }
 
-pub async fn require_admin(state: &OAuthState, headers: &HeaderMap) -> Result<User, OAuthError> {
+pub(crate) async fn require_admin(
+    state: &OAuthState,
+    headers: &HeaderMap,
+) -> Result<User, OAuthError> {
     let user = require_user(state, headers).await?;
     if user.admin || user.username == state.config.auth.superuser_name {
         Ok(user)
@@ -172,7 +181,7 @@ pub async fn require_admin(state: &OAuthState, headers: &HeaderMap) -> Result<Us
     }
 }
 
-pub fn token_is_valid(token: &OAuthAccessToken) -> bool {
+pub(crate) fn token_is_valid(token: &OAuthAccessToken) -> bool {
     if token.revoked_at.is_some() {
         return false;
     }
@@ -186,7 +195,7 @@ pub fn token_is_valid(token: &OAuthAccessToken) -> bool {
     expires_at > Utc::now()
 }
 
-pub fn timestamp_is_fresh(created_at: &str, expires_in: i64) -> bool {
+pub(crate) fn timestamp_is_fresh(created_at: &str, expires_in: i64) -> bool {
     let Ok(created_at) = DateTime::parse_from_rfc3339(created_at) else {
         return false;
     };
@@ -197,7 +206,7 @@ pub fn timestamp_is_fresh(created_at: &str, expires_in: i64) -> bool {
 /// Remaining lifetime in whole seconds, mirroring Doorkeeper's
 /// `expires_in_seconds` (clamped at zero). `None` means the token never
 /// expires.
-pub fn token_expires_in_seconds(token: &OAuthAccessToken) -> Option<i64> {
+pub(crate) fn token_expires_in_seconds(token: &OAuthAccessToken) -> Option<i64> {
     let expires_in = token.expires_in?;
     let Ok(created_at) = DateTime::parse_from_rfc3339(&token.created_at) else {
         return Some(0);
@@ -208,25 +217,54 @@ pub fn token_expires_in_seconds(token: &OAuthAccessToken) -> Option<i64> {
 
 /// Unix timestamp for an RFC 3339 store timestamp, matching Doorkeeper's
 /// `created_at.to_i` token-info field.
-pub fn unix_timestamp(timestamp: &str) -> i64 {
+pub(crate) fn unix_timestamp(timestamp: &str) -> i64 {
     DateTime::parse_from_rfc3339(timestamp)
         .map(|value| value.timestamp())
         .unwrap_or_default()
 }
 
-pub fn cookie_header(token: &str, secure: bool) -> String {
-    let secure = if secure { "; Secure" } else { "" };
+/// Whether the session cookie carries the `Secure` attribute.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum CookieSecurity {
+    /// The request arrived over TLS, so the cookie is HTTPS-only.
+    Secure,
+    /// The request was plain HTTP, so the browser must also accept it there.
+    Insecure,
+}
+
+impl From<bool> for CookieSecurity {
+    fn from(secure: bool) -> Self {
+        if secure {
+            Self::Secure
+        } else {
+            Self::Insecure
+        }
+    }
+}
+
+impl CookieSecurity {
+    /// The `; Secure` attribute suffix, or an empty string.
+    fn attribute(self) -> &'static str {
+        match self {
+            Self::Secure => "; Secure",
+            Self::Insecure => "",
+        }
+    }
+}
+
+pub(crate) fn cookie_header(token: &str, security: CookieSecurity) -> String {
+    let secure = security.attribute();
     format!("{SESSION_COOKIE}={token}; Path=/; HttpOnly; SameSite=Lax{secure}")
 }
 
-pub fn delete_cookie_header(secure: bool) -> String {
-    let secure = if secure { "; Secure" } else { "" };
+pub(crate) fn delete_cookie_header(security: CookieSecurity) -> String {
+    let secure = security.attribute();
     format!("{SESSION_COOKIE}=; Path=/; HttpOnly; SameSite=Lax; Max-Age=0{secure}")
 }
 
 /// Cookies must be marked `Secure` whenever the public request arrived over
 /// TLS, including through a reverse proxy that terminates TLS.
-pub fn secure_cookies(state: &crate::state::OAuthState, headers: &HeaderMap) -> bool {
+pub(crate) fn secure_cookies(state: &crate::state::OAuthState, headers: &HeaderMap) -> bool {
     state.config.server.tls.is_enabled()
         || headers
             .get("x-forwarded-proto")
@@ -237,7 +275,7 @@ pub fn secure_cookies(state: &crate::state::OAuthState, headers: &HeaderMap) -> 
             .is_some_and(|value| value.trim().eq_ignore_ascii_case("https"))
 }
 
-pub fn redirect(location: &str) -> Response {
+pub(crate) fn redirect(location: &str) -> Response {
     match header::HeaderValue::from_str(location) {
         Ok(value) => {
             let mut response = StatusCode::FOUND.into_response();
@@ -249,20 +287,22 @@ pub fn redirect(location: &str) -> Response {
 }
 
 /// Percent-encode a value for use in a query string.
-pub fn percent_encode(value: &str) -> String {
+pub(crate) fn percent_encode(value: &str) -> String {
+    use std::fmt::Write;
+
     let mut encoded = String::new();
     for byte in value.bytes() {
         match byte {
             b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
-                encoded.push(byte as char)
+                encoded.push(char::from(byte));
             }
-            _ => encoded.push_str(&format!("%{byte:02X}")),
+            _ => write!(&mut encoded, "%{byte:02X}").expect("writing to a String cannot fail"),
         }
     }
     encoded
 }
 
-pub fn append_query(location: &str, query: &[(&str, &str)]) -> String {
+pub(crate) fn append_query(location: &str, query: &[(&str, &str)]) -> String {
     let separator = if location.contains('?') { '&' } else { '?' };
     let query = query
         .iter()
@@ -272,7 +312,7 @@ pub fn append_query(location: &str, query: &[(&str, &str)]) -> String {
     format!("{location}{separator}{query}")
 }
 
-pub fn escape_html(value: &str) -> String {
+pub(crate) fn escape_html(value: &str) -> String {
     let mut escaped = String::with_capacity(value.len());
     for character in value.chars() {
         match character {
@@ -290,7 +330,7 @@ pub fn escape_html(value: &str) -> String {
 /// Generate a per-render CSRF token. The identity surface does not persist
 /// these tokens: upstream Rails ties them to the session, but Pedant only needs
 /// to be able to scrape the token and echo it back in the form body.
-pub fn csrf_token() -> String {
+pub(crate) fn csrf_token() -> String {
     uuid::Uuid::new_v4().simple().to_string()
 }
 
@@ -299,7 +339,7 @@ pub fn csrf_token() -> String {
 ///
 /// The self-closing ` />` is required by `oc-chef-pedant`'s scraper:
 /// `<meta name="csrf-token" content="(.*)" />`.
-pub fn page_with_token(title: &str, body: &str, csrf: &str) -> Html<String> {
+pub(crate) fn page_with_token(title: &str, body: &str, csrf: &str) -> Html<String> {
     Html(format!(
         "<!doctype html><html><head><meta charset=\"utf-8\">\
          <meta name=\"csrf-token\" content=\"{csrf}\" />\
@@ -309,11 +349,11 @@ pub fn page_with_token(title: &str, body: &str, csrf: &str) -> Html<String> {
     ))
 }
 
-pub fn page(title: &str, body: &str) -> Html<String> {
+pub(crate) fn page(title: &str, body: &str) -> Html<String> {
     page_with_token(title, body, &csrf_token())
 }
 
-pub async fn user_json(state: &OAuthState, user: &User) -> Value {
+pub(crate) async fn user_json(state: &OAuthState, user: &User) -> Value {
     let public_key = state
         .store
         .find_actor_keys(&user.id, microwave_store::ActorType::User)

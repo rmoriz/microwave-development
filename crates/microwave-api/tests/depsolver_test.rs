@@ -1,3 +1,6 @@
+//! Dependency solver behaviour: resolution order, presigned file urls, error
+//! responses, and api version conversions.
+
 mod support;
 
 use axum::body::Body;
@@ -27,13 +30,17 @@ async fn setup_with_state() -> (Router, AppState) {
             "pivotal",
         ))
         .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::CREATED);
+        .expect("router accepts the signed request");
+    assert_eq!(
+        response.status(),
+        StatusCode::CREATED,
+        "organization should be created"
+    );
     (app, state)
 }
 
 async fn put_manifest(app: &Router, name: &str, version: &str, manifest: &Value) {
-    let body = serde_json::to_vec(manifest).unwrap();
+    let body = serde_json::to_vec(manifest).expect("manifest serializes");
     let response = app
         .clone()
         .oneshot(support::signed_request(
@@ -79,13 +86,17 @@ async fn create_environment(app: &Router, name: &str, cookbook_versions: Value) 
         .oneshot(support::signed_request(
             "POST",
             "/organizations/acme/environments",
-            &serde_json::to_vec(&body).unwrap(),
+            &serde_json::to_vec(&body).expect("environment serializes"),
             SignVersion::V1_3,
             "pivotal",
         ))
         .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::CREATED);
+        .expect("router accepts the signed request");
+    assert_eq!(
+        response.status(),
+        StatusCode::CREATED,
+        "environment should be created"
+    );
 }
 
 async fn solve(app: &Router, environment: &str, run_list: Value) -> (StatusCode, Value) {
@@ -104,13 +115,13 @@ async fn solve_with_api_version(
         .oneshot(support::signed_request_with_api_version(
             "POST",
             &format!("/organizations/acme/environments/{environment}/cookbook_versions"),
-            &serde_json::to_vec(&body).unwrap(),
+            &serde_json::to_vec(&body).expect("run list serializes"),
             SignVersion::V1_3,
             "pivotal",
             api_version,
         ))
         .await
-        .unwrap();
+        .expect("router accepts the signed request");
     let status = response.status();
     (status, support::response_json(response).await)
 }
@@ -126,7 +137,7 @@ async fn solve_with_raw_body(app: &Router, raw_body: &[u8]) -> (StatusCode, Valu
             "pivotal",
         ))
         .await
-        .unwrap();
+        .expect("router accepts the signed request");
     let status = response.status();
     (status, support::response_json(response).await)
 }
@@ -145,11 +156,19 @@ async fn upload_hello(app: &Router) -> String {
             "pivotal",
         ))
         .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::CREATED);
+        .expect("router accepts the signed request");
+    assert_eq!(
+        response.status(),
+        StatusCode::CREATED,
+        "sandbox upload should start"
+    );
     let created = support::response_json(response).await;
-    let url = created["checksums"][checksum]["url"].as_str().unwrap();
-    let path = url.strip_prefix("http://0.0.0.0:8000").unwrap();
+    let url = created["checksums"][checksum]["url"]
+        .as_str()
+        .expect("sandbox upload carries a url");
+    let path = url
+        .strip_prefix("http://0.0.0.0:8000")
+        .expect("sandbox url uses the test base url");
     let response = app
         .clone()
         .oneshot(
@@ -157,13 +176,19 @@ async fn upload_hello(app: &Router) -> String {
                 .method("PUT")
                 .uri(path)
                 .body(Body::from("hello"))
-                .unwrap(),
+                .expect("request body is valid"),
         )
         .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::OK);
+        .expect("router accepts the sandbox upload");
+    assert_eq!(
+        response.status(),
+        StatusCode::OK,
+        "sandbox file upload should succeed"
+    );
 
-    let sandbox_id = created["sandbox_id"].as_str().unwrap();
+    let sandbox_id = created["sandbox_id"]
+        .as_str()
+        .expect("sandbox carries an id");
     let response = app
         .clone()
         .oneshot(support::signed_request(
@@ -174,8 +199,12 @@ async fn upload_hello(app: &Router) -> String {
             "pivotal",
         ))
         .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::OK);
+        .expect("router accepts the signed request");
+    assert_eq!(
+        response.status(),
+        StatusCode::OK,
+        "sandbox should be marked complete"
+    );
     checksum.to_string()
 }
 

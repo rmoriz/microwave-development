@@ -1,3 +1,6 @@
+//! A client write re-indexes the client document under its stable id, so a
+//! remote search never keeps serving the previous name or key.
+
 mod support;
 
 use axum::http::StatusCode;
@@ -27,7 +30,7 @@ async fn request(
             api_version,
         ))
         .await
-        .unwrap();
+        .expect("router accepts the signed request");
     let status = response.status();
     let value = support::response_json(response).await;
     (status, value)
@@ -48,6 +51,22 @@ fn documents_for<'a>(sources: &'a [Value], id: &str) -> Vec<&'a Value> {
         .iter()
         .filter(|source| source["X_CHEF_id_CHEF_X"] == json!(id))
         .collect()
+}
+
+/// Number of index documents captured for the client plus the content of the
+/// newest one.
+fn latest_client_index(
+    server: &support::mock_opensearch::MockOpenSearch,
+    client_id: &str,
+) -> (usize, String) {
+    let sources = indexed_sources(&server.bulk_bodies());
+    let documents = documents_for(&sources, client_id);
+    let content = documents
+        .last()
+        .and_then(|document| document["content"].as_str())
+        .expect("captured index document carries content")
+        .to_string();
+    (documents.len(), content)
 }
 
 #[tokio::test]
@@ -87,13 +106,9 @@ async fn client_updates_reindex_the_changed_document() {
         .unwrap()
         .unwrap();
 
-    let sources = indexed_sources(&server.bulk_bodies());
-    let created = documents_for(&sources, &client.id);
-    assert_eq!(created.len(), 1, "create did not index the client");
-    assert!(created[0]["content"]
-        .as_str()
-        .unwrap()
-        .contains("name__=__web1"));
+    let (created, content) = latest_client_index(&server, &client.id);
+    assert_eq!(created, 1, "create did not index the client");
+    assert!(content.contains("name__=__web1"), "{content}");
 
     // Rename and promote: the same document id must be re-indexed under the
     // new name so a remote search no longer returns the old name.
@@ -110,10 +125,8 @@ async fn client_updates_reindex_the_changed_document() {
     assert_eq!(body["name"], "web2");
     assert_eq!(body["validator"], true);
 
-    let sources = indexed_sources(&server.bulk_bodies());
-    let renamed = documents_for(&sources, &client.id);
-    assert_eq!(renamed.len(), 2, "rename did not re-index the client");
-    let content = renamed.last().unwrap()["content"].as_str().unwrap();
+    let (renamed, content) = latest_client_index(&server, &client.id);
+    assert_eq!(renamed, 2, "rename did not re-index the client");
     assert!(content.contains("name__=__web2"), "{content}");
     assert!(content.contains("clientname__=__web2"), "{content}");
     assert!(content.contains("validator__=__true"), "{content}");
@@ -132,10 +145,8 @@ async fn client_updates_reindex_the_changed_document() {
     .await;
     assert_eq!(status, StatusCode::OK, "{body}");
 
-    let sources = indexed_sources(&server.bulk_bodies());
-    let rotated = documents_for(&sources, &client.id);
-    assert_eq!(rotated.len(), 3, "key rotation did not re-index the client");
-    let content = rotated.last().unwrap()["content"].as_str().unwrap();
+    let (rotated, content) = latest_client_index(&server, &client.id);
+    assert_eq!(rotated, 3, "key rotation did not re-index the client");
     assert!(
         content.contains("MIIBIjANBgkqhkiG9w0BAQEFAAOCAQ8AMIIBCgKCAQEAqP5Z+5nMVSBD1D5ffkMb"),
         "rotated key missing from index document: {content}"
@@ -154,14 +165,8 @@ async fn client_updates_reindex_the_changed_document() {
     .await;
     assert_eq!(status, StatusCode::OK, "{body}");
 
-    let sources = indexed_sources(&server.bulk_bodies());
-    let demoted = documents_for(&sources, &client.id);
-    assert_eq!(
-        demoted.len(),
-        4,
-        "validator change did not re-index the client"
-    );
-    let content = demoted.last().unwrap()["content"].as_str().unwrap();
+    let (demoted, content) = latest_client_index(&server, &client.id);
+    assert_eq!(demoted, 4, "validator change did not re-index the client");
     assert!(content.contains("validator__=__false"), "{content}");
 
     // The id is stable across renames, so replacement is correct and the

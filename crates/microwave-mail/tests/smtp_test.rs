@@ -1,3 +1,5 @@
+//! Integration tests for the SMTP transport against local mock relays.
+
 use base64::{engine::general_purpose, Engine as _};
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -18,7 +20,10 @@ struct GlobalLogWriter;
 
 impl std::io::Write for GlobalLogWriter {
     fn write(&mut self, buffer: &[u8]) -> std::io::Result<usize> {
-        SMTP_LOG_CAPTURE.lock().unwrap().extend_from_slice(buffer);
+        SMTP_LOG_CAPTURE
+            .lock()
+            .expect("log capture mutex poisoned")
+            .extend_from_slice(buffer);
         Ok(buffer.len())
     }
 
@@ -45,157 +50,202 @@ fn init_global_log_capture() {
     });
 }
 
+/// One message the mock relay received.
+#[derive(Default)]
 struct CapturedEmail {
     from: String,
     to: String,
     body: String,
 }
 
+/// The write half of a mock SMTP conversation.
+type MockWriter = tokio::io::WriteHalf<tokio::net::TcpStream>;
+
+/// One mock SMTP conversation: the AUTH handshake and DATA capture.
+struct MockSession {
+    expected_user: String,
+    expected_pass: String,
+    should_fail_auth: bool,
+    emails: Arc<Mutex<Vec<CapturedEmail>>>,
+    current_email: CapturedEmail,
+    in_data_mode: bool,
+    /// 0 = no login in progress, 1 = awaiting username, 2 = awaiting password.
+    auth_stage: u8,
+}
+
+impl MockSession {
+    /// Greet the client and answer commands until it quits or hangs up.
+    async fn run(mut self, socket: tokio::net::TcpStream) -> std::io::Result<()> {
+        let (reader, mut writer) = tokio::io::split(socket);
+        let mut reader = BufReader::new(reader);
+
+        // Send greeting
+        writer.write_all(b"220 mock.smtp.server ESMTP\r\n").await?;
+
+        let mut line = String::new();
+        while reader.read_line(&mut line).await? > 0 {
+            let quit = self.handle_command(&line, &mut writer).await?;
+            line.clear();
+            if quit {
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    /// Answer one line. Returns `true` when the client sent `QUIT`.
+    async fn handle_command(
+        &mut self,
+        raw_line: &str,
+        writer: &mut MockWriter,
+    ) -> std::io::Result<bool> {
+        let command = raw_line.trim();
+
+        if self.in_data_mode {
+            self.data_line(raw_line, writer).await?;
+        } else if command.starts_with("EHLO") || command.starts_with("HELO") {
+            writer
+                .write_all(b"250-mock.smtp.server\r\n250-AUTH PLAIN LOGIN\r\n250 OK\r\n")
+                .await?;
+        } else if command.starts_with("AUTH PLAIN") {
+            self.auth_plain(&command[11..], writer).await?;
+        } else if command == "AUTH LOGIN" {
+            self.auth_stage = 1;
+            writer.write_all(b"334 VXNlcm5hbWU6\r\n").await?;
+        } else if self.auth_stage > 0 {
+            self.auth_login(command, writer).await?;
+        } else if let Some(rest) = command.strip_prefix("MAIL FROM:") {
+            self.current_email.from = rest.trim().to_string();
+            writer.write_all(b"250 OK\r\n").await?;
+        } else if let Some(rest) = command.strip_prefix("RCPT TO:") {
+            self.current_email.to = rest.trim().to_string();
+            writer.write_all(b"250 OK\r\n").await?;
+        } else if command == "DATA" {
+            self.in_data_mode = true;
+            writer
+                .write_all(b"354 Start mail input; end with <CRLF>.<CRLF>\r\n")
+                .await?;
+        } else if command == "QUIT" {
+            writer.write_all(b"221 Bye\r\n").await?;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    /// Accumulate one body line, or finish the message on the lone dot.
+    async fn data_line(&mut self, raw_line: &str, writer: &mut MockWriter) -> std::io::Result<()> {
+        if raw_line.trim() == "." {
+            self.in_data_mode = false;
+            writer.write_all(b"250 OK\r\n").await?;
+            let finished = std::mem::take(&mut self.current_email);
+            self.emails.lock().await.push(finished);
+        } else {
+            self.current_email.body.push_str(raw_line);
+        }
+        Ok(())
+    }
+
+    /// Answer an `AUTH PLAIN` command whose parameter starts at `encoded`.
+    async fn auth_plain(&mut self, encoded: &str, writer: &mut MockWriter) -> std::io::Result<()> {
+        let authenticated = !self.should_fail_auth
+            && decode_plain(encoded).is_some_and(|(user, pass)| {
+                user == self.expected_user && pass == self.expected_pass
+            });
+        if authenticated {
+            accept_auth(writer).await
+        } else {
+            reject_auth(writer).await
+        }
+    }
+
+    /// Answer one step of an `AUTH LOGIN` exchange.
+    async fn auth_login(&mut self, command: &str, writer: &mut MockWriter) -> std::io::Result<()> {
+        if self.auth_stage == 1 {
+            // Username
+            if let Some(username) = decode_base64(command) {
+                if username == self.expected_user {
+                    self.auth_stage = 2;
+                    writer.write_all(b"334 UGFzc3dvcmQ6\r\n").await?;
+                } else {
+                    reject_auth(writer).await?;
+                    self.auth_stage = 0;
+                }
+            }
+        } else {
+            // Password
+            if self.should_fail_auth {
+                reject_auth(writer).await?;
+            } else if let Some(password) = decode_base64(command) {
+                if password == self.expected_pass {
+                    accept_auth(writer).await?;
+                } else {
+                    reject_auth(writer).await?;
+                }
+            }
+            self.auth_stage = 0;
+        }
+        Ok(())
+    }
+}
+
+/// Write the `235` acceptance line.
+async fn accept_auth(writer: &mut MockWriter) -> std::io::Result<()> {
+    writer.write_all(b"235 Authentication successful\r\n").await
+}
+
+/// Write the `535` rejection line.
+async fn reject_auth(writer: &mut MockWriter) -> std::io::Result<()> {
+    writer.write_all(b"535 Authentication failed\r\n").await
+}
+
+/// Decode one base64 field of an `AUTH LOGIN` exchange.
+fn decode_base64(field: &str) -> Option<String> {
+    let decoded = general_purpose::STANDARD.decode(field).ok()?;
+    Some(String::from_utf8_lossy(&decoded).into_owned())
+}
+
+/// Split an `AUTH PLAIN` parameter (base64 of `\0username\0password`).
+fn decode_plain(encoded: &str) -> Option<(String, String)> {
+    let decoded = decode_base64(encoded)?;
+    let parts: Vec<&str> = decoded.split('\0').collect();
+    match parts.as_slice() {
+        [_, username, password] => Some(((*username).to_string(), (*password).to_string())),
+        _ => None,
+    }
+}
+
+/// Whether the mock SMTP server accepts or rejects the AUTH exchange.
+#[derive(Clone, Copy)]
+enum MockAuth {
+    /// Accept the credentials the test configures.
+    Accept,
+    /// Reject every AUTH attempt, as a server with other credentials would.
+    Reject,
+}
+
 async fn start_mock_smtp_server(
     expected_username: &str,
     expected_password: &str,
-    should_fail_auth: bool,
+    auth: MockAuth,
 ) -> (SocketAddr, Arc<Mutex<Vec<CapturedEmail>>>) {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("mock SMTP listener binds");
+    let addr = listener.local_addr().expect("mock SMTP listener address");
     let emails = Arc::new(Mutex::new(Vec::new()));
-    let emails_clone = emails.clone();
-    let expected_user = expected_username.to_string();
-    let expected_pass = expected_password.to_string();
+    let session = MockSession {
+        expected_user: expected_username.to_string(),
+        expected_pass: expected_password.to_string(),
+        should_fail_auth: matches!(auth, MockAuth::Reject),
+        emails: Arc::clone(&emails),
+        current_email: CapturedEmail::default(),
+        in_data_mode: false,
+        auth_stage: 0,
+    };
 
     tokio::spawn(async move {
-        if let Ok((mut socket, _)) = listener.accept().await {
-            let (reader, mut writer) = socket.split();
-            let mut reader = BufReader::new(reader);
-
-            // Send greeting
-            writer
-                .write_all(b"220 mock.smtp.server ESMTP\r\n")
-                .await
-                .unwrap();
-
-            let mut in_data_mode = false;
-            let mut current_email = CapturedEmail {
-                from: String::new(),
-                to: String::new(),
-                body: String::new(),
-            };
-            let mut auth_stage = 0;
-
-            let mut line = String::new();
-            while reader.read_line(&mut line).await.unwrap() > 0 {
-                let line_trimmed = line.trim();
-
-                if in_data_mode {
-                    if line_trimmed == "." {
-                        in_data_mode = false;
-                        writer.write_all(b"250 OK\r\n").await.unwrap();
-                        emails_clone.lock().await.push(current_email);
-                        current_email = CapturedEmail {
-                            from: String::new(),
-                            to: String::new(),
-                            body: String::new(),
-                        };
-                    } else {
-                        current_email.body.push_str(&line);
-                    }
-                } else if line_trimmed.starts_with("EHLO") || line_trimmed.starts_with("HELO") {
-                    writer
-                        .write_all(b"250-mock.smtp.server\r\n250-AUTH PLAIN LOGIN\r\n250 OK\r\n")
-                        .await
-                        .unwrap();
-                } else if line_trimmed.starts_with("AUTH PLAIN") {
-                    if should_fail_auth {
-                        writer
-                            .write_all(b"535 Authentication failed\r\n")
-                            .await
-                            .unwrap();
-                    } else {
-                        // Decode base64 (format: \0username\0password)
-                        let encoded = &line_trimmed[11..];
-                        if let Ok(decoded) = general_purpose::STANDARD.decode(encoded) {
-                            let decoded_str = String::from_utf8_lossy(&decoded);
-                            let parts: Vec<&str> = decoded_str.split('\0').collect();
-                            if parts.len() == 3
-                                && parts[1] == expected_user
-                                && parts[2] == expected_pass
-                            {
-                                writer
-                                    .write_all(b"235 Authentication successful\r\n")
-                                    .await
-                                    .unwrap();
-                            } else {
-                                writer
-                                    .write_all(b"535 Authentication failed\r\n")
-                                    .await
-                                    .unwrap();
-                            }
-                        } else {
-                            writer
-                                .write_all(b"535 Authentication failed\r\n")
-                                .await
-                                .unwrap();
-                        }
-                    }
-                } else if line_trimmed == "AUTH LOGIN" {
-                    auth_stage = 1;
-                    writer.write_all(b"334 VXNlcm5hbWU6\r\n").await.unwrap();
-                } else if auth_stage == 1 {
-                    // Username
-                    if let Ok(decoded) = general_purpose::STANDARD.decode(line_trimmed) {
-                        let username = String::from_utf8_lossy(&decoded);
-                        if username == expected_user {
-                            auth_stage = 2;
-                            writer.write_all(b"334 UGFzc3dvcmQ6\r\n").await.unwrap();
-                        } else {
-                            writer
-                                .write_all(b"535 Authentication failed\r\n")
-                                .await
-                                .unwrap();
-                            auth_stage = 0;
-                        }
-                    }
-                } else if auth_stage == 2 {
-                    // Password
-                    if should_fail_auth {
-                        writer
-                            .write_all(b"535 Authentication failed\r\n")
-                            .await
-                            .unwrap();
-                    } else if let Ok(decoded) = general_purpose::STANDARD.decode(line_trimmed) {
-                        let password = String::from_utf8_lossy(&decoded);
-                        if password == expected_pass {
-                            writer
-                                .write_all(b"235 Authentication successful\r\n")
-                                .await
-                                .unwrap();
-                        } else {
-                            writer
-                                .write_all(b"535 Authentication failed\r\n")
-                                .await
-                                .unwrap();
-                        }
-                    }
-                    auth_stage = 0;
-                } else if let Some(rest) = line_trimmed.strip_prefix("MAIL FROM:") {
-                    current_email.from = rest.trim().to_string();
-                    writer.write_all(b"250 OK\r\n").await.unwrap();
-                } else if let Some(rest) = line_trimmed.strip_prefix("RCPT TO:") {
-                    current_email.to = rest.trim().to_string();
-                    writer.write_all(b"250 OK\r\n").await.unwrap();
-                } else if line_trimmed == "DATA" {
-                    in_data_mode = true;
-                    writer
-                        .write_all(b"354 Start mail input; end with <CRLF>.<CRLF>\r\n")
-                        .await
-                        .unwrap();
-                } else if line_trimmed == "QUIT" {
-                    writer.write_all(b"221 Bye\r\n").await.unwrap();
-                    break;
-                }
-
-                line.clear();
-            }
+        if let Ok((socket, _)) = listener.accept().await {
+            session.run(socket).await.expect("mock SMTP session");
         }
     });
 
@@ -203,35 +253,51 @@ async fn start_mock_smtp_server(
 }
 
 async fn start_rejecting_smtp_server(response_text: &str) -> SocketAddr {
-    let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let addr = listener.local_addr().unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("mock SMTP listener binds");
+    let addr = listener.local_addr().expect("mock SMTP listener address");
     let response_text = response_text.to_string();
     tokio::spawn(async move {
-        let (mut socket, _) = listener.accept().await.unwrap();
-        let (reader, mut writer) = socket.split();
+        let (socket, _) = listener
+            .accept()
+            .await
+            .expect("mock SMTP server accepts a client");
+        let (reader, mut writer) = tokio::io::split(socket);
         let mut reader = BufReader::new(reader);
         writer
             .write_all(b"220 mock.smtp.server ESMTP\r\n")
             .await
-            .unwrap();
+            .expect("mock SMTP server writes the greeting");
         let mut line = String::new();
-        while reader.read_line(&mut line).await.unwrap() > 0 {
+        while reader
+            .read_line(&mut line)
+            .await
+            .expect("mock SMTP server reads a command")
+            > 0
+        {
             let command = line.trim();
             if command.starts_with("EHLO") || command.starts_with("HELO") {
                 writer
                     .write_all(b"250-mock.smtp.server\r\n250 OK\r\n")
                     .await
-                    .unwrap();
+                    .expect("mock SMTP server answers EHLO");
             } else if command.starts_with("RCPT TO:") {
                 writer
                     .write_all(format!("550 {response_text}\r\n").as_bytes())
                     .await
-                    .unwrap();
+                    .expect("mock SMTP server rejects the recipient");
             } else if command == "QUIT" {
-                writer.write_all(b"221 Bye\r\n").await.unwrap();
+                writer
+                    .write_all(b"221 Bye\r\n")
+                    .await
+                    .expect("mock SMTP server answers QUIT");
                 break;
             } else {
-                writer.write_all(b"250 OK\r\n").await.unwrap();
+                writer
+                    .write_all(b"250 OK\r\n")
+                    .await
+                    .expect("mock SMTP server acknowledges a command");
             }
             line.clear();
         }
@@ -241,7 +307,7 @@ async fn start_rejecting_smtp_server(response_text: &str) -> SocketAddr {
 
 #[tokio::test]
 async fn sends_with_auth_plain_and_captures_the_reset_message() {
-    let (addr, emails) = start_mock_smtp_server("testuser", "testpass", false).await;
+    let (addr, emails) = start_mock_smtp_server("testuser", "testpass", MockAuth::Accept).await;
 
     let config = MailConfig {
         enabled: true,
@@ -286,7 +352,7 @@ async fn sends_with_auth_plain_and_captures_the_reset_message() {
 
 #[tokio::test]
 async fn sends_with_auth_login() {
-    let (addr, emails) = start_mock_smtp_server("loginuser", "loginpass", false).await;
+    let (addr, emails) = start_mock_smtp_server("loginuser", "loginpass", MockAuth::Accept).await;
 
     let config = MailConfig {
         enabled: true,
@@ -323,7 +389,7 @@ async fn sends_with_auth_login() {
 
 #[tokio::test]
 async fn wrong_credentials_return_a_transport_error() {
-    let (addr, _) = start_mock_smtp_server("rightuser", "rightpass", true).await;
+    let (addr, _) = start_mock_smtp_server("rightuser", "rightpass", MockAuth::Reject).await;
 
     let config = MailConfig {
         enabled: true,
@@ -508,8 +574,7 @@ async fn configured_from_and_reply_to_mailboxes_are_validated_at_startup() {
         config.from = Some(from.into());
         config.reply_to = reply_to.map(str::to_string);
         let error = SmtpMailer::from_config(&config)
-            .err()
-            .expect("invalid configured mailbox must fail startup");
+            .expect_err("invalid configured mailbox must fail startup");
         assert!(matches!(error, MailError::Configuration(_)));
         assert!(error.to_string().contains(expected), "{error}");
         assert!(!error.to_string().contains("not-a-mailbox"));

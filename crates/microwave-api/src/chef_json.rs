@@ -13,6 +13,7 @@ use axum::Json;
 use serde::de::DeserializeOwned;
 
 /// A JSON body extractor whose rejections use the Chef error envelope.
+#[derive(Debug)]
 pub struct ChefJson<T>(pub T);
 
 impl<S, T> FromRequest<S> for ChefJson<T>
@@ -37,6 +38,7 @@ where
 /// non-JSON content type, is answered with `406 Not Acceptable`. Once the
 /// media types agree, malformed payloads keep the usual `400 {"error":
 /// ["invalid JSON"]}` envelope.
+#[derive(Debug)]
 pub struct NegotiatedChefJson<T>(pub T);
 
 impl<S, T> FromRequest<S> for NegotiatedChefJson<T>
@@ -94,14 +96,13 @@ fn accepts_json(headers: &HeaderMap) -> bool {
             let mut parts = range.split(';');
             let media_type = parts.next().unwrap_or_default().trim();
             let quality = parts
-                .filter_map(|parameter| {
+                .find_map(|parameter| {
                     let (name, value) = parameter.trim().split_once('=')?;
                     name.trim()
                         .eq_ignore_ascii_case("q")
                         .then(|| value.trim().parse::<f32>().ok())
                         .flatten()
                 })
-                .next()
                 .unwrap_or(1.0);
             quality > 0.0 && media_type_accepts_json(media_type)
         }) {

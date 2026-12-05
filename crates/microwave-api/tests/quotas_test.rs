@@ -1,3 +1,6 @@
+//! Organization quotas for nodes, cookbook versions, environments, roles and
+//! policy revisions.
+
 mod support;
 
 use axum::body::Body;
@@ -6,6 +9,7 @@ use microwave_config::{Config, OrgQuotas};
 use microwave_crypto::SignVersion;
 use microwave_store::{Org, QuotaRepository};
 use serde_json::{json, Value};
+use std::sync::Arc;
 use tower::ServiceExt;
 
 fn config() -> Config {
@@ -32,7 +36,7 @@ async fn request(
             user,
         ))
         .await
-        .unwrap();
+        .expect("the router handles the signed request");
     let status = response.status();
     let value = support::response_json(response).await;
     (status, value)
@@ -49,13 +53,21 @@ async fn org_with(app: &axum::Router, state: &microwave_api::AppState, name: &st
                 "pivotal",
             )
             .await;
-            assert_eq!(status, StatusCode::CREATED);
+            assert_eq!(
+                status,
+                StatusCode::CREATED,
+                "creating the acme fixture organization must succeed"
+            );
         }
         other => {
             support::add_org(state, other).await;
         }
     }
-    state.sqlite().find_org(name).unwrap().unwrap()
+    state
+        .sqlite()
+        .find_org(name)
+        .expect("the organization lookup runs")
+        .expect("the fixture organization exists")
 }
 
 const NODE: &[u8] = br#"{"name":"web1","run_list":["recipe[apache]"]}"#;
@@ -140,9 +152,15 @@ async fn commit_checksum(app: &axum::Router, checksum: &str) {
         "pivotal",
     )
     .await;
-    assert_eq!(status, StatusCode::CREATED);
+    assert_eq!(
+        status,
+        StatusCode::CREATED,
+        "creating the sandbox must succeed"
+    );
     if let Some(url) = created["checksums"][checksum]["url"].as_str() {
-        let path = url.strip_prefix("http://0.0.0.0:8000").unwrap();
+        let path = url
+            .strip_prefix("http://0.0.0.0:8000")
+            .expect("the sandbox checksum url names this server");
         let response = app
             .clone()
             .oneshot(
@@ -150,13 +168,19 @@ async fn commit_checksum(app: &axum::Router, checksum: &str) {
                     .method("PUT")
                     .uri(path)
                     .body(Body::from("hello"))
-                    .unwrap(),
+                    .expect("the request builder accepts the body"),
             )
             .await
-            .unwrap();
-        assert_eq!(response.status(), StatusCode::OK);
+            .expect("the router handles the checksum upload");
+        assert_eq!(
+            response.status(),
+            StatusCode::OK,
+            "uploading the checksum must succeed"
+        );
     }
-    let sandbox_id = created["sandbox_id"].as_str().unwrap();
+    let sandbox_id = created["sandbox_id"]
+        .as_str()
+        .expect("the sandbox response carries an id");
     let (status, _) = request(
         app,
         "PUT",
@@ -165,7 +189,11 @@ async fn commit_checksum(app: &axum::Router, checksum: &str) {
         "pivotal",
     )
     .await;
-    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "committing the sandbox must succeed"
+    );
 }
 
 async fn upload_cookbook(app: &axum::Router, name: &str, version: &str) -> (StatusCode, Value) {
@@ -421,8 +449,8 @@ async fn no_cross_organization_bleed() {
 #[tokio::test]
 async fn the_rejection_is_counted() {
     let state = support::state_with_config(config());
-    let metrics = state.metrics.clone();
-    state.sqlite().set_metrics(metrics.clone());
+    let metrics = Arc::clone(&state.metrics);
+    state.sqlite().set_metrics(Arc::clone(&metrics));
     let app = support::app(state.clone());
     let org = org_with(&app, &state, "acme").await;
     state.sqlite().set_org_quotas(

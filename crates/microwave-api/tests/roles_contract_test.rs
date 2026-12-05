@@ -1,3 +1,6 @@
+//! Role document normalization, run-list handling, name rules and content
+//! negotiation.
+
 mod support;
 
 use axum::http::{HeaderName, HeaderValue, StatusCode};
@@ -17,8 +20,12 @@ async fn create_org(app: &axum::Router) {
             "pivotal",
         ))
         .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::CREATED);
+        .expect("the router handles the organization create request");
+    assert_eq!(
+        response.status(),
+        StatusCode::CREATED,
+        "creating the acme fixture organization must succeed"
+    );
 }
 
 async fn request(app: &axum::Router, method: &str, path: &str, body: &[u8]) -> Response {
@@ -31,7 +38,7 @@ async fn request(app: &axum::Router, method: &str, path: &str, body: &[u8]) -> R
             "pivotal",
         ))
         .await
-        .unwrap()
+        .expect("the router handles the signed request")
 }
 
 async fn request_with_headers(
@@ -44,17 +51,29 @@ async fn request_with_headers(
     let mut request = support::signed_request(method, path, body, SignVersion::V1_3, "pivotal");
     for (name, value) in headers {
         request.headers_mut().insert(
-            HeaderName::from_bytes(name.as_bytes()).unwrap(),
-            HeaderValue::from_str(value).unwrap(),
+            HeaderName::from_bytes(name.as_bytes()).expect("the test header name is valid"),
+            HeaderValue::from_str(value).expect("the test header value is valid"),
         );
     }
-    app.clone().oneshot(request).await.unwrap()
+    app.clone()
+        .oneshot(request)
+        .await
+        .expect("the router handles the signed request")
 }
 
 async fn assert_error(response: Response, status: StatusCode, message: &str) {
-    assert_eq!(response.status(), status);
+    assert_eq!(
+        response.status(),
+        status,
+        "expected status {status}, got {}",
+        response.status()
+    );
     let body = support::response_json(response).await;
-    assert_eq!(body, json!({ "error": [message] }));
+    assert_eq!(
+        body,
+        json!({ "error": [message] }),
+        "expected the Chef error envelope carrying {message:?}, got {body}"
+    );
 }
 
 #[tokio::test]

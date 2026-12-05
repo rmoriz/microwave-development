@@ -62,49 +62,46 @@ pub(crate) async fn build_manifest(
     let mut blobs = Vec::new();
     let mut all_files = Vec::with_capacity(args.files.len());
     for file in &args.files {
-        let checksum = match &file.content_base64 {
-            Some(encoded) => {
-                let bytes = STANDARD
-                    .decode(encoded)
-                    .map_err(|error| format!("invalid base64 for '{}': {error}", file.path))?;
-                decoded_total = decoded_total.saturating_add(bytes.len());
-                if decoded_total > ctx.max_upload_bytes {
-                    return Err(format!(
-                        "Decoded upload exceeds max_upload_bytes ({})",
-                        ctx.max_upload_bytes
-                    ));
-                }
-                let checksum = microwave_objectstore::md5_hex(&bytes);
-                blobs.push((checksum.clone(), bytes));
-                checksum
+        let checksum = if let Some(encoded) = &file.content_base64 {
+            let bytes = STANDARD
+                .decode(encoded)
+                .map_err(|error| format!("invalid base64 for '{}': {error}", file.path))?;
+            decoded_total = decoded_total.saturating_add(bytes.len());
+            if decoded_total > ctx.max_upload_bytes {
+                return Err(format!(
+                    "Decoded upload exceeds max_upload_bytes ({})",
+                    ctx.max_upload_bytes
+                ));
             }
-            None => {
-                let checksum = file.checksum.clone().ok_or_else(|| {
-                    format!("file '{}' needs content_base64 or a checksum", file.path)
-                })?;
-                if !is_lowercase_md5(&checksum) {
-                    return Err(format!(
-                        "file '{}' has an invalid checksum '{checksum}'",
-                        file.path
-                    ));
-                }
-                if !ctx
-                    .state
-                    .store
-                    .checksum_exists(&ctx.org.id, &checksum)
-                    .await
-                    .map_err(|error| {
-                        tracing::error!(%error, "mcp cookbook upload checksum lookup failed");
-                        "internal error".to_string()
-                    })?
-                {
-                    return Err(format!(
-                        "file '{}' references checksum {checksum}, which has not been uploaded",
-                        file.path
-                    ));
-                }
-                checksum
+            let checksum = microwave_objectstore::md5_hex(&bytes);
+            blobs.push((checksum.clone(), bytes));
+            checksum
+        } else {
+            let checksum = file.checksum.clone().ok_or_else(|| {
+                format!("file '{}' needs content_base64 or a checksum", file.path)
+            })?;
+            if !is_lowercase_md5(&checksum) {
+                return Err(format!(
+                    "file '{}' has an invalid checksum '{checksum}'",
+                    file.path
+                ));
             }
+            if !ctx
+                .state
+                .store
+                .checksum_exists(&ctx.org.id, &checksum)
+                .await
+                .map_err(|error| {
+                    tracing::error!(%error, "mcp cookbook upload checksum lookup failed");
+                    "internal error".to_string()
+                })?
+            {
+                return Err(format!(
+                    "file '{}' references checksum {checksum}, which has not been uploaded",
+                    file.path
+                ));
+            }
+            checksum
         };
 
         all_files.push(json!({

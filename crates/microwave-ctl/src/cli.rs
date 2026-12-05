@@ -7,16 +7,23 @@ use std::path::PathBuf;
     version,
     about = "Microwave Server operational CLI"
 )]
+/// Command line for `microwave-ctl`, shared with the `chef-server-ctl` alias.
 pub struct Cli {
     /// Path to a TOML configuration file.
     #[arg(long, global = true, value_name = "PATH", allow_hyphen_values = true)]
     pub config: Option<PathBuf>,
 
+    /// Subcommand to run.
     #[command(subcommand)]
     pub command: Command,
 }
 
+/// Value of the `maintenance` subcommand.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "the CLI maintenance verbs are a closed set; a new verb is a deliberate breaking change"
+)]
 pub enum MaintenanceAction {
     /// Enable maintenance mode.
     On,
@@ -26,7 +33,12 @@ pub enum MaintenanceAction {
     Status,
 }
 
+/// On-disk layout `backup` writes and `restore` reads.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "the backup formats are a closed set; each has exactly one writer and reader"
+)]
 pub enum BackupFormat {
     /// A directory containing the database snapshot/dump and a bookshelf copy.
     Directory,
@@ -34,7 +46,12 @@ pub enum BackupFormat {
     Tar,
 }
 
+/// Action the `service` subcommand performs on the configured unit.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "the service verbs are a closed set; a new verb is a deliberate breaking change"
+)]
 pub enum ServiceAction {
     /// Start the configured systemd unit.
     Start,
@@ -48,7 +65,13 @@ pub enum ServiceAction {
     Tail,
 }
 
+/// Every subcommand the CLI accepts, including the upstream compatibility
+/// aliases that map onto the operational commands.
 #[derive(Debug, Subcommand)]
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "the CLI command set is closed; a new subcommand is a deliberate breaking change"
+)]
 pub enum Command {
     /// Print the CLI version.
     Version,
@@ -89,9 +112,15 @@ pub enum Command {
     /// List usernames.
     UserList,
     /// Show a user.
-    UserShow { name: String },
+    UserShow {
+        /// Username.
+        name: String,
+    },
     /// Delete a user.
-    UserDelete { name: String },
+    UserDelete {
+        /// Username.
+        name: String,
+    },
 
     /// Create an organization and apply the default authorization policy.
     ///
@@ -124,24 +153,49 @@ pub enum Command {
     /// List organizations.
     OrgList,
     /// Show an organization and its members.
-    OrgShow { name: String },
+    OrgShow {
+        /// Organization name.
+        name: String,
+    },
     /// Delete an organization.
-    OrgDelete { name: String },
+    OrgDelete {
+        /// Organization name.
+        name: String,
+    },
 
     /// Associate a user with an organization.
-    OrgUserAdd { org: String, user: String },
+    OrgUserAdd {
+        /// Organization name.
+        org: String,
+        /// Username.
+        user: String,
+    },
     /// Remove a user from an organization.
-    OrgUserRemove { org: String, user: String },
+    OrgUserRemove {
+        /// Organization name.
+        org: String,
+        /// Username.
+        user: String,
+    },
 
     /// Grant a user platform administrator (server-admin) privileges.
-    GrantServerAdminPermissions { user: String },
+    GrantServerAdminPermissions {
+        /// Username.
+        user: String,
+    },
     /// Remove platform administrator (server-admin) privileges from a user.
-    RemoveServerAdminPermissions { user: String },
+    RemoveServerAdminPermissions {
+        /// Username.
+        user: String,
+    },
     /// List users with platform administrator (server-admin) privileges.
     ListServerAdmins,
 
     /// Generate and set a new password, printing it once.
-    Password { user: String },
+    Password {
+        /// Username.
+        user: String,
+    },
 
     /// Create a new client key. The private key is printed once.
     AddClientKey {
@@ -342,7 +396,7 @@ pub enum Command {
         foreground: bool,
     },
 
-    /// Alias for `service start`. Accepts the upstream optional SERVICE_NAME.
+    /// Alias for `service start`. Accepts the upstream optional `SERVICE_NAME`.
     Start {
         /// Upstream service name. Treated as the systemd unit when `--unit` is
         /// omitted.
@@ -355,7 +409,7 @@ pub enum Command {
         #[arg(long)]
         foreground: bool,
     },
-    /// Alias for `service stop`. Accepts the upstream optional SERVICE_NAME.
+    /// Alias for `service stop`. Accepts the upstream optional `SERVICE_NAME`.
     Stop {
         /// Upstream service name. Treated as the systemd unit when `--unit` is
         /// omitted.
@@ -364,7 +418,7 @@ pub enum Command {
         #[arg(long, value_name = "UNIT")]
         unit: Option<String>,
     },
-    /// Alias for `service restart`. Accepts the upstream optional SERVICE_NAME.
+    /// Alias for `service restart`. Accepts the upstream optional `SERVICE_NAME`.
     Restart {
         /// Upstream service name. Treated as the systemd unit when `--unit` is
         /// omitted.
@@ -376,7 +430,7 @@ pub enum Command {
     /// Legitimately reload the object store and the tenant map without a
     /// restart. Validates the tenant map and credentials locally, signals the
     /// server, and waits for the outcome. Accepts the upstream optional
-    /// SERVICE_NAME.
+    /// `SERVICE_NAME`.
     Reload {
         /// Upstream service name. Treated as the systemd unit when `--unit` is
         /// omitted.
@@ -387,7 +441,7 @@ pub enum Command {
     },
     /// Send SIGHUP to the service. This stays a full `systemctl restart`; use
     /// `reload` for a real reload without a restart. Accepts the upstream
-    /// optional SERVICE_NAME.
+    /// optional `SERVICE_NAME`.
     Hup {
         /// Upstream service name. Treated as the systemd unit when `--unit` is
         /// omitted.
@@ -396,7 +450,7 @@ pub enum Command {
         #[arg(long, value_name = "UNIT")]
         unit: Option<String>,
     },
-    /// Alias for `service tail`. Accepts the upstream optional SERVICE_NAME.
+    /// Alias for `service tail`. Accepts the upstream optional `SERVICE_NAME`.
     Tail {
         /// Upstream service name. Treated as the systemd unit when `--unit` is
         /// omitted.

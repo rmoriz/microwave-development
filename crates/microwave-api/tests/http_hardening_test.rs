@@ -30,8 +30,8 @@ fn state_with_trusted_proxies(trusted: &[&str]) -> AppState {
 
 fn with_header(request: &mut Request<Body>, name: &str, value: &str) {
     request.headers_mut().insert(
-        HeaderName::from_bytes(name.as_bytes()).unwrap(),
-        HeaderValue::from_str(value).unwrap(),
+        HeaderName::from_bytes(name.as_bytes()).expect("header name is valid"),
+        HeaderValue::from_str(value).expect("header value is valid"),
     );
 }
 
@@ -44,11 +44,14 @@ async fn get(app: &Router, path: &str, headers: &[(&str, &str)]) -> Response {
         .method("GET")
         .uri(path)
         .body(Body::empty())
-        .unwrap();
+        .expect("request body is valid");
     for (name, value) in headers {
         with_header(&mut request, name, value);
     }
-    app.clone().oneshot(request).await.unwrap()
+    app.clone()
+        .oneshot(request)
+        .await
+        .expect("router accepts the request")
 }
 
 /// Signed `GET /users` URL for `alice`, using the supplied forwarding headers.
@@ -72,10 +75,17 @@ async fn listed_users_url(
     if let Some(peer) = peer {
         with_peer(&mut request, peer);
     }
-    let response = app.clone().oneshot(request).await.unwrap();
-    assert_eq!(response.status(), StatusCode::OK);
+    let response = app
+        .clone()
+        .oneshot(request)
+        .await
+        .expect("router accepts the request");
+    assert_eq!(response.status(), StatusCode::OK, "users should be listed");
     let body: Value = support::response_json(response).await;
-    body["alice"].as_str().unwrap().to_string()
+    body["alice"]
+        .as_str()
+        .expect("listed user carries a url")
+        .to_string()
 }
 
 // ---------------------------------------------------------------------------
@@ -128,7 +138,10 @@ struct SharedWriter(Arc<Mutex<Vec<u8>>>);
 
 impl Write for SharedWriter {
     fn write(&mut self, buffer: &[u8]) -> std::io::Result<usize> {
-        self.0.lock().unwrap().extend_from_slice(buffer);
+        self.0
+            .lock()
+            .expect("test mutex is not poisoned")
+            .extend_from_slice(buffer);
         Ok(buffer.len())
     }
 
@@ -148,7 +161,7 @@ impl<'a> MakeWriter<'a> for SharedWriter {
 #[tokio::test]
 async fn access_log_records_the_request_id_and_response_fields() {
     let captured = Arc::new(Mutex::new(Vec::new()));
-    let writer = SharedWriter(captured.clone());
+    let writer = SharedWriter(Arc::clone(&captured));
     tracing_subscriber::fmt()
         .with_ansi(false)
         .with_writer(move || writer.clone())
@@ -290,22 +303,26 @@ async fn forwarded_host_with_userinfo_is_rejected() {
 async fn body_bytes(response: Response) -> Vec<u8> {
     axum::body::to_bytes(response.into_body(), usize::MAX)
         .await
-        .unwrap()
+        .expect("response body collects")
         .to_vec()
 }
 
 fn gunzip(bytes: &[u8]) -> String {
     let mut decoder = GzDecoder::new(bytes);
-    let mut decoded = String::new();
-    decoder.read_to_string(&mut decoded).unwrap();
-    decoded
+    let mut output = String::new();
+    decoder
+        .read_to_string(&mut output)
+        .expect("gzip body decodes");
+    output
 }
 
 fn inflate(bytes: &[u8]) -> String {
     let mut decoder = ZlibDecoder::new(bytes);
-    let mut decoded = String::new();
-    decoder.read_to_string(&mut decoded).unwrap();
-    decoded
+    let mut output = String::new();
+    decoder
+        .read_to_string(&mut output)
+        .expect("deflate body decodes");
+    output
 }
 
 #[tokio::test]

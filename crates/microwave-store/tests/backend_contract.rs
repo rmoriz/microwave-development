@@ -1,7 +1,7 @@
 //! Compile-time proof that `SqliteStore` satisfies the complete
 //! backend-neutral contract, plus a few calls through `dyn MetadataStore`.
 
-use microwave_store::{MetadataStore, Org, SqliteStore};
+use microwave_store::{Frozen, MetadataStore, Org, SqliteStore};
 use std::future::Future;
 use std::pin::pin;
 use std::sync::Arc;
@@ -54,9 +54,11 @@ fn contract_methods_are_usable_through_a_trait_object() {
 }
 
 fn cookbook_store() -> (Arc<dyn MetadataStore>, Org) {
-    let store: Arc<dyn MetadataStore> = Arc::new(SqliteStore::open_in_memory().unwrap());
-    let org = block_on(store.create_org("acme", "Acme Corp")).unwrap();
-    block_on(store.create_container_for_org(&org.id, "cookbooks")).unwrap();
+    let store: Arc<dyn MetadataStore> =
+        Arc::new(SqliteStore::open_in_memory().expect("open in-memory store"));
+    let org = block_on(store.create_org("acme", "Acme Corp")).expect("create acme org");
+    block_on(store.create_container_for_org(&org.id, "cookbooks"))
+        .expect("create cookbooks container");
     (store, org)
 }
 
@@ -65,7 +67,7 @@ fn create_cookbook(
     org: &Org,
     version: &str,
     checksums: &[String],
-    frozen: bool,
+    frozen: Frozen,
 ) -> microwave_store::StoredCookbookVersion {
     block_on(store.create_cookbook_version(
         &org.id,
@@ -76,7 +78,7 @@ fn create_cookbook(
         frozen,
         &org.authz_id,
     ))
-    .unwrap()
+    .expect("create cookbook version")
 }
 
 #[test]
@@ -92,7 +94,7 @@ fn metadata_store_is_usable_behind_arc() {
 #[test]
 fn cookbook_create_persists_frozen() {
     let (store, org) = cookbook_store();
-    let created = create_cookbook(&store, &org, "1.0.0", &[], true);
+    let created = create_cookbook(&store, &org, "1.0.0", &[], Frozen::Yes);
     assert!(created.frozen);
 
     let found = block_on(store.find_cookbook_version(&org.id, "apt", "1.0.0"))
@@ -109,7 +111,7 @@ fn cookbook_create_persists_frozen() {
 #[test]
 fn cookbook_update_persists_frozen_and_returns_purged_checksums() {
     let (store, org) = cookbook_store();
-    let created = create_cookbook(&store, &org, "1.0.0", &[], false);
+    let created = create_cookbook(&store, &org, "1.0.0", &[], Frozen::No);
     assert!(!created.frozen);
 
     let (updated, purged) = block_on(store.update_cookbook_version(
@@ -118,13 +120,13 @@ fn cookbook_update_persists_frozen_and_returns_purged_checksums() {
         "1.0.0",
         "{\"updated\":true}",
         &[],
-        true,
+        Frozen::Yes,
         &org.authz_id,
     ))
     .unwrap();
     assert!(updated.frozen);
     assert_eq!(updated.manifest, "{\"updated\":true}");
-    assert!(purged.is_empty());
+    assert_eq!(purged, Vec::<std::string::String>::new());
 
     let found = block_on(store.find_cookbook_version(&org.id, "apt", "1.0.0"))
         .unwrap()
@@ -143,8 +145,8 @@ fn cookbook_list_groups_checksums_by_version() {
         block_on(store.commit_sandbox(&org.id, &sandbox_id)).unwrap();
     }
 
-    create_cookbook(&store, &org, "1.0.0", &checksums_a, false);
-    create_cookbook(&store, &org, "2.0.0", &checksums_b, false);
+    create_cookbook(&store, &org, "1.0.0", &checksums_a, Frozen::No);
+    create_cookbook(&store, &org, "2.0.0", &checksums_b, Frozen::No);
 
     let listed = block_on(store.list_cookbook_versions(&org.id)).unwrap();
     assert_eq!(listed.len(), 2);
@@ -164,7 +166,7 @@ fn cookbook_delete_returns_deleted_record_and_purges_checksums() {
         .unwrap()
         .is_some());
 
-    let created = create_cookbook(&store, &org, "1.0.0", &checksums, true);
+    let created = create_cookbook(&store, &org, "1.0.0", &checksums, Frozen::Yes);
     let (deleted, purged) =
         block_on(store.delete_cookbook_version(&org.id, "apt", "1.0.0")).unwrap();
 

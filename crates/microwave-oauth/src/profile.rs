@@ -12,7 +12,7 @@ use microwave_crypto::{hash_password, verify_password, PasswordHash};
 use microwave_store::{ActorType, UserPatch};
 use serde_json::json;
 
-pub async fn show(
+pub(crate) async fn show(
     State(state): State<OAuthState>,
     headers: HeaderMap,
 ) -> Result<Response, OAuthError> {
@@ -66,7 +66,7 @@ pub async fn show(
     Ok(page_with_token("Profile", &body, &csrf).into_response())
 }
 
-pub async fn update(
+pub(crate) async fn update(
     State(state): State<OAuthState>,
     headers: HeaderMap,
     request: Request,
@@ -152,7 +152,7 @@ async fn normalize_default_key(
     Ok(())
 }
 
-pub async fn change_password(
+pub(crate) async fn change_password(
     State(state): State<OAuthState>,
     headers: HeaderMap,
     request: Request,
@@ -200,7 +200,7 @@ pub async fn change_password(
     Ok(redirect("/id/profile"))
 }
 
-pub async fn email(
+pub(crate) async fn email(
     State(state): State<OAuthState>,
     headers: HeaderMap,
 ) -> Result<Response, OAuthError> {
@@ -215,7 +215,7 @@ pub async fn email(
     Ok(page("Email", &body).into_response())
 }
 
-pub async fn regen_key(
+pub(crate) async fn regen_key(
     State(state): State<OAuthState>,
     headers: HeaderMap,
 ) -> Result<Response, OAuthError> {

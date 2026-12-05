@@ -1,11 +1,11 @@
 use async_trait::async_trait;
 use chrono::{DateTime, Utc};
 use microwave_store::{
-    ActorKey, ActorType, AuthzRepository, Client, IdentityRepository, Org, Principal, StoreError,
-    User, UserPatch, UserProfile,
+    ActorKey, ActorType, Admin, AuthzRepository, Client, IdentityRepository, Org, Principal,
+    RecoveryAuthentication, StoreError, User, UserPatch, UserProfile, Validator,
 };
-use sqlx::postgres::PgRow;
-use sqlx::Row;
+use sqlx::postgres::{PgPool, PgRow, Postgres};
+use sqlx::{Row, Transaction};
 
 use crate::store::{db, new_id, now, unique, PostgresStore};
 
@@ -70,15 +70,14 @@ fn key_is_expired(expires_at: &str) -> bool {
     if expires_at == "infinity" {
         return false;
     }
-    match DateTime::parse_from_rfc3339(expires_at) {
-        Ok(expires_at) => expires_at.with_timezone(&Utc) <= Utc::now(),
-        Err(_) => {
-            tracing::warn!(
-                expires_at,
-                "unparseable actor key expiry; treating the key as expired"
-            );
-            true
-        }
+    if let Ok(expires_at) = DateTime::parse_from_rfc3339(expires_at) {
+        expires_at.with_timezone(&Utc) <= Utc::now()
+    } else {
+        tracing::warn!(
+            expires_at,
+            "unparseable actor key expiry; treating the key as expired"
+        );
+        true
     }
 }
 
@@ -96,8 +95,241 @@ const USER_COLUMNS: &str = "id, authz_id, username, email, password_hash, passwo
      hash_type, admin, recovery_authentication_enabled, external_authentication_uid, \
      display_name, first_name, middle_name, last_name, created_at, updated_at";
 
+/// Copy a container's actor and group ACL onto a new authz target.
+async fn inherit_container_acl(
+    transaction: &mut Transaction<'_, Postgres>,
+    target_authz_id: &str,
+    container_authz_id: &str,
+) -> Result<(), StoreError> {
+    sqlx::query(
+        "INSERT INTO authz_acl_actor (target_authz_id, permission, actor_authz_id)
+         SELECT $1, permission, actor_authz_id
+         FROM authz_acl_actor WHERE target_authz_id = $2
+         ON CONFLICT DO NOTHING",
+    )
+    .bind(target_authz_id)
+    .bind(container_authz_id)
+    .execute(&mut **transaction)
+    .await
+    .map_err(db)?;
+    sqlx::query(
+        "INSERT INTO authz_acl_group (target_authz_id, permission, group_authz_id)
+         SELECT $1, permission, group_authz_id
+         FROM authz_acl_group WHERE target_authz_id = $2
+         ON CONFLICT DO NOTHING",
+    )
+    .bind(target_authz_id)
+    .bind(container_authz_id)
+    .execute(&mut **transaction)
+    .await
+    .map_err(db)?;
+    Ok(())
+}
+
+/// Add an actor to an org group, skipping groups the org does not have.
+async fn add_to_org_group(
+    transaction: &mut Transaction<'_, Postgres>,
+    org_id: &str,
+    group_name: &str,
+    actor_authz_id: &str,
+) -> Result<(), StoreError> {
+    let group_authz_id: Option<String> =
+        sqlx::query_scalar("SELECT authz_id FROM groups WHERE org_id = $1 AND name = $2")
+            .bind(org_id)
+            .bind(group_name)
+            .fetch_optional(&mut **transaction)
+            .await
+            .map_err(db)?;
+    if let Some(group_authz_id) = group_authz_id {
+        sqlx::query(
+            "INSERT INTO authz_group_actors (group_authz_id, actor_authz_id)
+             VALUES ($1, $2)
+             ON CONFLICT DO NOTHING",
+        )
+        .bind(group_authz_id)
+        .bind(actor_authz_id)
+        .execute(&mut **transaction)
+        .await
+        .map_err(db)?;
+    }
+    Ok(())
+}
+
+/// Columns written for a new `users` row.
+struct NewUserRow<'a> {
+    /// Generated row id.
+    id: &'a str,
+    /// Generated authz entity id.
+    authz_id: &'a str,
+    /// Unique login name.
+    username: &'a str,
+    /// Lower-cased email address, if the account has one.
+    email: Option<&'a str>,
+    /// Stored password hash.
+    password_hash: &'a str,
+    /// Salt paired with `password_hash`.
+    password_salt: &'a str,
+    /// Hash algorithm name, such as `sha256`.
+    hash_type: &'a str,
+    /// Whether the account is a server administrator.
+    admin: bool,
+    /// Whether password recovery authentication is enabled.
+    recovery: bool,
+    /// Names and external authentication uid of the account.
+    profile: &'a UserProfile,
+    /// RFC 3339 creation timestamp, also written as `updated_at`.
+    timestamp: &'a str,
+}
+
+/// Insert the account row itself; the authorization rows follow separately.
+async fn insert_user_row(
+    transaction: &mut Transaction<'_, Postgres>,
+    row: &NewUserRow<'_>,
+) -> Result<(), StoreError> {
+    sqlx::query(
+        "INSERT INTO users
+         (id, authz_id, username, email, password_hash, password_salt, hash_type,
+          admin, recovery_authentication_enabled, external_authentication_uid,
+          display_name, first_name, middle_name, last_name, created_at, updated_at)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $15)",
+    )
+    .bind(row.id)
+    .bind(row.authz_id)
+    .bind(row.username)
+    .bind(row.email)
+    .bind(row.password_hash)
+    .bind(row.password_salt)
+    .bind(row.hash_type)
+    .bind(row.admin)
+    .bind(row.recovery)
+    .bind(&row.profile.external_authentication_uid)
+    .bind(&row.profile.display_name)
+    .bind(&row.profile.first_name)
+    .bind(&row.profile.middle_name)
+    .bind(&row.profile.last_name)
+    .bind(row.timestamp)
+    .execute(&mut **transaction)
+    .await
+    .map_err(|error| {
+        unique(
+            error,
+            "Username or email address already in use.".to_string(),
+        )
+    })?;
+    Ok(())
+}
+
+/// Authorization rows attached to a freshly inserted user.
+struct NewUserAuthz<'a> {
+    /// Authz entity of the new user.
+    authz_id: &'a str,
+    /// Row id of the new user, used as the `actor_keys.actor_id`.
+    user_id: &'a str,
+    /// Authz entity of the global `users` container whose ACL is inherited.
+    users_container_authz_id: &'a str,
+    /// Authz entity of the `server-admins` group.
+    server_admins_authz_id: &'a str,
+    /// Whether the user joins the `server-admins` group.
+    admin: bool,
+    /// Creator that also receives every permission on the new user.
+    creator_authz_id: Option<&'a str>,
+    /// Default actor key to register alongside the user.
+    public_key: Option<&'a str>,
+    /// RFC 3339 creation timestamp.
+    timestamp: &'a str,
+}
+
+/// Copy the `users` container ACL onto a new user, add the admin membership,
+/// the creator grant and the optional default actor key.
+async fn insert_user_authz(
+    transaction: &mut Transaction<'_, Postgres>,
+    spec: &NewUserAuthz<'_>,
+) -> Result<(), StoreError> {
+    inherit_container_acl(transaction, spec.authz_id, spec.users_container_authz_id).await?;
+    if spec.admin {
+        sqlx::query(
+            "INSERT INTO authz_group_actors (group_authz_id, actor_authz_id)
+             VALUES ($1, $2)
+             ON CONFLICT DO NOTHING",
+        )
+        .bind(spec.server_admins_authz_id)
+        .bind(spec.authz_id)
+        .execute(&mut **transaction)
+        .await
+        .map_err(db)?;
+    }
+    if let Some(creator) = spec.creator_authz_id {
+        crate::objects::grant_actor_all(transaction, spec.authz_id, creator).await?;
+    }
+    if let Some(public_key) = spec.public_key {
+        sqlx::query(
+            "INSERT INTO actor_keys
+             (actor_id, actor_type, key_name, public_key, key_version, expires_at,
+              last_updated_by, created_at, updated_at)
+             VALUES ($1, 'user', 'default', $2, 1, 'infinity', '', $3, $3)",
+        )
+        .bind(spec.user_id)
+        .bind(public_key)
+        .bind(spec.timestamp)
+        .execute(&mut **transaction)
+        .await
+        .map_err(db)?;
+    }
+    Ok(())
+}
+
+/// Whether another account already uses `email`, compared case-insensitively.
+async fn email_taken(pool: &PgPool, email: &str, user_id: &str) -> Result<bool, StoreError> {
+    sqlx::query_scalar(
+        "SELECT EXISTS (
+             SELECT 1 FROM users WHERE lower(email) = lower($1) AND id <> $2
+         )",
+    )
+    .bind(email)
+    .bind(user_id)
+    .fetch_one(pool)
+    .await
+    .map_err(db)
+}
+
+/// Add a user to the `server-admins` group.
+async fn add_admin_membership(
+    transaction: &mut Transaction<'_, Postgres>,
+    group_authz_id: &str,
+    user_authz_id: &str,
+) -> Result<(), StoreError> {
+    sqlx::query(
+        "INSERT INTO authz_group_actors (group_authz_id, actor_authz_id)
+         VALUES ($1, $2)
+         ON CONFLICT DO NOTHING",
+    )
+    .bind(group_authz_id)
+    .bind(user_authz_id)
+    .execute(&mut **transaction)
+    .await
+    .map_err(db)?;
+    Ok(())
+}
+
+/// Remove a user from the `server-admins` group.
+async fn remove_admin_membership(
+    transaction: &mut Transaction<'_, Postgres>,
+    group_authz_id: &str,
+    user_authz_id: &str,
+) -> Result<(), StoreError> {
+    sqlx::query(
+        "DELETE FROM authz_group_actors
+         WHERE group_authz_id = $1 AND actor_authz_id = $2",
+    )
+    .bind(group_authz_id)
+    .bind(user_authz_id)
+    .execute(&mut **transaction)
+    .await
+    .map_err(db)?;
+    Ok(())
+}
+
 #[async_trait]
-#[allow(clippy::too_many_arguments)]
 impl IdentityRepository for PostgresStore {
     async fn create_org(&self, name: &str, full_name: &str) -> Result<Org, StoreError> {
         let id = new_id();
@@ -207,7 +439,7 @@ impl IdentityRepository for PostgresStore {
         hash_type: &str,
         password_hash: &str,
         password_salt: &str,
-        admin: bool,
+        admin: Admin,
     ) -> Result<User, StoreError> {
         let profile = UserProfile {
             display_name: Some(username.into()),
@@ -234,7 +466,7 @@ impl IdentityRepository for PostgresStore {
         hash_type: &str,
         password_hash: &str,
         password_salt: &str,
-        admin: bool,
+        admin: Admin,
         profile: &UserProfile,
     ) -> Result<User, StoreError> {
         self.create_user_provisioned(&microwave_store::NewUserProvision {
@@ -243,7 +475,7 @@ impl IdentityRepository for PostgresStore {
             hash_type,
             password_hash,
             password_salt,
-            admin,
+            admin: admin.as_bool(),
             profile,
             creator_authz_id: None,
             public_key: None,
@@ -298,36 +530,23 @@ impl IdentityRepository for PostgresStore {
             }
         }
 
-        sqlx::query(
-            "INSERT INTO users
-             (id, authz_id, username, email, password_hash, password_salt, hash_type,
-              admin, recovery_authentication_enabled, external_authentication_uid,
-              display_name, first_name, middle_name, last_name, created_at, updated_at)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $15)",
+        insert_user_row(
+            &mut transaction,
+            &NewUserRow {
+                id: &id,
+                authz_id: &authz_id,
+                username,
+                email: email.as_deref(),
+                password_hash,
+                password_salt,
+                hash_type,
+                admin,
+                recovery,
+                profile,
+                timestamp: &timestamp,
+            },
         )
-        .bind(&id)
-        .bind(&authz_id)
-        .bind(username)
-        .bind(&email)
-        .bind(password_hash)
-        .bind(password_salt)
-        .bind(hash_type)
-        .bind(admin)
-        .bind(recovery)
-        .bind(&profile.external_authentication_uid)
-        .bind(&profile.display_name)
-        .bind(&profile.first_name)
-        .bind(&profile.middle_name)
-        .bind(&profile.last_name)
-        .bind(&timestamp)
-        .execute(&mut *transaction)
-        .await
-        .map_err(|error| {
-            unique(
-                error,
-                "Username or email address already in use.".to_string(),
-            )
-        })?;
+        .await?;
 
         sqlx::query(
             "INSERT INTO authz_entities (authz_id, entity_type, org_id, created_at)
@@ -339,57 +558,20 @@ impl IdentityRepository for PostgresStore {
         .await
         .map_err(db)?;
         crate::objects::grant_actor_all(&mut transaction, &authz_id, &authz_id).await?;
-        sqlx::query(
-            "INSERT INTO authz_acl_actor (target_authz_id, permission, actor_authz_id)
-             SELECT $1, permission, actor_authz_id
-             FROM authz_acl_actor WHERE target_authz_id = $2
-             ON CONFLICT DO NOTHING",
+        insert_user_authz(
+            &mut transaction,
+            &NewUserAuthz {
+                authz_id: &authz_id,
+                user_id: &id,
+                users_container_authz_id: &users_container.authz_id,
+                server_admins_authz_id: &server_admins.authz_id,
+                admin,
+                creator_authz_id: *creator_authz_id,
+                public_key: *public_key,
+                timestamp: &timestamp,
+            },
         )
-        .bind(&authz_id)
-        .bind(&users_container.authz_id)
-        .execute(&mut *transaction)
-        .await
-        .map_err(db)?;
-        sqlx::query(
-            "INSERT INTO authz_acl_group (target_authz_id, permission, group_authz_id)
-             SELECT $1, permission, group_authz_id
-             FROM authz_acl_group WHERE target_authz_id = $2
-             ON CONFLICT DO NOTHING",
-        )
-        .bind(&authz_id)
-        .bind(&users_container.authz_id)
-        .execute(&mut *transaction)
-        .await
-        .map_err(db)?;
-        if admin {
-            sqlx::query(
-                "INSERT INTO authz_group_actors (group_authz_id, actor_authz_id)
-                 VALUES ($1, $2)
-                 ON CONFLICT DO NOTHING",
-            )
-            .bind(&server_admins.authz_id)
-            .bind(&authz_id)
-            .execute(&mut *transaction)
-            .await
-            .map_err(db)?;
-        }
-        if let Some(creator) = creator_authz_id {
-            crate::objects::grant_actor_all(&mut transaction, &authz_id, creator).await?;
-        }
-        if let Some(public_key) = public_key {
-            sqlx::query(
-                "INSERT INTO actor_keys
-                 (actor_id, actor_type, key_name, public_key, key_version, expires_at,
-                  last_updated_by, created_at, updated_at)
-                 VALUES ($1, 'user', 'default', $2, 1, 'infinity', '', $3, $3)",
-            )
-            .bind(&id)
-            .bind(public_key)
-            .bind(&timestamp)
-            .execute(&mut *transaction)
-            .await
-            .map_err(db)?;
-        }
+        .await?;
 
         transaction.commit().await.map_err(db)?;
         Ok(User {
@@ -504,17 +686,7 @@ impl IdentityRepository for PostgresStore {
             ));
         }
         if let Some(email) = new_email.as_deref() {
-            let taken: bool = sqlx::query_scalar(
-                "SELECT EXISTS (
-                     SELECT 1 FROM users WHERE lower(email) = lower($1) AND id <> $2
-                 )",
-            )
-            .bind(email)
-            .bind(&current.id)
-            .fetch_one(self.pool())
-            .await
-            .map_err(db)?;
-            if taken {
+            if email_taken(self.pool(), email, &current.id).await? {
                 return Err(StoreError::Conflict(
                     "Username or email address already in use.".into(),
                 ));
@@ -584,26 +756,9 @@ impl IdentityRepository for PostgresStore {
         }
         if let (Some(admin), Some(group)) = (patch.admin, admin_group.as_deref()) {
             if admin {
-                sqlx::query(
-                    "INSERT INTO authz_group_actors (group_authz_id, actor_authz_id)
-                     VALUES ($1, $2)
-                     ON CONFLICT DO NOTHING",
-                )
-                .bind(group)
-                .bind(&current.authz_id)
-                .execute(&mut *transaction)
-                .await
-                .map_err(db)?;
+                add_admin_membership(&mut transaction, group, &current.authz_id).await?;
             } else {
-                sqlx::query(
-                    "DELETE FROM authz_group_actors
-                     WHERE group_authz_id = $1 AND actor_authz_id = $2",
-                )
-                .bind(group)
-                .bind(&current.authz_id)
-                .execute(&mut *transaction)
-                .await
-                .map_err(db)?;
+                remove_admin_membership(&mut transaction, group, &current.authz_id).await?;
             }
         }
         transaction.commit().await.map_err(db)?;
@@ -660,7 +815,7 @@ impl IdentityRepository for PostgresStore {
     async fn set_recovery_authentication_enabled(
         &self,
         username: &str,
-        enabled: bool,
+        enabled: RecoveryAuthentication,
     ) -> Result<(), StoreError> {
         let timestamp = now();
         let result = sqlx::query(
@@ -669,7 +824,7 @@ impl IdentityRepository for PostgresStore {
              WHERE username = $1",
         )
         .bind(username)
-        .bind(enabled)
+        .bind(enabled.as_bool())
         .bind(&timestamp)
         .execute(self.pool())
         .await
@@ -714,8 +869,8 @@ impl IdentityRepository for PostgresStore {
         &self,
         org_id: &str,
         name: &str,
-        validator: bool,
-        admin: bool,
+        validator: Validator,
+        admin: Admin,
     ) -> Result<Client, StoreError> {
         let id = new_id();
         let authz_id = new_id();
@@ -731,8 +886,8 @@ impl IdentityRepository for PostgresStore {
         .bind(org_id)
         .bind(&authz_id)
         .bind(name)
-        .bind(validator)
-        .bind(admin)
+        .bind(validator.as_bool())
+        .bind(admin.as_bool())
         .bind(&timestamp)
         .execute(&mut *transaction)
         .await
@@ -755,8 +910,8 @@ impl IdentityRepository for PostgresStore {
             org_id: org_id.into(),
             authz_id,
             name: name.into(),
-            validator,
-            admin,
+            validator: validator.as_bool(),
+            admin: admin.as_bool(),
             created_at: timestamp.clone(),
             updated_at: timestamp,
         })
@@ -766,8 +921,8 @@ impl IdentityRepository for PostgresStore {
         &self,
         org_id: &str,
         name: &str,
-        validator: bool,
-        admin: bool,
+        validator: Validator,
+        admin: Admin,
         creator_authz_id: Option<&str>,
     ) -> Result<Client, StoreError> {
         let id = new_id();
@@ -825,8 +980,8 @@ impl IdentityRepository for PostgresStore {
         .bind(org_id)
         .bind(&authz_id)
         .bind(name)
-        .bind(validator)
-        .bind(admin)
+        .bind(validator.as_bool())
+        .bind(admin.as_bool())
         .bind(&timestamp)
         .execute(&mut *transaction)
         .await
@@ -836,7 +991,7 @@ impl IdentityRepository for PostgresStore {
         // Non-validator clients are placed in their own ACL upstream; the
         // creator's grants are additive, not a replacement. Validators have no
         // self-service permissions. This mirrors the SQLite backend.
-        if !validator {
+        if validator == Validator::No {
             crate::objects::grant_actor_all(&mut transaction, &authz_id, &authz_id).await?;
         }
         transaction.commit().await.map_err(db)?;
@@ -846,20 +1001,19 @@ impl IdentityRepository for PostgresStore {
             org_id: org_id.into(),
             authz_id,
             name: name.into(),
-            validator,
-            admin,
+            validator: validator.as_bool(),
+            admin: admin.as_bool(),
             created_at: timestamp.clone(),
             updated_at: timestamp,
         })
     }
 
-    #[allow(clippy::too_many_arguments)]
     async fn create_client_provisioned(
         &self,
         org_id: &str,
         name: &str,
-        validator: bool,
-        admin: bool,
+        validator: Validator,
+        admin: Admin,
         creator_authz_id: Option<&str>,
         public_key: Option<&str>,
     ) -> Result<Client, StoreError> {
@@ -886,28 +1040,7 @@ impl IdentityRepository for PostgresStore {
         .execute(&mut *transaction)
         .await
         .map_err(db)?;
-        sqlx::query(
-            "INSERT INTO authz_acl_actor (target_authz_id, permission, actor_authz_id)
-             SELECT $1, permission, actor_authz_id FROM authz_acl_actor
-             WHERE target_authz_id = $2
-             ON CONFLICT DO NOTHING",
-        )
-        .bind(&authz_id)
-        .bind(&container_authz_id)
-        .execute(&mut *transaction)
-        .await
-        .map_err(db)?;
-        sqlx::query(
-            "INSERT INTO authz_acl_group (target_authz_id, permission, group_authz_id)
-             SELECT $1, permission, group_authz_id FROM authz_acl_group
-             WHERE target_authz_id = $2
-             ON CONFLICT DO NOTHING",
-        )
-        .bind(&authz_id)
-        .bind(&container_authz_id)
-        .execute(&mut *transaction)
-        .await
-        .map_err(db)?;
+        inherit_container_acl(&mut transaction, &authz_id, &container_authz_id).await?;
         sqlx::query(
             "INSERT INTO clients
              (id, org_id, authz_id, name, validator, admin, created_at, updated_at)
@@ -917,15 +1050,15 @@ impl IdentityRepository for PostgresStore {
         .bind(org_id)
         .bind(&authz_id)
         .bind(name)
-        .bind(validator)
-        .bind(admin)
+        .bind(validator.as_bool())
+        .bind(admin.as_bool())
         .bind(&timestamp)
         .execute(&mut *transaction)
         .await
         .map_err(|error| unique(error, format!("client {name} already exists")))?;
         let granted = creator_authz_id.unwrap_or(&authz_id);
         crate::objects::grant_actor_all(&mut transaction, &authz_id, granted).await?;
-        if !validator {
+        if validator == Validator::No {
             crate::objects::grant_actor_all(&mut transaction, &authz_id, &authz_id).await?;
         }
 
@@ -943,26 +1076,11 @@ impl IdentityRepository for PostgresStore {
             .await
             .map_err(db)?;
         }
-        for group_name in ["clients"].into_iter().chain(admin.then_some("admins")) {
-            let group_authz_id: Option<String> =
-                sqlx::query_scalar("SELECT authz_id FROM groups WHERE org_id = $1 AND name = $2")
-                    .bind(org_id)
-                    .bind(group_name)
-                    .fetch_optional(&mut *transaction)
-                    .await
-                    .map_err(db)?;
-            if let Some(group_authz_id) = group_authz_id {
-                sqlx::query(
-                    "INSERT INTO authz_group_actors (group_authz_id, actor_authz_id)
-                     VALUES ($1, $2)
-                     ON CONFLICT DO NOTHING",
-                )
-                .bind(group_authz_id)
-                .bind(&authz_id)
-                .execute(&mut *transaction)
-                .await
-                .map_err(db)?;
-            }
+        for group_name in ["clients"]
+            .into_iter()
+            .chain(admin.as_bool().then_some("admins"))
+        {
+            add_to_org_group(&mut transaction, org_id, group_name, &authz_id).await?;
         }
         transaction.commit().await.map_err(db)?;
 
@@ -971,8 +1089,8 @@ impl IdentityRepository for PostgresStore {
             org_id: org_id.into(),
             authz_id,
             name: name.into(),
-            validator,
-            admin,
+            validator: validator.as_bool(),
+            admin: admin.as_bool(),
             created_at: timestamp.clone(),
             updated_at: timestamp,
         })

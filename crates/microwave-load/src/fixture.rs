@@ -37,10 +37,10 @@ const COOKBOOK_FILES: [&str; 3] = ["recipes/default.rb", "attributes/default.rb"
 
 /// Recipes the static canary run list carries; it names the first
 /// `CANARY_RECIPES` cookbooks of the pool.
-pub const CANARY_RECIPES: usize = 5;
+pub(crate) const CANARY_RECIPES: usize = 5;
 
 /// Environment every canary node is seeded in.
-pub const CANARY_ENVIRONMENT: &str = ENVIRONMENTS[0];
+pub(crate) const CANARY_ENVIRONMENT: &str = ENVIRONMENTS[0];
 
 /// Versions the pool needs before `CANARY_RECIPES` cookbooks exist.
 fn canary_versions() -> usize {
@@ -76,10 +76,15 @@ pub(crate) fn stamp() -> String {
 /// Sizes of one fixture build.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Sizes {
+    /// Nodes to seed, each with three roles in its run list.
     pub nodes: usize,
+    /// Roles to seed; must be greater than zero.
     pub roles: usize,
+    /// Cookbook versions to seed, three per cookbook.
     pub versions: usize,
+    /// Clients that own one node each; must not exceed `nodes`.
     pub targets: usize,
+    /// Canary nodes; each one needs a five-cookbook run list.
     pub canary: usize,
 }
 
@@ -97,6 +102,11 @@ impl Default for Sizes {
 
 impl Sizes {
     /// Reject sizes the fixture cannot lay out consistently.
+    ///
+    /// # Errors
+    ///
+    /// A message naming the offending flag: a zero size, more targets than
+    /// nodes, or too few versions for the canary run list.
     pub fn validate(&self) -> Result<(), String> {
         for (name, value) in [
             ("nodes", self.nodes),
@@ -136,14 +146,23 @@ impl Sizes {
 }
 
 /// What a manifest entry stands for.
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "the fixture owns this classification and matches on it exhaustively; \
+              a fourth kind would change the fixture layout anyway"
+)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum KeyKind {
+    /// The organization's superuser, seeded as a user rather than a client.
     Superuser,
+    /// A target client that owns one node.
     Client,
+    /// A canary client a real `chef-client` signs with.
     Canary,
 }
 
 impl KeyKind {
+    /// The kind as the manifest spells it.
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Superuser => "superuser",
@@ -156,16 +175,22 @@ impl KeyKind {
 /// One actor the seed generates a keypair for, in manifest order.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct KeyEntry {
+    /// What the entry stands for.
     pub kind: KeyKind,
+    /// Actor name: the client name, or [`SUPERUSER`].
     pub name: String,
+    /// Id of the user or client row the key belongs to.
     pub actor_id: String,
+    /// Authz id of that same actor.
     pub authz_id: String,
 }
 
 /// A cookbook file whose MD5 is its checksum.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BookBlob {
+    /// MD5 of `data`, as the cookbook rows name it.
     pub checksum: String,
+    /// The cookbook file contents.
     pub data: Vec<u8>,
 }
 
@@ -173,14 +198,24 @@ pub struct BookBlob {
 /// writes into the object store.
 #[derive(Debug, Clone, Default)]
 pub struct Fixture {
+    /// The sizes this fixture was built for.
     pub sizes: Sizes,
+    /// Every metadata row, ready for `import_snapshot`.
     pub snapshot: StoreSnapshot,
+    /// One entry per generated keypair, in manifest order.
     pub entries: Vec<KeyEntry>,
+    /// The cookbook blobs the seed writes into the object store.
     pub books: Vec<BookBlob>,
 }
 
 impl Fixture {
     /// Build the snapshot for `sizes`.
+    ///
+    /// # Errors
+    ///
+    /// The message of [`Sizes::validate`] when a size cannot be laid out, and
+    /// the message of [`microwave_store::parse_version`] if one of the fixture
+    /// versions is not a cookbook version (it always is).
     pub fn build(sizes: Sizes) -> Result<Self, String> {
         sizes.validate()?;
         let now = stamp();
@@ -188,335 +223,17 @@ impl Fixture {
             sizes,
             ..Self::default()
         };
-        let snapshot = &mut fixture.snapshot;
-
-        snapshot.orgs.push(OrgRow {
-            id: ORG_ID.into(),
-            authz_id: ORG_AUTHZ.into(),
-            name: ORG_NAME.into(),
-            full_name: "Microwave load test".into(),
-            assigned_at: now.clone(),
-            last_updated_by: SUPERUSER.into(),
-            created_at: now.clone(),
-            updated_at: now.clone(),
-        });
-        snapshot.authz_entities.push(entity(ORG_AUTHZ, "actor"));
-
-        snapshot.users.push(UserRow {
-            id: SUPERUSER_ID.into(),
-            authz_id: SUPERUSER_AUTHZ.into(),
-            username: SUPERUSER.into(),
-            email: Some("load-superuser@load.invalid".into()),
-            password_hash: String::new(),
-            password_salt: String::new(),
-            hash_type: "bcrypt".into(),
-            admin: true,
-            recovery_authentication_enabled: false,
-            external_authentication_uid: None,
-            display_name: Some(SUPERUSER.into()),
-            first_name: None,
-            middle_name: None,
-            last_name: None,
-            last_updated_by: SUPERUSER.into(),
-            created_at: now.clone(),
-            updated_at: now.clone(),
-        });
-        snapshot
-            .authz_entities
-            .push(entity(SUPERUSER_AUTHZ, "actor"));
-        snapshot.org_user_associations.push(OrgUserAssociationRow {
-            org_id: ORG_ID.into(),
-            user_id: SUPERUSER_ID.into(),
-            last_updated_by: SUPERUSER.into(),
-            created_at: now.clone(),
-            updated_at: now.clone(),
-        });
-        fixture.entries.push(KeyEntry {
-            kind: KeyKind::Superuser,
-            name: SUPERUSER.into(),
-            actor_id: SUPERUSER_ID.into(),
-            authz_id: SUPERUSER_AUTHZ.into(),
-        });
-
-        for (index, name) in CONTAINERS.iter().enumerate() {
-            let authz_id = format!("load-authz-container-{name}");
-            snapshot.containers.push(ContainerRow {
-                id: format!("load-container-{index:04}"),
-                org_id: ORG_ID.into(),
-                authz_id: authz_id.clone(),
-                name: (*name).into(),
-                created_at: now.clone(),
-                updated_at: now.clone(),
-            });
-            snapshot.authz_entities.push(entity(&authz_id, "container"));
-        }
-        snapshot.groups.push(GroupRow {
-            id: GROUP_ID.into(),
-            org_id: ORG_ID.into(),
-            authz_id: GROUP_AUTHZ.into(),
-            name: GROUP_NAME.into(),
-            created_at: now.clone(),
-            updated_at: now.clone(),
-        });
-        snapshot.authz_entities.push(entity(GROUP_AUTHZ, "group"));
-
-        let mut environments = Vec::with_capacity(ENVIRONMENTS.len());
-        for (index, name) in ENVIRONMENTS.iter().enumerate() {
-            let authz_id = format!("load-authz-env-{:04}", index + 1);
-            let mut constraints = serde_json::Map::new();
-            match index {
-                1 => constraints.insert("load-cb-0001".into(), "1.0.0".into()),
-                2 => constraints.insert("load-cb-0002".into(), "~> 1.0".into()),
-                _ => None,
-            };
-            let body = serde_json::json!({
-                "name": name,
-                "description": "load test environment",
-                "json_class": "Chef::Environment",
-                "chef_type": "environment",
-                "cookbook_versions": constraints,
-                "default_attributes": {},
-                "override_attributes": {},
-            });
-            snapshot.environments.push(NamedObjectRow {
-                id: format!("load-env-{:04}", index + 1),
-                authz_id: authz_id.clone(),
-                org_id: ORG_ID.into(),
-                name: (*name).into(),
-                serialized_object: Some(body.to_string()),
-                last_updated_by: SUPERUSER.into(),
-                created_at: now.clone(),
-                updated_at: now.clone(),
-            });
-            snapshot.authz_entities.push(entity(&authz_id, "object"));
-            environments.push(authz_id);
-        }
+        push_org(&mut fixture, &now);
+        push_containers(&mut fixture.snapshot, &now);
+        let environments = push_environments(&mut fixture.snapshot, &now);
+        push_clients(&mut fixture, sizes.targets, KeyKind::Client, &now);
+        push_clients(&mut fixture, sizes.canary, KeyKind::Canary, &now);
+        push_nodes(&mut fixture.snapshot, sizes.nodes, sizes.roles, &now);
+        push_canary_nodes(&mut fixture.snapshot, sizes.canary, &now);
         let cookbooks = sizes.cookbooks();
-
-        for index in 0..sizes.targets {
-            let (client, row, entry) = client_row(index, KeyKind::Client, &now);
-            snapshot.authz_group_actors.push(AuthzGroupActorRow {
-                group_authz_id: GROUP_AUTHZ.into(),
-                actor_authz_id: client.authz_id.clone(),
-            });
-            snapshot.authz_entities.push(row);
-            snapshot.clients.push(client);
-            fixture.entries.push(entry);
-        }
-        for index in 0..sizes.canary {
-            let (client, row, entry) = client_row(index, KeyKind::Canary, &now);
-            snapshot.authz_group_actors.push(AuthzGroupActorRow {
-                group_authz_id: GROUP_AUTHZ.into(),
-                actor_authz_id: client.authz_id.clone(),
-            });
-            snapshot.authz_entities.push(row);
-            snapshot.clients.push(client);
-            fixture.entries.push(entry);
-        }
-
-        for index in 0..sizes.nodes {
-            let environment = ENVIRONMENTS[index % ENVIRONMENTS.len()];
-            let name = format!("load-node-{index:05}");
-            let run_list: Vec<String> = (0..NODE_ROLES.min(sizes.roles))
-                .map(|slot| format!("role[load-role-{:04}]", (index + slot) % sizes.roles))
-                .collect();
-            let body = serde_json::json!({
-                "name": name,
-                "chef_environment": environment,
-                "json_class": "Chef::Node",
-                "chef_type": "node",
-                "normal": {},
-                "default": {},
-                "override": {},
-                "automatic": {},
-                "run_list": run_list,
-            });
-            snapshot.nodes.push(NodeRow {
-                id: format!("load-node-{index:05}"),
-                authz_id: format!("load-authz-node-{index:05}"),
-                org_id: ORG_ID.into(),
-                name,
-                environment: environment.into(),
-                policy_name: None,
-                policy_group: None,
-                serialized_object: Some(body.to_string()),
-                last_updated_by: SUPERUSER.into(),
-                created_at: now.clone(),
-                updated_at: now.clone(),
-            });
-            snapshot
-                .authz_entities
-                .push(entity(&format!("load-authz-node-{index:05}"), "object"));
-        }
-
-        for index in 0..sizes.canary {
-            let name = format!("canary-{index}");
-            let authz_id = format!("load-authz-canary-node-{index:02}");
-            let run_list: Vec<String> = (1..=CANARY_RECIPES)
-                .map(|recipe| format!("recipe[load-cb-{recipe:04}::default]"))
-                .collect();
-            let body = serde_json::json!({
-                "name": name,
-                "chef_environment": CANARY_ENVIRONMENT,
-                "json_class": "Chef::Node",
-                "chef_type": "node",
-                "normal": {},
-                "default": {},
-                "override": {},
-                "automatic": {},
-                "run_list": run_list,
-            });
-            snapshot.nodes.push(NodeRow {
-                id: format!("load-canary-node-{index:02}"),
-                authz_id: authz_id.clone(),
-                org_id: ORG_ID.into(),
-                name,
-                environment: CANARY_ENVIRONMENT.into(),
-                policy_name: None,
-                policy_group: None,
-                serialized_object: Some(body.to_string()),
-                last_updated_by: SUPERUSER.into(),
-                created_at: now.clone(),
-                updated_at: now.clone(),
-            });
-            snapshot.authz_entities.push(entity(&authz_id, "object"));
-        }
-
-        for index in 0..sizes.roles {
-            let name = format!("load-role-{index:04}");
-            let mut run_list: Vec<String> = (0..5)
-                .map(|slot| {
-                    let cookbook = (index * 7 + slot) % cookbooks;
-                    format!("recipe[load-cb-{:04}::default]", cookbook + 1)
-                })
-                .collect();
-            if index % 3 == 0 && index + 1 < sizes.roles {
-                run_list.push(format!("role[load-role-{:04}]", index + 1));
-            }
-            let body = serde_json::json!({
-                "name": name,
-                "description": "load test role",
-                "json_class": "Chef::Role",
-                "chef_type": "role",
-                "run_list": run_list,
-                "default_attributes": {},
-                "override_attributes": {},
-            });
-            let authz_id = format!("load-authz-role-{index:04}");
-            snapshot.roles.push(NamedObjectRow {
-                id: format!("load-role-{index:04}"),
-                authz_id: authz_id.clone(),
-                org_id: ORG_ID.into(),
-                name,
-                serialized_object: Some(body.to_string()),
-                last_updated_by: SUPERUSER.into(),
-                created_at: now.clone(),
-                updated_at: now.clone(),
-            });
-            snapshot.authz_entities.push(entity(&authz_id, "object"));
-        }
-
-        let mut checksums = std::collections::BTreeSet::new();
-        for cookbook in 0..cookbooks {
-            let name = format!("load-cb-{:04}", cookbook + 1);
-            let authz_id = format!("load-authz-cb-{:04}", cookbook + 1);
-            snapshot.cookbooks.push(CookbookRow {
-                id: cookbook as i64 + 1,
-                org_id: ORG_ID.into(),
-                name: name.clone(),
-                authz_id: authz_id.clone(),
-            });
-            snapshot.authz_entities.push(entity(&authz_id, "object"));
-
-            for (slot, version) in ["1.0.0", "1.1.0", "2.0.0"].iter().enumerate() {
-                if cookbook * 3 + slot >= sizes.versions {
-                    break;
-                }
-                let mut dependencies = serde_json::Map::new();
-                let target = cookbook + 1 + slot;
-                if target < cookbooks {
-                    dependencies.insert(
-                        format!("load-cb-{:04}", target + 1),
-                        serde_json::Value::String("~> 1.0".into()),
-                    );
-                }
-
-                let mut files = Vec::new();
-                let mut file_checksums = Vec::new();
-                for file in COOKBOOK_FILES {
-                    let data = format!("# {name} {version} {file}\n");
-                    let checksum = md5_hex(data.as_bytes());
-                    checksums.insert(checksum.clone());
-                    files.push(serde_json::json!({
-                        "name": file,
-                        "path": file,
-                        "specificity": "default",
-                        "checksum": checksum,
-                    }));
-                    file_checksums.push(checksum.clone());
-                    fixture.books.push(BookBlob {
-                        checksum,
-                        data: data.into_bytes(),
-                    });
-                }
-
-                let metadata = serde_json::json!({
-                    "name": name,
-                    "version": version,
-                    "description": "load test cookbook",
-                    "dependencies": dependencies,
-                });
-                let manifest = serde_json::json!({
-                    "name": format!("{name}-{version}"),
-                    "cookbook_name": name,
-                    "version": version,
-                    "json_class": "Chef::CookbookVersion",
-                    "chef_type": "cookbook_version",
-                    "frozen?": false,
-                    "metadata": metadata,
-                    "all_files": files,
-                });
-                let serialized = manifest.to_string();
-                let (major, minor, patch) =
-                    microwave_store::parse_version(version).map_err(|error| error.to_string())?;
-                let id = format!("load-cv-{:04}-{version}", cookbook + 1);
-                snapshot.cookbook_versions.push(CookbookVersionRow {
-                    id: id.clone(),
-                    cookbook_id: cookbook as i64 + 1,
-                    org_id: ORG_ID.into(),
-                    name: name.clone(),
-                    major,
-                    minor,
-                    patch,
-                    frozen: false,
-                    meta_attributes: None,
-                    meta_deps: microwave_store::cookbook_dependencies(&serialized),
-                    meta_long_desc: None,
-                    metadata: Some(metadata.to_string()),
-                    serialized_object: Some(serialized),
-                    last_updated_by: SUPERUSER.into(),
-                    created_at: now.clone(),
-                    updated_at: now.clone(),
-                });
-                for checksum in file_checksums {
-                    snapshot
-                        .cookbook_version_checksums
-                        .push(CookbookVersionChecksumRow {
-                            cookbook_version_id: id.clone(),
-                            org_id: ORG_ID.into(),
-                            checksum,
-                        });
-                }
-            }
-        }
-        for checksum in checksums {
-            snapshot.checksums.push(ChecksumRow {
-                org_id: ORG_ID.into(),
-                checksum,
-                created_at: now.clone(),
-            });
-        }
-
+        push_roles(&mut fixture.snapshot, sizes.roles, cookbooks, &now);
+        push_cookbooks(&mut fixture, cookbooks, sizes.versions, &now)?;
+        let snapshot = &mut fixture.snapshot;
         grant_group_reads(snapshot, &environments, cookbooks, sizes.roles);
         push_node_acls(snapshot, sizes.targets, sizes.canary);
         Ok(fixture)
@@ -529,6 +246,377 @@ impl Fixture {
             .iter()
             .zip(self.snapshot.clients.iter())
             .take(self.sizes.targets)
+    }
+}
+
+/// The organization, its superuser and the association between them.
+fn push_org(fixture: &mut Fixture, now: &str) {
+    fixture.snapshot.orgs.push(OrgRow {
+        id: ORG_ID.into(),
+        authz_id: ORG_AUTHZ.into(),
+        name: ORG_NAME.into(),
+        full_name: "Microwave load test".into(),
+        assigned_at: now.into(),
+        last_updated_by: SUPERUSER.into(),
+        created_at: now.into(),
+        updated_at: now.into(),
+    });
+    fixture
+        .snapshot
+        .authz_entities
+        .push(entity(ORG_AUTHZ, "actor"));
+
+    fixture.snapshot.users.push(UserRow {
+        id: SUPERUSER_ID.into(),
+        authz_id: SUPERUSER_AUTHZ.into(),
+        username: SUPERUSER.into(),
+        email: Some("load-superuser@load.invalid".into()),
+        password_hash: String::new(),
+        password_salt: String::new(),
+        hash_type: "bcrypt".into(),
+        admin: true,
+        recovery_authentication_enabled: false,
+        external_authentication_uid: None,
+        display_name: Some(SUPERUSER.into()),
+        first_name: None,
+        middle_name: None,
+        last_name: None,
+        last_updated_by: SUPERUSER.into(),
+        created_at: now.into(),
+        updated_at: now.into(),
+    });
+    fixture
+        .snapshot
+        .authz_entities
+        .push(entity(SUPERUSER_AUTHZ, "actor"));
+    fixture
+        .snapshot
+        .org_user_associations
+        .push(OrgUserAssociationRow {
+            org_id: ORG_ID.into(),
+            user_id: SUPERUSER_ID.into(),
+            last_updated_by: SUPERUSER.into(),
+            created_at: now.into(),
+            updated_at: now.into(),
+        });
+    fixture.entries.push(KeyEntry {
+        kind: KeyKind::Superuser,
+        name: SUPERUSER.into(),
+        actor_id: SUPERUSER_ID.into(),
+        authz_id: SUPERUSER_AUTHZ.into(),
+    });
+}
+
+/// One container per top-level API route, plus the client group.
+fn push_containers(snapshot: &mut StoreSnapshot, now: &str) {
+    for (index, name) in CONTAINERS.iter().enumerate() {
+        let authz_id = format!("load-authz-container-{name}");
+        snapshot.containers.push(ContainerRow {
+            id: format!("load-container-{index:04}"),
+            org_id: ORG_ID.into(),
+            authz_id: authz_id.clone(),
+            name: (*name).into(),
+            created_at: now.into(),
+            updated_at: now.into(),
+        });
+        snapshot.authz_entities.push(entity(&authz_id, "container"));
+    }
+    snapshot.groups.push(GroupRow {
+        id: GROUP_ID.into(),
+        org_id: ORG_ID.into(),
+        authz_id: GROUP_AUTHZ.into(),
+        name: GROUP_NAME.into(),
+        created_at: now.into(),
+        updated_at: now.into(),
+    });
+    snapshot.authz_entities.push(entity(GROUP_AUTHZ, "group"));
+}
+
+/// The environments the node bodies rotate through; returns their authz ids so
+/// the group ACLs can grant the reads.
+fn push_environments(snapshot: &mut StoreSnapshot, now: &str) -> Vec<String> {
+    let mut environments = Vec::with_capacity(ENVIRONMENTS.len());
+    for (index, name) in ENVIRONMENTS.iter().enumerate() {
+        let authz_id = format!("load-authz-env-{:04}", index + 1);
+        let mut constraints = serde_json::Map::new();
+        match index {
+            1 => constraints.insert("load-cb-0001".into(), "1.0.0".into()),
+            2 => constraints.insert("load-cb-0002".into(), "~> 1.0".into()),
+            _ => None,
+        };
+        let body = serde_json::json!({
+            "name": name,
+            "description": "load test environment",
+            "json_class": "Chef::Environment",
+            "chef_type": "environment",
+            "cookbook_versions": constraints,
+            "default_attributes": {},
+            "override_attributes": {},
+        });
+        snapshot.environments.push(NamedObjectRow {
+            id: format!("load-env-{:04}", index + 1),
+            authz_id: authz_id.clone(),
+            org_id: ORG_ID.into(),
+            name: (*name).into(),
+            serialized_object: Some(body.to_string()),
+            last_updated_by: SUPERUSER.into(),
+            created_at: now.into(),
+            updated_at: now.into(),
+        });
+        snapshot.authz_entities.push(entity(&authz_id, "object"));
+        environments.push(authz_id);
+    }
+    environments
+}
+
+/// `count` clients of `kind`, each with its authz entity, a group membership
+/// and its manifest entry.
+fn push_clients(fixture: &mut Fixture, count: usize, kind: KeyKind, now: &str) {
+    let Fixture {
+        snapshot, entries, ..
+    } = fixture;
+    for index in 0..count {
+        let (client, row, entry) = client_row(index, kind, now);
+        snapshot.authz_group_actors.push(AuthzGroupActorRow {
+            group_authz_id: GROUP_AUTHZ.into(),
+            actor_authz_id: client.authz_id.clone(),
+        });
+        snapshot.authz_entities.push(row);
+        snapshot.clients.push(client);
+        entries.push(entry);
+    }
+}
+
+/// The target nodes, each with three distinct roles and an authz entity.
+fn push_nodes(snapshot: &mut StoreSnapshot, nodes: usize, roles: usize, now: &str) {
+    for index in 0..nodes {
+        let environment = ENVIRONMENTS[index % ENVIRONMENTS.len()];
+        let name = format!("load-node-{index:05}");
+        let run_list: Vec<String> = (0..NODE_ROLES.min(roles))
+            .map(|slot| format!("role[load-role-{:04}]", (index + slot) % roles))
+            .collect();
+        let body = serde_json::json!({
+            "name": name,
+            "chef_environment": environment,
+            "json_class": "Chef::Node",
+            "chef_type": "node",
+            "normal": {},
+            "default": {},
+            "override": {},
+            "automatic": {},
+            "run_list": run_list,
+        });
+        snapshot.nodes.push(NodeRow {
+            id: format!("load-node-{index:05}"),
+            authz_id: format!("load-authz-node-{index:05}"),
+            org_id: ORG_ID.into(),
+            name,
+            environment: environment.into(),
+            policy_name: None,
+            policy_group: None,
+            serialized_object: Some(body.to_string()),
+            last_updated_by: SUPERUSER.into(),
+            created_at: now.into(),
+            updated_at: now.into(),
+        });
+        snapshot
+            .authz_entities
+            .push(entity(&format!("load-authz-node-{index:05}"), "object"));
+    }
+}
+
+/// The canary nodes, whose run list names the first [`CANARY_RECIPES`]
+/// cookbooks.
+fn push_canary_nodes(snapshot: &mut StoreSnapshot, canary: usize, now: &str) {
+    for index in 0..canary {
+        let name = format!("canary-{index}");
+        let authz_id = format!("load-authz-canary-node-{index:02}");
+        let run_list: Vec<String> = (1..=CANARY_RECIPES)
+            .map(|recipe| format!("recipe[load-cb-{recipe:04}::default]"))
+            .collect();
+        let body = serde_json::json!({
+            "name": name,
+            "chef_environment": CANARY_ENVIRONMENT,
+            "json_class": "Chef::Node",
+            "chef_type": "node",
+            "normal": {},
+            "default": {},
+            "override": {},
+            "automatic": {},
+            "run_list": run_list,
+        });
+        snapshot.nodes.push(NodeRow {
+            id: format!("load-canary-node-{index:02}"),
+            authz_id: authz_id.clone(),
+            org_id: ORG_ID.into(),
+            name,
+            environment: CANARY_ENVIRONMENT.into(),
+            policy_name: None,
+            policy_group: None,
+            serialized_object: Some(body.to_string()),
+            last_updated_by: SUPERUSER.into(),
+            created_at: now.into(),
+            updated_at: now.into(),
+        });
+        snapshot.authz_entities.push(entity(&authz_id, "object"));
+    }
+}
+
+/// The roles, with a five-recipe run list over the cookbook pool and a nested
+/// role every third entry.
+fn push_roles(snapshot: &mut StoreSnapshot, roles: usize, cookbooks: usize, now: &str) {
+    for index in 0..roles {
+        let name = format!("load-role-{index:04}");
+        let mut run_list: Vec<String> = (0..5)
+            .map(|slot| {
+                let cookbook = (index * 7 + slot) % cookbooks;
+                format!("recipe[load-cb-{:04}::default]", cookbook + 1)
+            })
+            .collect();
+        if index % 3 == 0 && index + 1 < roles {
+            run_list.push(format!("role[load-role-{:04}]", index + 1));
+        }
+        let body = serde_json::json!({
+            "name": name,
+            "description": "load test role",
+            "json_class": "Chef::Role",
+            "chef_type": "role",
+            "run_list": run_list,
+            "default_attributes": {},
+            "override_attributes": {},
+        });
+        let authz_id = format!("load-authz-role-{index:04}");
+        snapshot.roles.push(NamedObjectRow {
+            id: format!("load-role-{index:04}"),
+            authz_id: authz_id.clone(),
+            org_id: ORG_ID.into(),
+            name,
+            serialized_object: Some(body.to_string()),
+            last_updated_by: SUPERUSER.into(),
+            created_at: now.into(),
+            updated_at: now.into(),
+        });
+        snapshot.authz_entities.push(entity(&authz_id, "object"));
+    }
+}
+
+/// The cookbooks, their versions, the per-file checksum rows and the blob each
+/// file is stored as, plus the `checksums` rows the versions reference.
+fn push_cookbooks(
+    fixture: &mut Fixture,
+    cookbooks: usize,
+    versions: usize,
+    now: &str,
+) -> Result<(), String> {
+    let Fixture {
+        snapshot, books, ..
+    } = fixture;
+    let mut checksums = std::collections::BTreeSet::new();
+    for cookbook in 0..cookbooks {
+        let cookbook_id = i64::try_from(cookbook).map_err(|error| error.to_string())? + 1;
+        let name = format!("load-cb-{:04}", cookbook + 1);
+        let authz_id = format!("load-authz-cb-{:04}", cookbook + 1);
+        snapshot.cookbooks.push(CookbookRow {
+            id: cookbook_id,
+            org_id: ORG_ID.into(),
+            name: name.clone(),
+            authz_id: authz_id.clone(),
+        });
+        snapshot.authz_entities.push(entity(&authz_id, "object"));
+
+        for (slot, version) in ["1.0.0", "1.1.0", "2.0.0"].iter().enumerate() {
+            if cookbook * 3 + slot >= versions {
+                break;
+            }
+            let mut dependencies = serde_json::Map::new();
+            let target = cookbook + 1 + slot;
+            if target < cookbooks {
+                dependencies.insert(
+                    format!("load-cb-{:04}", target + 1),
+                    serde_json::Value::String("~> 1.0".into()),
+                );
+            }
+
+            let mut files = Vec::new();
+            let mut file_checksums = Vec::new();
+            for file in COOKBOOK_FILES {
+                let data = format!("# {name} {version} {file}\n");
+                let checksum = md5_hex(data.as_bytes());
+                checksums.insert(checksum.clone());
+                files.push(serde_json::json!({
+                    "name": file,
+                    "path": file,
+                    "specificity": "default",
+                    "checksum": checksum,
+                }));
+                file_checksums.push(checksum.clone());
+                books.push(BookBlob {
+                    checksum,
+                    data: data.into_bytes(),
+                });
+            }
+
+            let metadata = serde_json::json!({
+                "name": name,
+                "version": version,
+                "description": "load test cookbook",
+                "dependencies": dependencies,
+            });
+            let manifest = serde_json::json!({
+                "name": format!("{name}-{version}"),
+                "cookbook_name": name,
+                "version": version,
+                "json_class": "Chef::CookbookVersion",
+                "chef_type": "cookbook_version",
+                "frozen?": false,
+                "metadata": metadata,
+                "all_files": files,
+            });
+            let serialized = manifest.to_string();
+            let (major, minor, patch) =
+                microwave_store::parse_version(version).map_err(|error| error.to_string())?;
+            let id = format!("load-cv-{:04}-{version}", cookbook + 1);
+            snapshot.cookbook_versions.push(CookbookVersionRow {
+                id: id.clone(),
+                cookbook_id,
+                org_id: ORG_ID.into(),
+                name: name.clone(),
+                major,
+                minor,
+                patch,
+                frozen: false,
+                meta_attributes: None,
+                meta_deps: microwave_store::cookbook_dependencies(&serialized),
+                meta_long_desc: None,
+                metadata: Some(metadata.to_string()),
+                serialized_object: Some(serialized),
+                last_updated_by: SUPERUSER.into(),
+                created_at: now.into(),
+                updated_at: now.into(),
+            });
+            push_version_checksums(snapshot, &id, file_checksums);
+        }
+    }
+    for checksum in checksums {
+        snapshot.checksums.push(ChecksumRow {
+            org_id: ORG_ID.into(),
+            checksum,
+            created_at: now.into(),
+        });
+    }
+    Ok(())
+}
+
+/// The checksum rows tying one version's files to their blobs.
+fn push_version_checksums(snapshot: &mut StoreSnapshot, version_id: &str, checksums: Vec<String>) {
+    for checksum in checksums {
+        snapshot
+            .cookbook_version_checksums
+            .push(CookbookVersionChecksumRow {
+                cookbook_version_id: version_id.to_string(),
+                org_id: ORG_ID.into(),
+                checksum,
+            });
     }
 }
 

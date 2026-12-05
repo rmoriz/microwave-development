@@ -14,9 +14,9 @@ const SCRIPT_ENV: &str = "MW_PEDANT_SCRIPT";
 
 /// Run `scripts/run-pedant.sh` with the supplied tags.
 ///
-/// Output is inherited so server and RSpec output stream live. A non-zero
+/// Output is inherited so server and `RSpec` output stream live. A non-zero
 /// harness status becomes [`CtlError::Exit`] and is preserved by the binary.
-pub fn run(tags: &[String]) -> Result<(), CtlError> {
+pub(crate) fn run(tags: &[String]) -> Result<(), CtlError> {
     let script = locate_script()?;
     let status = Command::new("bash")
         .arg(&script)
@@ -42,7 +42,7 @@ pub fn run(tags: &[String]) -> Result<(), CtlError> {
 /// directory or the executable's directory, searching up to the repository
 /// root (the nearest `.git`, or the outermost `Cargo.toml` for a workspace);
 /// then `/usr/local/share/microwave/run-pedant.sh`.
-pub fn locate_script() -> Result<PathBuf, CtlError> {
+pub(crate) fn locate_script() -> Result<PathBuf, CtlError> {
     if let Some(configured) = std::env::var_os(SCRIPT_ENV) {
         let configured = PathBuf::from(configured);
         if configured.is_file() {

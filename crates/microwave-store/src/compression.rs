@@ -27,6 +27,10 @@ pub const MAX_DECOMPRESSED_BYTES: usize = 64 * 1024 * 1024;
 /// switching a deployment to [`Compression::None`] does not make existing rows
 /// unreadable.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "the stored-value encodings are a closed set that must always have a matching decoder"
+)]
 pub enum Compression {
     /// Store new values as zlib-compressed, base64-encoded text.
     #[default]
@@ -37,6 +41,13 @@ pub enum Compression {
 
 impl Compression {
     /// Parse the configuration spelling (`zlib` or `none`).
+    ///
+    /// Matching is ASCII case-insensitive and ignores surrounding whitespace.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Invalid`] naming the rejected value when it is
+    /// neither `zlib` nor `none`.
     pub fn parse(value: &str) -> Result<Self, StoreError> {
         match value.trim().to_ascii_lowercase().as_str() {
             "zlib" => Ok(Self::Zlib),
@@ -60,6 +71,11 @@ impl Compression {
 ///
 /// [`Compression::None`] leaves the value unchanged. [`Compression::Zlib`]
 /// returns [`COMPRESSED_PREFIX`] plus base64(zlib(value)).
+///
+/// # Errors
+///
+/// Returns [`StoreError::Compression`] if the zlib encoder fails while
+/// deflating the value; no error is possible with [`Compression::None`].
 pub fn encode_serialized(value: &str, compression: Compression) -> Result<String, StoreError> {
     match compression {
         Compression::None => Ok(value.to_string()),
@@ -82,11 +98,22 @@ pub fn encode_serialized(value: &str, compression: Compression) -> Result<String
 /// compatibility. Compressed values that are truncated, corrupt, invalid
 /// base64, not UTF-8, or larger than [`MAX_DECOMPRESSED_BYTES`] return a
 /// [`StoreError::Compression`] error.
+///
+/// # Errors
+///
+/// Returns [`StoreError::Compression`] when a compressed value is not valid
+/// base64, does not inflate as a zlib stream, decodes to something other than
+/// UTF-8, or expands past [`MAX_DECOMPRESSED_BYTES`].
 pub fn decode_serialized(value: &str) -> Result<String, StoreError> {
     decode_serialized_with_limit(value, MAX_DECOMPRESSED_BYTES)
 }
 
 /// Encode an optional serialized object, preserving `None`.
+///
+/// # Errors
+///
+/// Returns the same [`StoreError::Compression`] as [`encode_serialized`] when
+/// a value is present and cannot be deflated.
 pub fn encode_serialized_optional(
     value: Option<&str>,
     compression: Compression,
@@ -97,6 +124,11 @@ pub fn encode_serialized_optional(
 }
 
 /// Decode an optional serialized object, preserving `None`.
+///
+/// # Errors
+///
+/// Returns the same [`StoreError::Compression`] as [`decode_serialized`] when
+/// a value is present and cannot be decoded.
 pub fn decode_serialized_optional(value: Option<&str>) -> Result<Option<String>, StoreError> {
     value.map(decode_serialized).transpose()
 }
@@ -111,20 +143,21 @@ fn decode_serialized_with_limit(value: &str, limit: usize) -> Result<String, Sto
         .map_err(|error| StoreError::Compression(format!("invalid base64 payload: {error}")))?;
 
     let mut decoder = ZlibDecoder::new(compressed.as_slice());
-    let mut decoded = Vec::new();
-    let read_limit = limit.saturating_add(1) as u64;
+    let mut decoded_bytes = Vec::new();
+    let read_limit = u64::try_from(limit.saturating_add(1))
+        .expect("usize is at most 64 bits wide, so it always fits in u64");
     decoder
         .by_ref()
         .take(read_limit)
-        .read_to_end(&mut decoded)
+        .read_to_end(&mut decoded_bytes)
         .map_err(|error| StoreError::Compression(format!("invalid zlib payload: {error}")))?;
-    if decoded.len() > limit {
+    if decoded_bytes.len() > limit {
         return Err(StoreError::Compression(format!(
             "decompressed value exceeds the {limit} byte limit"
         )));
     }
 
-    String::from_utf8(decoded)
+    String::from_utf8(decoded_bytes)
         .map_err(|error| StoreError::Compression(format!("payload is not valid UTF-8: {error}")))
 }
 
@@ -176,11 +209,11 @@ mod tests {
 
     #[test]
     fn non_utf8_payload_returns_a_store_error() {
-        let mut encoder = ZlibEncoder::new(Vec::new(), FlateCompression::default());
-        encoder.write_all(&[0xff, 0xfe]).unwrap();
+        let mut zlib = ZlibEncoder::new(Vec::new(), FlateCompression::default());
+        zlib.write_all(&[0xff, 0xfe]).unwrap();
         let encoded = format!(
             "{COMPRESSED_PREFIX}{}",
-            BASE64.encode(encoder.finish().unwrap())
+            BASE64.encode(zlib.finish().unwrap())
         );
         assert!(matches!(
             decode_serialized(&encoded),

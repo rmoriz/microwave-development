@@ -1,6 +1,6 @@
 //! Round-trip coverage for the `knife ec backup` directory importer.
 //!
-//! The fixture is synthetic but follows the real ChefFS layout: users and user
+//! The fixture is synthetic but follows the real `ChefFS` layout: users and user
 //! ACLs, optional SQL key dumps, organization objects, membership and
 //! invitations, clients/containers/groups, named objects, data bags, versioned
 //! cookbook directories with `status.json`, and per-object ACL directories.
@@ -11,7 +11,7 @@ use microwave_migrate::{
     Compression, KnifeBackupApplyOptions,
 };
 use microwave_objectstore::{object_path, LocalObjectStore, ObjectStore};
-use microwave_store::{ActorType, NewNode, Permission, SqliteStore};
+use microwave_store::{ActorType, Admin, NewNode, Permission, SqliteStore};
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 
@@ -22,7 +22,7 @@ const ROLE_BODY: &str = r#"{"name":"web","json_class":"Chef::Role","chef_type":"
 const ENVIRONMENT_BODY: &str = r#"{"name":"production","json_class":"Chef::Environment","chef_type":"environment","cookbook_versions":{"app":"= 1.2.3"},"default_attributes":{"tier":"prod"},"override_attributes":{}}"#;
 const DATA_BAG_ITEM_BODY: &str =
     r#"{"id":"database","host":"db.example.com","password":"not-logged"}"#;
-const METADATA_RB: &str = r#"name 'app'
+const METADATA_RB: &str = r"name 'app'
 maintainer 'Example'
 maintainer_email 'ops@example.com'
 license 'Apache-2.0'
@@ -31,18 +31,30 @@ version '1.2.3'
 long_description 'A long description'
 depends 'apt', '~> 7.0'
 supports 'ubuntu', '>= 20.04'
-"#;
+";
 const RECIPE: &str = "log 'hello from the fixture'\n";
 const COOKBOOK_FILE: &str = "fixture file contents\n";
 
 fn write_json(path: &Path, value: &Value) {
-    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-    std::fs::write(path, serde_json::to_vec_pretty(value).unwrap()).unwrap();
+    std::fs::create_dir_all(
+        path.parent()
+            .expect("the path must have a parent directory"),
+    )
+    .expect("create_dir_all failed");
+    std::fs::write(
+        path,
+        serde_json::to_vec_pretty(value).expect("to_vec_pretty failed"),
+    )
+    .expect("write failed");
 }
 
 fn write_text(path: &Path, value: &str) {
-    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-    std::fs::write(path, value).unwrap();
+    std::fs::create_dir_all(
+        path.parent()
+            .expect("the path must have a parent directory"),
+    )
+    .expect("create_dir_all failed");
+    std::fs::write(path, value).expect("write failed");
 }
 
 fn acl(actors: &[&str], groups: &[&str]) -> Value {
@@ -60,6 +72,10 @@ fn acl_document(read_actors: &[&str], read_groups: &[&str]) -> Value {
 }
 
 /// Create a synthetic backup directory and return its path.
+#[expect(
+    clippy::too_many_lines,
+    reason = "one ChefFS fixture tree written in directory order, so it reads against the upstream layout"
+)]
 fn fixture(root: &Path, suffix: &str) -> PathBuf {
     let org = format!("acme-{suffix}");
     let pivotal = format!("pivotal-{suffix}");
@@ -71,7 +87,7 @@ fn fixture(root: &Path, suffix: &str) -> PathBuf {
     write_json(
         &backup.join("users/pivotal.json"),
         &json!({
-            "username": pivotal.clone(),
+            "username": pivotal,
             "email": format!("{pivotal}@example.com"),
             "display_name": "Pivotal",
             "first_name": "Piv",
@@ -82,7 +98,7 @@ fn fixture(root: &Path, suffix: &str) -> PathBuf {
     write_json(
         &backup.join("users/alice.json"),
         &json!({
-            "username": alice.clone(),
+            "username": alice,
             "email": format!("{alice}@example.com"),
             "display_name": "Alice",
             "recovery_authentication_enabled": true,
@@ -93,7 +109,7 @@ fn fixture(root: &Path, suffix: &str) -> PathBuf {
     write_json(
         &backup.join("users/bob.json"),
         &json!({
-            "username": bob.clone(),
+            "username": bob,
             "email": format!("{bob}@example.com"),
         }),
     );
@@ -112,7 +128,7 @@ fn fixture(root: &Path, suffix: &str) -> PathBuf {
             {
                 "id": format!("pivotal-id-{suffix}"),
                 "authz_id": format!("pivotal-authz-{suffix}"),
-                "username": pivotal.clone(),
+                "username": pivotal,
                 "email": format!("{pivotal}@example.com"),
                 "hashed_password": "pivotal-hash",
                 "salt": "pivotal-salt",
@@ -122,7 +138,7 @@ fn fixture(root: &Path, suffix: &str) -> PathBuf {
             {
                 "id": format!("alice-id-{suffix}"),
                 "authz_id": format!("alice-authz-{suffix}"),
-                "username": alice.clone(),
+                "username": alice,
                 "email": format!("{alice}@example.com"),
                 "hashed_password": "alice-hash",
                 "salt": "alice-salt",
@@ -132,7 +148,7 @@ fn fixture(root: &Path, suffix: &str) -> PathBuf {
                 "updated_at": "2020-02-03 04:05:06 UTC",
             },
             {
-                "username": bob.clone(),
+                "username": bob,
                 "hashed_password": "bob-hash",
                 "salt": "bob-salt",
                 "hash_type": "bcrypt",
@@ -145,7 +161,7 @@ fn fixture(root: &Path, suffix: &str) -> PathBuf {
         &json!([
             {
                 "id": format!("alice-id-{suffix}"),
-                "name": alice.clone(),
+                "name": alice,
                 "type": "user",
                 "key_name": "workstation",
                 "public_key": PUBLIC_KEY,
@@ -177,14 +193,14 @@ fn fixture(root: &Path, suffix: &str) -> PathBuf {
     write_json(
         &org_dir.join("members.json"),
         &json!([
-            { "user": { "username": pivotal.clone() } },
-            { "user": { "username": alice.clone() } }
+            { "user": { "username": pivotal } },
+            { "user": { "username": alice } }
         ]),
     );
     write_json(
         &org_dir.join("invitations.json"),
         &json!([
-            { "id": format!("invite-{suffix}"), "username": bob.clone() }
+            { "id": format!("invite-{suffix}"), "username": bob }
         ]),
     );
 
@@ -223,7 +239,7 @@ fn fixture(root: &Path, suffix: &str) -> PathBuf {
         &org_dir.join("groups/admins.json"),
         &json!({
             "groupname": "admins",
-            "actors": [pivotal.clone()],
+            "actors": [pivotal],
             "groups": ["users"]
         }),
     );
@@ -231,7 +247,7 @@ fn fixture(root: &Path, suffix: &str) -> PathBuf {
         &org_dir.join("groups/users.json"),
         &json!({
             "groupname": "users",
-            "users": [alice.clone()]
+            "users": [alice]
         }),
     );
     write_json(
@@ -245,26 +261,26 @@ fn fixture(root: &Path, suffix: &str) -> PathBuf {
         &org_dir.join("groups/ops.json"),
         &json!({
             "groupname": "ops",
-            "users": [alice.clone()],
+            "users": [alice],
             "groups": ["users"]
         }),
     );
 
     write_json(
         &org_dir.join("nodes/web1.json"),
-        &serde_json::from_str(NODE_BODY).unwrap(),
+        &serde_json::from_str(NODE_BODY).expect("from_str failed"),
     );
     write_json(
         &org_dir.join("roles/web.json"),
-        &serde_json::from_str(ROLE_BODY).unwrap(),
+        &serde_json::from_str(ROLE_BODY).expect("from_str failed"),
     );
     write_json(
         &org_dir.join("environments/production.json"),
-        &serde_json::from_str(ENVIRONMENT_BODY).unwrap(),
+        &serde_json::from_str(ENVIRONMENT_BODY).expect("from_str failed"),
     );
     write_json(
         &org_dir.join("data_bags/secrets/database.json"),
-        &serde_json::from_str(DATA_BAG_ITEM_BODY).unwrap(),
+        &serde_json::from_str(DATA_BAG_ITEM_BODY).expect("from_str failed"),
     );
 
     let cookbook = org_dir.join("cookbooks/app-1.2.3");
@@ -300,10 +316,13 @@ fn database(dir: &Path) -> PathBuf {
     dir.join("microwave.db")
 }
 
+#[expect(
+    clippy::print_stderr,
+    reason = "a skipped database test announces the skip on stderr, like the rest of the suite"
+)]
 fn postgres_url() -> Option<String> {
     let required = std::env::var("MICROWAVE_REQUIRE_POSTGRES")
-        .ok()
-        .is_some_and(|value| matches!(value.to_ascii_lowercase().as_str(), "1" | "true"));
+        .is_ok_and(|value| matches!(value.to_ascii_lowercase().as_str(), "1" | "true"));
     match std::env::var("MICROWAVE_TEST_POSTGRES_URL") {
         Ok(url) if !url.trim().is_empty() => Some(url),
         Ok(_) if required => {
@@ -327,12 +346,16 @@ fn postgres_url() -> Option<String> {
 fn read_cookbook_manifest(store: &SqliteStore, org_id: &str) -> Value {
     let version = store
         .find_cookbook_version(org_id, "app", "1.2.3")
-        .unwrap()
+        .expect("find_cookbook_version failed")
         .expect("cookbook version");
-    serde_json::from_str(&version.manifest).unwrap()
+    serde_json::from_str(&version.manifest).expect("from_str failed")
 }
 
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "a single ordered end-to-end scenario; the step order is part of the behaviour under test"
+)]
 fn imports_users_keys_orgs_objects_cookbooks_and_acls() {
     let root = tempfile::tempdir().unwrap();
     let backup = fixture(root.path(), "roundtrip");
@@ -354,7 +377,7 @@ fn imports_users_keys_orgs_objects_cookbooks_and_acls() {
         Compression::None,
     )
     .unwrap();
-    assert!(summary.warnings.is_empty(), "{:?}", summary.warnings);
+    assert_eq!(summary.warnings.len(), 0, "{:?}", summary.warnings);
 
     let store = SqliteStore::open(&database(data.path())).unwrap();
     let alice_name = "alice-roundtrip";
@@ -465,7 +488,7 @@ fn imports_users_keys_orgs_objects_cookbooks_and_acls() {
         .find(|entry| entry.permission == Permission::Read)
         .unwrap();
     assert_eq!(node_read.users, vec![alice_name, pivotal_name]);
-    assert!(node_read.clients.is_empty());
+    assert_eq!(node_read.clients.len(), 0);
     assert!(node_read.groups.contains(&"admins".to_string()));
     assert!(node_read.groups.contains(&"ops".to_string()));
     assert!(store
@@ -511,7 +534,7 @@ fn imports_users_keys_orgs_objects_cookbooks_and_acls() {
     let bookshelf = LocalObjectStore::new(data.path().join("bookshelf"), "", "http://localhost");
     for checksum in &cookbook.checksums {
         let bytes = bookshelf.get(&org.id, checksum).unwrap();
-        assert!(!bytes.is_empty());
+        assert_ne!(bytes.len(), 0);
         assert!(object_path(&data.path().join("bookshelf"), &org.id, checksum).is_file());
     }
 
@@ -523,7 +546,7 @@ fn imports_users_keys_orgs_objects_cookbooks_and_acls() {
         Compression::None,
     )
     .unwrap();
-    assert!(summary_again.warnings.is_empty());
+    assert_eq!(summary_again.warnings.len(), 0);
     let store = SqliteStore::open(&database(data.path())).unwrap();
     assert_eq!(store.list_users().unwrap().len(), 3);
     assert_eq!(store.list_orgs().unwrap().len(), 1);
@@ -546,7 +569,7 @@ fn reuses_an_existing_global_server_admins_group() {
         Compression::None,
     )
     .unwrap();
-    assert!(summary.warnings.is_empty(), "{:?}", summary.warnings);
+    assert_eq!(summary.warnings.len(), 0, "{:?}", summary.warnings);
 
     let store = SqliteStore::open(&database(data.path())).unwrap();
     let group = store
@@ -713,7 +736,7 @@ fn refuses_a_bootstrapped_user_without_merge_users_and_reuses_it_with_merge() {
             "bcrypt",
             "existing-hash",
             "existing-salt",
-            false,
+            Admin::No,
         )
         .unwrap();
     drop(store);
@@ -793,7 +816,7 @@ fn replace_acls_removes_revoked_grants_and_group_members() {
             "bcrypt",
             "h",
             "s",
-            false,
+            Admin::No,
         )
         .unwrap();
     let global_users = store.find_global_group("users").unwrap().unwrap();
@@ -968,7 +991,7 @@ fn failed_import_restores_existing_acls_and_group_membership() {
     )
     .unwrap_err()
     .to_string();
-    assert!(!error.is_empty());
+    assert_ne!(error.len(), 0);
 
     let store = SqliteStore::open(&database(data.path())).unwrap();
     let node = store.find_node(&org.id, "web1").unwrap().unwrap();
@@ -1010,7 +1033,7 @@ fn merge_users_without_key_dump_preserves_target_credentials_and_default_key() {
             "bcrypt",
             "target-hash",
             "target-salt",
-            true,
+            Admin::Yes,
             &UserProfile {
                 display_name: Some("Target Admin".into()),
                 first_name: Some("Target".into()),
@@ -1073,7 +1096,7 @@ fn merge_users_preserves_an_existing_target_default_key() {
             "bcrypt",
             "target-hash",
             "target-salt",
-            false,
+            Admin::No,
         )
         .unwrap();
     store
@@ -1207,6 +1230,10 @@ fn rejects_a_backup_that_is_not_a_knife_repository() {
 }
 
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "a single ordered end-to-end scenario; the step order is part of the behaviour under test"
+)]
 fn postgres_import_round_trip() {
     use microwave_store::{
         AuthzRepository, CookbookRepository, IdentityRepository, ObjectRepository,
@@ -1245,7 +1272,7 @@ fn postgres_import_round_trip() {
             "bcrypt",
             "existing-hash",
             "existing-salt",
-            false,
+            Admin::No,
         ))
         .expect("create existing pivotal");
     drop(seeding);
@@ -1263,7 +1290,7 @@ fn postgres_import_round_trip() {
         },
     )
     .unwrap();
-    assert!(summary.warnings.is_empty(), "{:?}", summary.warnings);
+    assert_eq!(summary.warnings.len(), 0, "{:?}", summary.warnings);
 
     let store = runtime
         .block_on(microwave_store_postgres::PostgresStore::connect(&url))
@@ -1337,7 +1364,7 @@ fn merge_users_reconciles_server_admins_for_preserved_admin_state() {
             "bcrypt",
             "target-hash",
             "target-salt",
-            false,
+            Admin::No,
         )
         .unwrap();
     let server_admins = store.ensure_global_group("server-admins").unwrap();
@@ -1351,7 +1378,7 @@ fn merge_users_reconciles_server_admins_for_preserved_admin_state() {
             "bcrypt",
             "other-hash",
             "other-salt",
-            true,
+            Admin::Yes,
         )
         .unwrap();
     store
@@ -1410,7 +1437,7 @@ fn merge_users_with_replace_credentials_removes_stale_server_admin() {
             "bcrypt",
             "target-hash",
             "target-salt",
-            true,
+            Admin::Yes,
         )
         .unwrap();
     let server_admins = store.ensure_global_group("server-admins").unwrap();
@@ -1466,7 +1493,7 @@ fn replace_user_credentials_removes_target_default_key_when_backup_has_none() {
             "bcrypt",
             "target-hash",
             "target-salt",
-            false,
+            Admin::No,
         )
         .unwrap();
     store
@@ -1519,7 +1546,7 @@ fn merged_user_key_preservation_does_not_affect_non_merged_users() {
             "bcrypt",
             "target-hash",
             "target-salt",
-            true,
+            Admin::Yes,
         )
         .unwrap();
     store
@@ -1673,7 +1700,7 @@ fn replace_acls_restores_target_state_after_postgres_failure() {
     )
     .unwrap_err()
     .to_string();
-    assert!(!error.is_empty());
+    assert_ne!(error.len(), 0);
 
     let store = runtime
         .block_on(microwave_store_postgres::PostgresStore::connect(&url))
@@ -2003,7 +2030,7 @@ fn malformed_policy_file_warns_and_skips() {
     write_text(&org_dir.join("policies/broken.json"), "{not json");
 
     let plan = prepare_knife_backup(&backup).unwrap();
-    assert!(plan.snapshot.policies.is_empty());
+    assert_eq!(plan.snapshot.policies.len(), 0);
     assert!(plan
         .summary
         .warnings
@@ -2017,7 +2044,7 @@ fn missing_policy_directories_are_silent() {
     let backup = fixture(root.path(), "no-policies");
 
     let plan = prepare_knife_backup(&backup).unwrap();
-    assert!(plan.snapshot.policies.is_empty());
+    assert_eq!(plan.snapshot.policies.len(), 0);
     assert!(!plan
         .summary
         .warnings
@@ -2081,7 +2108,7 @@ fn policy_groups_warn_and_skip_unknown_revisions() {
 
     let plan = prepare_knife_backup(&backup).unwrap();
     assert_eq!(plan.snapshot.policy_groups.len(), 1);
-    assert!(plan.snapshot.policy_group_revision_associations.is_empty());
+    assert_eq!(plan.snapshot.policy_group_revision_associations.len(), 0);
     assert!(plan
         .summary
         .warnings
@@ -2097,7 +2124,7 @@ fn malformed_policy_group_file_warns_and_skips() {
     write_text(&org_dir.join("policy_groups/broken.json"), "{not json");
 
     let plan = prepare_knife_backup(&backup).unwrap();
-    assert!(plan.snapshot.policy_groups.is_empty());
+    assert_eq!(plan.snapshot.policy_groups.len(), 0);
     assert!(plan
         .summary
         .warnings
@@ -2243,7 +2270,7 @@ fn imports_policyfile_cookbook_artifacts_with_manifests_and_blobs() {
         stored.manifest,
         *version.serialized_object.as_ref().unwrap()
     );
-    assert!(!stored.checksums.is_empty());
+    assert_ne!(stored.checksums.len(), 0);
     for checksum in &stored.checksums {
         assert!(bookshelf
             .join(format!("organization-{}", org.id))
@@ -2262,7 +2289,7 @@ fn cookbook_artifact_invalid_identifiers_warn_and_are_skipped() {
     write_text(&artifact.join("metadata.rb"), METADATA_RB);
 
     let plan = prepare_knife_backup(&backup).unwrap();
-    assert!(plan.snapshot.cookbook_artifacts.is_empty());
+    assert_eq!(plan.snapshot.cookbook_artifacts.len(), 0);
     assert!(plan
         .summary
         .warnings
@@ -2570,7 +2597,7 @@ fn cookbook_artifact_directory_without_a_dash_is_skipped() {
     write_text(&artifact.join("metadata.rb"), METADATA_RB);
 
     let plan = prepare_knife_backup(&backup).unwrap();
-    assert!(plan.snapshot.cookbook_artifacts.is_empty());
+    assert_eq!(plan.snapshot.cookbook_artifacts.len(), 0);
     assert!(plan
         .summary
         .warnings

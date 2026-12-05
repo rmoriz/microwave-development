@@ -1,13 +1,15 @@
-use microwave_store::{ActorType, SqliteStore};
+//! Actor key listing, expiry status and lookup.
+
+use microwave_store::{ActorType, Admin, SqliteStore};
 
 fn store_with_user() -> (SqliteStore, String) {
-    let store = SqliteStore::open_in_memory().unwrap();
+    let store = SqliteStore::open_in_memory().expect("open in-memory store");
     let user = store
-        .create_user("alice", "alice@example.com", "bcrypt", "h", "s", false)
-        .unwrap();
+        .create_user("alice", "alice@example.com", "bcrypt", "h", "s", Admin::No)
+        .expect("create alice");
     store
         .add_actor_key(&user.id, ActorType::User, "default", "default-key")
-        .unwrap();
+        .expect("add alice's default key");
     (store, user.id)
 }
 

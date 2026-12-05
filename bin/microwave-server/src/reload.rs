@@ -22,10 +22,17 @@ use uuid::Uuid;
 /// `Interval` is wired by the periodic timer; `Manual` is used by tests and
 /// administrative callers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-#[allow(dead_code)]
-pub enum Trigger {
+pub(crate) enum Trigger {
     Sighup,
     Interval,
+    /// Only tests and administrative callers request a manual reload.
+    #[cfg_attr(
+        not(test),
+        expect(
+            dead_code,
+            reason = "the startup paths only raise sighup and interval; tests ask for a manual reload"
+        )
+    )]
     Manual,
 }
 
@@ -44,7 +51,7 @@ impl fmt::Display for Trigger {
 /// environment parse error can quote the offending input line, so treat the
 /// status file as sensitive.
 #[derive(Debug)]
-pub struct ReloadError(String);
+pub(crate) struct ReloadError(String);
 
 impl fmt::Display for ReloadError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -54,8 +61,8 @@ impl fmt::Display for ReloadError {
 
 impl std::error::Error for ReloadError {}
 
-fn rejected(message: impl ToString) -> ReloadError {
-    ReloadError(message.to_string())
+fn rejected(message: String) -> ReloadError {
+    ReloadError(message)
 }
 
 /// Status file written next to the data directory. The token is copied from
@@ -66,7 +73,7 @@ const STATUS_FILE: &str = "objectstore.reload";
 const REQUEST_FILE: &str = "objectstore.reload.request";
 
 /// Rebuilds and proves the routing snapshot, then swaps it in.
-pub struct Reloader {
+pub(crate) struct Reloader {
     config_path: Option<PathBuf>,
     store: Arc<dyn MetadataStore>,
     router: Arc<RoutingObjectStore>,
@@ -84,7 +91,7 @@ pub struct Reloader {
 }
 
 impl Reloader {
-    pub fn new(
+    pub(crate) fn new(
         config_path: Option<PathBuf>,
         store: Arc<dyn MetadataStore>,
         router: Arc<RoutingObjectStore>,
@@ -106,13 +113,13 @@ impl Reloader {
     }
 
     /// Write the initial `boot` status. Failures are the caller's to log.
-    pub async fn write_boot_status(&self) -> std::io::Result<()> {
+    pub(crate) fn write_boot_status(&self) -> std::io::Result<()> {
         self.write_status(None, "boot", "ok", None)
     }
 
     /// Reload the snapshot. On any error the old snapshot stays installed and
     /// the rejection is recorded in the status file.
-    pub async fn reload(&self, trigger: Trigger) -> Result<(), ReloadError> {
+    pub(crate) async fn reload(&self, trigger: Trigger) -> Result<(), ReloadError> {
         let _guard = self.lock.lock().await;
         // Only the token this reload actually read may be consumed. A token
         // written while this reload runs belongs to the queued reload.
@@ -165,15 +172,16 @@ impl Reloader {
 
     /// The body of a reload, run under the lock.
     async fn run(&self, _trigger: Trigger) -> Result<(), ReloadError> {
-        let mut config = Config::load(self.config_path.as_deref()).map_err(rejected)?;
+        let mut config = Config::load(self.config_path.as_deref())
+            .map_err(|error| rejected(error.to_string()))?;
         bootstrap::apply_bookshelf_secrets(&mut config, self.store.as_ref())
             .await
-            .map_err(rejected)?;
+            .map_err(|error| rejected(error.to_string()))?;
         let secret = match config.object_store.backend {
             ObjectStoreBackend::Local => {
                 let secret = bootstrap::ensure_object_store_secret(&config, self.store.as_ref())
                     .await
-                    .map_err(rejected)?;
+                    .map_err(|error| rejected(error.to_string()))?;
                 config.object_store.secret = Some(secret.clone());
                 secret
             }
@@ -182,14 +190,14 @@ impl Reloader {
 
         let snapshot = assemble(&config, self.store.as_ref(), &secret)
             .await
-            .map_err(rejected)?;
+            .map_err(|error| rejected(error.to_string()))?;
         verify_buckets(&config.object_store, &snapshot)
             .await
-            .map_err(rejected)?;
+            .map_err(|error| rejected(error.to_string()))?;
         // Resolve only after the snapshot proved usable, then swap both.
         let quotas = crate::quotas::resolve(&config, self.store.as_ref())
             .await
-            .map_err(rejected)?;
+            .map_err(|error| rejected(error.to_string()))?;
         // Every supporting handle first, then the router: the new snapshot
         // signs local bookshelf URLs with `secret` and enforces `quotas`, so it
         // must not go live before both are in place.
@@ -239,7 +247,7 @@ impl Reloader {
 /// org creations inside one second leave the newest timestamp unchanged while
 /// the count still moves.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Stamp {
+pub(crate) struct Stamp {
     config_mtime: Option<std::time::SystemTime>,
     config_len: u64,
     secrets: Option<String>,
@@ -286,7 +294,7 @@ async fn stamp(reloader: &Reloader, config_path: Option<&Path>) -> Result<Stamp,
 /// The first stamp is taken before the first tick, so startup never triggers an
 /// unconditional reload. A failed first read is simply compared on the next
 /// tick. Reload errors are the reloader's to log and record in the status.
-pub fn spawn_periodic_reloader(
+pub(crate) fn spawn_periodic_reloader(
     reloader: Arc<Reloader>,
     interval_seconds: u64,
 ) -> Option<tokio::task::JoinHandle<()>> {
@@ -373,6 +381,8 @@ fn answered_token(path: &Path, boot_id: &str) -> Option<String> {
 
 /// Publish `contents` with a rename. Unix callers get mode `0640`.
 fn write_atomic(path: &Path, contents: &[u8]) -> std::io::Result<()> {
+    use std::io::Write;
+
     let parent = path
         .parent()
         .filter(|parent| !parent.as_os_str().is_empty())
@@ -394,7 +404,6 @@ fn write_atomic(path: &Path, contents: &[u8]) -> std::io::Result<()> {
         options.mode(0o640);
     }
     let mut file = options.open(&temp)?;
-    use std::io::Write;
     file.write_all(contents)?;
     file.sync_all()?;
     drop(file);
@@ -415,8 +424,8 @@ mod tests {
     use microwave_config::Config;
     use microwave_objectstore::{ObjectStore, RoutingObjectStore};
     use microwave_store::{
-        MetadataStore, QuotaKind, QuotaRepository, SecretsRepository, SqliteStore,
-        OBJECT_STORE_SECRET_GROUP, OBJECT_STORE_SECRET_NAME,
+        QuotaKind, QuotaRepository, SecretsRepository, SqliteStore, OBJECT_STORE_SECRET_GROUP,
+        OBJECT_STORE_SECRET_NAME,
     };
     use std::path::{Path, PathBuf};
     use std::sync::Arc;
@@ -471,14 +480,15 @@ verify_buckets = false
         let router = Arc::new(RoutingObjectStore::new(snapshot));
         let local_secret = Arc::new(arc_swap::ArcSwap::from_pointee("secret".to_string()));
         let quotas = Arc::new(arc_swap::ArcSwap::from_pointee(config.quotas.clone()));
+        let metadata_store = Arc::<SqliteStore>::clone(&store);
         let reloader = Arc::new(Reloader::new(
             Some(config_path.clone()),
-            store.clone(),
-            router.clone(),
+            metadata_store,
+            Arc::clone(&router),
             data_dir.clone(),
             "boot-1".into(),
-            local_secret.clone(),
-            quotas.clone(),
+            local_secret,
+            Arc::clone(&quotas),
         ));
 
         Harness {
@@ -562,10 +572,10 @@ verify_buckets = false
         );
 
         let capture = Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
-        let writer = capture.clone();
+        let writer = Arc::clone(&capture);
         let subscriber = tracing_subscriber::fmt()
             .with_ansi(false)
-            .with_writer(move || CaptureWriter(writer.clone()))
+            .with_writer(move || CaptureWriter(Arc::clone(&writer)))
             .finish();
         let guard = tracing::subscriber::set_default(subscriber);
 
@@ -640,10 +650,10 @@ verify_buckets = false
         );
 
         let capture = Arc::new(std::sync::Mutex::new(Vec::<u8>::new()));
-        let writer = capture.clone();
+        let writer = Arc::clone(&capture);
         let subscriber = tracing_subscriber::fmt()
             .with_ansi(false)
-            .with_writer(move || CaptureWriter(writer.clone()))
+            .with_writer(move || CaptureWriter(Arc::clone(&writer)))
             .finish();
         let guard = tracing::subscriber::set_default(subscriber);
 
@@ -677,7 +687,7 @@ verify_buckets = false
         // No temp file survives the rename.
         let leftovers: Vec<_> = std::fs::read_dir(&harness.data_dir)
             .unwrap()
-            .filter_map(|entry| entry.ok())
+            .filter_map(std::result::Result::ok)
             .map(|entry| entry.file_name().to_string_lossy().into_owned())
             .filter(|name| name.starts_with(".objectstore.reload.tmp-"))
             .collect();
@@ -688,7 +698,7 @@ verify_buckets = false
     async fn the_boot_status_is_ok_and_token_free() {
         let harness = harness().await;
 
-        harness.reloader.write_boot_status().await.unwrap();
+        harness.reloader.write_boot_status().unwrap();
 
         let status = status(&harness.data_dir);
         assert_eq!(status["trigger"], "boot");
@@ -709,13 +719,12 @@ verify_buckets = false
         std::fs::write(data_dir.join("objectstore.reload"), status.to_string()).unwrap();
     }
 
-    fn base_config_at(bucket: &str, endpoint: &str, verify: bool) -> String {
+    /// Like [`base_config`], but points the snapshot at `endpoint` and enables
+    /// the bucket probe so a reload talks to the test listener.
+    fn base_config_at(bucket: &str, endpoint: &str) -> String {
         base_config(Some(bucket))
             .replace("http://127.0.0.1:3900", endpoint)
-            .replace(
-                "verify_buckets = false",
-                &format!("verify_buckets = {verify}"),
-            )
+            .replace("verify_buckets = false", "verify_buckets = true")
     }
 
     #[tokio::test]
@@ -774,11 +783,11 @@ verify_buckets = false
         });
         write_config(
             &harness.config_path,
-            &base_config_at("mw-new", &format!("http://{addr}"), true),
+            &base_config_at("mw-new", &format!("http://{addr}")),
         );
 
         let first = tokio::spawn({
-            let reloader = harness.reloader.clone();
+            let reloader = Arc::clone(&harness.reloader);
             async move { reloader.reload(Trigger::Manual).await }
         });
         // Let the first reload pass its token read before racing it.
@@ -789,7 +798,7 @@ verify_buckets = false
         )
         .unwrap();
         let second = tokio::spawn({
-            let reloader = harness.reloader.clone();
+            let reloader = Arc::clone(&harness.reloader);
             async move { reloader.reload(Trigger::Manual).await }
         });
 
@@ -935,14 +944,15 @@ verify_buckets = false
     async fn a_zero_interval_starts_no_timer() {
         let harness = harness().await;
 
-        assert!(spawn_periodic_reloader(harness.reloader.clone(), 0).is_none());
+        assert!(spawn_periodic_reloader(harness.reloader, 0).is_none());
     }
 
     #[tokio::test]
     async fn a_positive_interval_starts_a_timer() {
         let harness = harness().await;
 
-        let handle = spawn_periodic_reloader(harness.reloader.clone(), 1).expect("a timer task");
+        let handle =
+            spawn_periodic_reloader(Arc::clone(&harness.reloader), 1).expect("a timer task");
         handle.abort();
         let _ = handle.await;
     }
@@ -953,7 +963,8 @@ verify_buckets = false
     #[tokio::test]
     async fn the_timer_reloads_a_changed_stamp_but_not_the_primed_one() {
         let harness = harness().await;
-        let handle = spawn_periodic_reloader(harness.reloader.clone(), 1).expect("a timer task");
+        let handle =
+            spawn_periodic_reloader(Arc::clone(&harness.reloader), 1).expect("a timer task");
         // Let the task prime its first stamp before the write lands, so the
         // change is what triggers the reload.
         tokio::time::sleep(Duration::from_millis(200)).await;
@@ -983,7 +994,8 @@ verify_buckets = false
     #[tokio::test]
     async fn a_rejected_reload_is_retried_on_the_next_tick() {
         let harness = harness().await;
-        let handle = spawn_periodic_reloader(harness.reloader.clone(), 1).expect("a timer task");
+        let handle =
+            spawn_periodic_reloader(Arc::clone(&harness.reloader), 1).expect("a timer task");
         tokio::time::sleep(Duration::from_millis(200)).await;
         // `Bad` is structurally invalid, so every attempt is rejected.
         write_config(&harness.config_path, &base_config(Some("Bad")));
@@ -1047,13 +1059,14 @@ verify_buckets = false
         ));
         let secret = Arc::new(arc_swap::ArcSwap::from_pointee("old-secret".to_string()));
         let quotas = Arc::new(arc_swap::ArcSwap::from_pointee(config.quotas.clone()));
+        let metadata_store = Arc::<SqliteStore>::clone(&store);
         let reloader = Reloader::new(
             Some(config_path),
-            store.clone(),
+            metadata_store,
             router,
             data_dir,
             "boot-1".into(),
-            secret.clone(),
+            Arc::clone(&secret),
             quotas,
         );
         store
@@ -1093,7 +1106,4 @@ verify_buckets = false
             Ok(())
         }
     }
-
-    #[allow(dead_code)]
-    fn assert_store(_store: &dyn MetadataStore) {}
 }

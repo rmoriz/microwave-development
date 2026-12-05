@@ -1,3 +1,6 @@
+//! Organization authorization: the admin flag drives server-admin membership
+//! and the access checks on organization routes.
+
 mod support;
 
 use axum::http::StatusCode;
@@ -22,7 +25,7 @@ async fn send(
             user,
         ))
         .await
-        .unwrap();
+        .expect("the router handles the signed request");
     let status = response.status();
     (status, support::response_json(response).await)
 }
@@ -35,12 +38,12 @@ fn add_to_users_group(
     let group = state
         .sqlite()
         .find_group(&org.id, "users")
-        .unwrap()
-        .unwrap();
+        .expect("the users group lookup runs")
+        .expect("the organization has a users group");
     state
         .sqlite()
         .add_group_member(&group.authz_id, &user.authz_id)
-        .unwrap();
+        .expect("adding the user to the users group succeeds");
 }
 
 #[tokio::test]

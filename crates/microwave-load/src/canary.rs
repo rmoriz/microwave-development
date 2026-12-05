@@ -7,6 +7,7 @@
 
 use crate::fixture::CANARY_ENVIRONMENT;
 use std::collections::HashMap;
+use std::fmt::Write as _;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{ExitStatus, Stdio};
@@ -28,7 +29,7 @@ pub const STDERR_TAIL: usize = 20;
 /// Ten minutes is well past a slow real converge; the bound matters because the
 /// canary runs after the driver, so a hung child would otherwise keep the run
 /// from ever writing its report.
-pub const CANARY_TIMEOUT: Duration = Duration::from_secs(10 * 60);
+pub const CANARY_TIMEOUT: Duration = Duration::from_mins(10);
 /// How long a killed child's stderr pipe may stay open, e.g. because a
 /// grandchild inherited it.
 const STDERR_GRACE: Duration = Duration::from_secs(1);
@@ -45,14 +46,18 @@ pub const SKIPPED: &str = "canary skipped: chef-client not found";
 /// One canary node and the client key that signs for it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Target {
+    /// Canary node name to converge.
     pub node: String,
+    /// Client key the real `chef-client` signs with.
     pub key: PathBuf,
 }
 
 /// A finished canary.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Outcome {
+    /// Node name the canary converged.
     pub node: String,
+    /// Whether the child exited successfully.
     ok: bool,
     /// Why it failed: the exit code, or the spawn/wait error.
     reason: String,
@@ -67,7 +72,7 @@ impl Outcome {
         let status = if self.ok { "ok" } else { "failed" };
         let mut line = format!("{}: {status}", self.node);
         if !self.reason.is_empty() {
-            line.push_str(&format!(" ({})", self.reason));
+            let _ = write!(line, " ({})", self.reason);
         }
         for stderr in &self.stderr {
             line.push_str("\n  ");
@@ -80,7 +85,9 @@ impl Outcome {
 /// What the canary contributed to a run.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Canary {
+    /// One outcome per canary that ran, in numeric index order.
     pub outcomes: Vec<Outcome>,
+    /// Why the canary did not run, e.g. a missing binary.
     pub note: Option<String>,
 }
 
@@ -350,9 +357,10 @@ mod tests {
 
     #[test]
     fn only_the_last_stderr_lines_are_kept() {
-        let stderr = (0..30)
-            .map(|line| format!("line {line}\n"))
-            .collect::<String>();
+        let mut stderr = String::new();
+        for line in 0..30 {
+            writeln!(stderr, "line {line}").expect("a String write cannot fail");
+        }
         let tail = tail(&stderr, STDERR_TAIL);
 
         assert_eq!(tail.len(), STDERR_TAIL);

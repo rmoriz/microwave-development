@@ -26,3 +26,6 @@ tokio = { workspace = true, features = ["process"] }
 axum.workspace = true
 tempfile.workspace = true
 tokio = { workspace = true, features = ["test-util"] }
+
+[lints]
+workspace = true

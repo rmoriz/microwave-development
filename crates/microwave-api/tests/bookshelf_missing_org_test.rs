@@ -25,7 +25,7 @@ const ORG: &str = "no-bucket-org";
 fn expiry() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .unwrap()
+        .expect("system clock is after the Unix epoch")
         .as_secs()
         + 900
 }
@@ -39,7 +39,7 @@ fn object_path(secret: &str, checksum: &str, method: &str) -> String {
 async fn body_bytes(response: Response) -> Vec<u8> {
     axum::body::to_bytes(response.into_body(), usize::MAX)
         .await
-        .unwrap()
+        .expect("response body collects")
         .to_vec()
 }
 
@@ -50,7 +50,7 @@ async fn send(app: &Router, method: &str, path: &str, body: &[u8]) -> Response {
                 .method(method)
                 .uri(path)
                 .body(Body::from(body.to_vec()))
-                .unwrap(),
+                .expect("request body is valid"),
         )
         .await
         .unwrap()
@@ -63,7 +63,12 @@ async fn upload_fixture() -> (AppState, String) {
     let app = support::app(state.clone());
     let contents = b"blob that lives in the wrong bucket";
     let checksum = md5_hex(contents);
-    let secret = state.config.object_store.secret.clone().unwrap();
+    let secret = state
+        .config
+        .object_store
+        .secret
+        .clone()
+        .expect("test state has an object store secret");
 
     let response = send(
         &app,
@@ -72,7 +77,11 @@ async fn upload_fixture() -> (AppState, String) {
         contents,
     )
     .await;
-    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        response.status(),
+        StatusCode::OK,
+        "fixture upload should succeed"
+    );
     let response = send(&app, "HEAD", &object_path(&secret, &checksum, "GET"), b"").await;
     assert_eq!(
         response.status(),
@@ -89,10 +98,10 @@ fn app_with(state: &AppState, store: impl ObjectStore + 'static) -> Router {
     support::app(
         AppState::new(
             Arc::clone(&state.store),
-            state.config.clone(),
+            Arc::clone(&state.config),
             Arc::new(store),
         )
-        .unwrap(),
+        .expect("state rebuilds around the swapped object store"),
     )
 }
 
@@ -223,7 +232,7 @@ impl ObjectStore for NoMetadataStore {
     ) -> Result<(), ObjectStoreError> {
         self.objects
             .lock()
-            .unwrap()
+            .expect("test mutex is not poisoned")
             .insert(format!("{organization_id}/{checksum}"), data.to_vec());
         Ok(())
     }
@@ -231,7 +240,7 @@ impl ObjectStore for NoMetadataStore {
     fn get(&self, organization_id: &str, checksum: &str) -> Result<Vec<u8>, ObjectStoreError> {
         self.objects
             .lock()
-            .unwrap()
+            .expect("test mutex is not poisoned")
             .get(&format!("{organization_id}/{checksum}"))
             .cloned()
             .ok_or(ObjectStoreError::NotFound)
@@ -240,7 +249,7 @@ impl ObjectStore for NoMetadataStore {
     fn exists(&self, organization_id: &str, checksum: &str) -> bool {
         self.objects
             .lock()
-            .unwrap()
+            .expect("test mutex is not poisoned")
             .contains_key(&format!("{organization_id}/{checksum}"))
     }
 
@@ -248,7 +257,7 @@ impl ObjectStore for NoMetadataStore {
         Ok(self
             .objects
             .lock()
-            .unwrap()
+            .expect("test mutex is not poisoned")
             .remove(&format!("{organization_id}/{checksum}"))
             .is_some())
     }

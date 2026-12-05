@@ -1,3 +1,4 @@
+//! Cookbook artifacts: content-addressed cookbook versions keyed by identifier.
 use crate::chef_json::ChefJson;
 use crate::cookbooks::{delete_blobs, manifest_checksums, render_manifest};
 use crate::helpers::{
@@ -11,6 +12,7 @@ use axum::{Extension, Json, Router};
 use microwave_store::{Org, Permission, StoredCookbookArtifact};
 use serde_json::{json, Map, Value};
 
+/// Build the router for the organization cookbook artifact endpoints.
 pub fn routes() -> Router<AppState> {
     Router::new()
         .route(

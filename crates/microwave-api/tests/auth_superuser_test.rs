@@ -1,3 +1,6 @@
+//! The configured superuser name decides which authenticated principal gets
+//! server-wide privileges.
+
 mod support;
 
 use axum::http::StatusCode;
@@ -26,7 +29,7 @@ async fn send(
             user,
         ))
         .await
-        .unwrap();
+        .expect("router accepts the signed request");
     let status = response.status();
     (status, support::response_json(response).await)
 }

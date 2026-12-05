@@ -1,7 +1,8 @@
 use async_trait::async_trait;
 use chrono::{Duration, SecondsFormat, Utc};
 use microwave_store::{
-    OAuthAccessGrant, OAuthAccessToken, OAuthApplication, OAuthRepository, StoreError,
+    Confidential, OAuthAccessGrant, OAuthAccessToken, OAuthApplication, OAuthRepository,
+    RefreshToken, StoreError,
 };
 use sqlx::postgres::PgRow;
 use sqlx::{AssertSqlSafe, Row};
@@ -88,7 +89,7 @@ impl OAuthRepository for PostgresStore {
         name: &str,
         redirect_uri: &str,
         scopes: &str,
-        confidential: bool,
+        confidential: Confidential,
     ) -> Result<OAuthApplication, StoreError> {
         if name.trim().is_empty() {
             return Err(StoreError::Invalid("name must not be empty".into()));
@@ -109,7 +110,7 @@ impl OAuthRepository for PostgresStore {
         .bind(&secret)
         .bind(redirect_uri.trim())
         .bind(scopes)
-        .bind(confidential)
+        .bind(confidential.as_bool())
         .bind(&timestamp)
         .fetch_one(self.pool())
         .await
@@ -346,10 +347,10 @@ impl OAuthRepository for PostgresStore {
         application_id: i64,
         scopes: &str,
         expires_in: Option<i64>,
-        include_refresh_token: bool,
+        include_refresh_token: RefreshToken,
     ) -> Result<OAuthAccessToken, StoreError> {
         let token = random_token();
-        let refresh_token = include_refresh_token.then(random_token);
+        let refresh_token = include_refresh_token.as_bool().then(random_token);
         let timestamp = now();
         sqlx::query(
             "INSERT INTO oauth_access_tokens

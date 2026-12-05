@@ -1,3 +1,5 @@
+//! Live-crawler tests against a signed local axum fixture.
+
 use axum::extract::{Request, State};
 use axum::http::{header, HeaderMap, Method, StatusCode};
 use axum::response::{IntoResponse, Response};
@@ -54,10 +56,12 @@ struct Recorded {
     verification_error: Option<String>,
 }
 
-fn json_route(value: Value) -> Route {
+fn json_route(value: &Value) -> Route {
     Route {
         status: 200,
-        body: serde_json::to_string(&value).unwrap().into_bytes(),
+        body: serde_json::to_string(&value)
+            .expect("to_string failed")
+            .into_bytes(),
     }
 }
 
@@ -87,18 +91,22 @@ where
     let records = Arc::new(Mutex::new(Vec::new()));
     let state = AppState {
         routes: Arc::new(routes),
-        records: records.clone(),
+        records: Arc::clone(&records),
     };
     let app = Router::new().fallback(handle).with_state(state);
 
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    listener.set_nonblocking(true).unwrap();
-    let address = listener.local_addr().unwrap();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind failed");
+    listener
+        .set_nonblocking(true)
+        .expect("set_nonblocking failed");
+    let address = listener.local_addr().expect("local_addr failed");
     std::thread::spawn(move || {
-        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let runtime = tokio::runtime::Runtime::new().expect("new failed");
         runtime.block_on(async move {
-            let listener = tokio::net::TcpListener::from_std(listener).unwrap();
-            axum::serve(listener, app).await.unwrap();
+            let listener = tokio::net::TcpListener::from_std(listener).expect("from_std failed");
+            axum::serve(listener, app)
+                .await
+                .expect("the test server task failed");
         });
     });
 
@@ -115,23 +123,27 @@ async fn handle(State(state): State<AppState>, request: Request) -> Response {
 
     let (verified, verification_error) = verify_signature(&method, &path, &headers, &body);
     let mut header_map = HashMap::new();
-    for (name, value) in headers.iter() {
+    for (name, value) in &headers {
         header_map.insert(
             name.as_str().to_ascii_lowercase(),
             value.to_str().unwrap_or_default().to_string(),
         );
     }
-    state.records.lock().unwrap().push(Recorded {
-        method: method.to_string(),
-        path: path.clone(),
-        headers: header_map,
-        verified,
-        verification_error,
-    });
+    state
+        .records
+        .lock()
+        .expect("test mutex poisoned")
+        .push(Recorded {
+            method: method.to_string(),
+            path: path.clone(),
+            headers: header_map,
+            verified,
+            verification_error,
+        });
 
     match state.routes.get(&path) {
         Some(route) => {
-            let status = StatusCode::from_u16(route.status).unwrap();
+            let status = StatusCode::from_u16(route.status).expect("from_u16 failed");
             (
                 status,
                 [(header::CONTENT_TYPE, "application/json")],
@@ -212,7 +224,7 @@ fn header(headers: &HeaderMap, name: &str) -> Result<String, String> {
 
 fn write_key(dir: &std::path::Path) -> std::path::PathBuf {
     let path = dir.join("migrator.pem");
-    std::fs::write(&path, PRIVATE_KEY).unwrap();
+    std::fs::write(&path, PRIVATE_KEY).expect("write failed");
     path
 }
 
@@ -230,15 +242,19 @@ fn acl(actors: &[&str], groups: &[&str]) -> Value {
     })
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "one route table describing the whole fixture server; splitting it would hide which routes the crawler sees"
+)]
 fn full_routes() -> Vec<(&'static str, Route)> {
     vec![
         (
             "/organizations",
-            json_route(json!({"acme": "/organizations/acme", "beta": "/organizations/beta"})),
+            json_route(&json!({"acme": "/organizations/acme", "beta": "/organizations/beta"})),
         ),
         (
             "/organizations/acme",
-            json_route(json!({
+            json_route(&json!({
                 "name": "acme",
                 "full_name": "Acme Corp",
                 "guid": "aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"
@@ -246,7 +262,7 @@ fn full_routes() -> Vec<(&'static str, Route)> {
         ),
         (
             "/organizations/beta",
-            json_route(json!({
+            json_route(&json!({
                 "name": "beta",
                 "full_name": "Beta Inc",
                 "guid": "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
@@ -254,14 +270,14 @@ fn full_routes() -> Vec<(&'static str, Route)> {
         ),
         (
             "/users",
-            json_route(json!({
+            json_route(&json!({
                 "alice": "/users/alice",
                 "bob": "/users/bob"
             })),
         ),
         (
             "/users/alice",
-            json_route(json!({
+            json_route(&json!({
                 "username": "alice",
                 "email": "alice@example.com",
                 "display_name": "Alice",
@@ -274,7 +290,7 @@ fn full_routes() -> Vec<(&'static str, Route)> {
         ),
         (
             "/users/bob",
-            json_route(json!({
+            json_route(&json!({
                 "username": "bob",
                 "email": "bob@example.com",
                 "display_name": "Bob"
@@ -282,33 +298,36 @@ fn full_routes() -> Vec<(&'static str, Route)> {
         ),
         (
             "/users/alice/keys",
-            json_route(json!([
+            json_route(&json!([
                 {"name": "default", "uri": "/users/alice/keys/default", "expired": false}
             ])),
         ),
         (
             "/users/alice/keys/default",
-            json_route(json!({
+            json_route(&json!({
                 "name": "default",
                 "public_key": PUBLIC_KEY,
                 "expiration_date": "infinity"
             })),
         ),
-        ("/users/alice/_acl", json_route(acl(&["alice", "bob"], &[]))),
+        (
+            "/users/alice/_acl",
+            json_route(&acl(&["alice", "bob"], &[])),
+        ),
         (
             "/organizations/acme/users",
-            json_route(json!([
+            json_route(&json!([
                 {"user": {"username": "alice"}},
                 {"user": {"username": "bob"}}
             ])),
         ),
         (
             "/organizations/acme/clients",
-            json_route(json!({"web": "/organizations/acme/clients/web"})),
+            json_route(&json!({"web": "/organizations/acme/clients/web"})),
         ),
         (
             "/organizations/acme/clients/web",
-            json_route(json!({
+            json_route(&json!({
                 "name": "web",
                 "clientname": "web",
                 "validator": false,
@@ -318,7 +337,7 @@ fn full_routes() -> Vec<(&'static str, Route)> {
         ),
         (
             "/organizations/acme/clients/web/keys",
-            json_route(json!([
+            json_route(&json!([
                 {
                     "name": "default",
                     "uri": "/organizations/acme/clients/web/keys/default",
@@ -328,7 +347,7 @@ fn full_routes() -> Vec<(&'static str, Route)> {
         ),
         (
             "/organizations/acme/clients/web/keys/default",
-            json_route(json!({
+            json_route(&json!({
                 "name": "default",
                 "public_key": PUBLIC_KEY,
                 "expiration_date": "infinity"
@@ -336,11 +355,11 @@ fn full_routes() -> Vec<(&'static str, Route)> {
         ),
         (
             "/organizations/acme/clients/web/_acl",
-            json_route(acl(&["web", "alice"], &["clients"])),
+            json_route(&acl(&["web", "alice"], &["clients"])),
         ),
         (
             "/organizations/acme/groups",
-            json_route(json!({
+            json_route(&json!({
                 "admins": "/organizations/acme/groups/admins",
                 "clients": "/organizations/acme/groups/clients",
                 "users": "/organizations/acme/groups/users"
@@ -348,7 +367,7 @@ fn full_routes() -> Vec<(&'static str, Route)> {
         ),
         (
             "/organizations/acme/groups/admins",
-            json_route(json!({
+            json_route(&json!({
                 "name": "admins",
                 "groupname": "admins",
                 "actors": ["alice"],
@@ -359,7 +378,7 @@ fn full_routes() -> Vec<(&'static str, Route)> {
         ),
         (
             "/organizations/acme/groups/clients",
-            json_route(json!({
+            json_route(&json!({
                 "name": "clients",
                 "groupname": "clients",
                 "actors": ["web"],
@@ -370,7 +389,7 @@ fn full_routes() -> Vec<(&'static str, Route)> {
         ),
         (
             "/organizations/acme/groups/users",
-            json_route(json!({
+            json_route(&json!({
                 "name": "users",
                 "groupname": "users",
                 "actors": ["alice", "bob"],
@@ -381,28 +400,28 @@ fn full_routes() -> Vec<(&'static str, Route)> {
         ),
         (
             "/organizations/acme/nodes",
-            json_route(json!({"web1": "/organizations/acme/nodes/web1"})),
+            json_route(&json!({"web1": "/organizations/acme/nodes/web1"})),
         ),
         ("/organizations/acme/nodes/web1", text_route(200, NODE_BODY)),
         (
             "/organizations/acme/nodes/web1/_acl",
-            json_route(acl(&["alice", "bob"], &["admins"])),
+            json_route(&acl(&["alice", "bob"], &["admins"])),
         ),
         (
             "/organizations/acme/roles",
-            json_route(json!({"web": "/organizations/acme/roles/web"})),
+            json_route(&json!({"web": "/organizations/acme/roles/web"})),
         ),
         ("/organizations/acme/roles/web", text_route(200, ROLE_BODY)),
         (
             "/organizations/acme/environments",
-            json_route(json!({
+            json_route(&json!({
                 "_default": "/organizations/acme/environments/_default",
                 "production": "/organizations/acme/environments/production"
             })),
         ),
         (
             "/organizations/acme/environments/_default",
-            json_route(json!({
+            json_route(&json!({
                 "name": "_default",
                 "json_class": "Chef::Environment",
                 "chef_type": "environment",
@@ -417,11 +436,11 @@ fn full_routes() -> Vec<(&'static str, Route)> {
         ),
         (
             "/organizations/acme/data",
-            json_route(json!({"secrets": "/organizations/acme/data/secrets"})),
+            json_route(&json!({"secrets": "/organizations/acme/data/secrets"})),
         ),
         (
             "/organizations/acme/data/secrets",
-            json_route(json!({"database": "/organizations/acme/data/secrets/database"})),
+            json_route(&json!({"database": "/organizations/acme/data/secrets/database"})),
         ),
         (
             "/organizations/acme/data/secrets/database",
@@ -429,7 +448,7 @@ fn full_routes() -> Vec<(&'static str, Route)> {
         ),
         (
             "/organizations/acme/cookbooks",
-            json_route(json!({
+            json_route(&json!({
                 "app": {
                     "url": "/organizations/acme/cookbooks/app",
                     "versions": {
@@ -442,7 +461,7 @@ fn full_routes() -> Vec<(&'static str, Route)> {
         ),
         (
             "/organizations/acme/cookbooks/app",
-            json_route(json!({
+            json_route(&json!({
                 "app": {
                     "url": "/organizations/acme/cookbooks/app/1.2.3",
                     "versions": [
@@ -457,7 +476,7 @@ fn full_routes() -> Vec<(&'static str, Route)> {
         ),
         (
             "/organizations/acme/policies",
-            json_route(json!({
+            json_route(&json!({
                 "app": {
                     "uri": "/organizations/acme/policies/app",
                     "revisions": {"rev1": {}}
@@ -466,7 +485,7 @@ fn full_routes() -> Vec<(&'static str, Route)> {
         ),
         (
             "/organizations/acme/policies/app",
-            json_route(json!({
+            json_route(&json!({
                 "name": "app",
                 "revisions": {"rev1": {}}
             })),
@@ -477,7 +496,7 @@ fn full_routes() -> Vec<(&'static str, Route)> {
         ),
         (
             "/organizations/acme/policy_groups",
-            json_route(json!({
+            json_route(&json!({
                 "production": {
                     "uri": "/organizations/acme/policy_groups/production",
                     "policies": {"app": {"revision_id": "rev1"}}
@@ -486,21 +505,21 @@ fn full_routes() -> Vec<(&'static str, Route)> {
         ),
         (
             "/organizations/acme/policy_groups/production",
-            json_route(json!({
+            json_route(&json!({
                 "name": "production",
                 "policies": {"app": {"revision_id": "rev1"}}
             })),
         ),
         (
             "/organizations/acme/organizations/_acl",
-            json_route(acl(&["alice"], &["admins"])),
+            json_route(&acl(&["alice"], &["admins"])),
         ),
     ]
 }
 
 /// Minimal metadata routes for a single `acme` organization with one cookbook
 /// version. Optional collections and ACLs fall through to 404 and are skipped.
-fn blob_crawl_routes(version_body: Value) -> Vec<(&'static str, Route)> {
+fn blob_crawl_routes(version_body: &Value) -> Vec<(&'static str, Route)> {
     let cookbook = json!({
         "url": "/organizations/acme/cookbooks/app",
         "versions": {
@@ -512,7 +531,7 @@ fn blob_crawl_routes(version_body: Value) -> Vec<(&'static str, Route)> {
     vec![
         (
             "/organizations/acme",
-            json_route(json!({
+            json_route(&json!({
                 "name": "acme",
                 "full_name": "Acme Corp",
                 "guid": ORG_ID
@@ -520,11 +539,11 @@ fn blob_crawl_routes(version_body: Value) -> Vec<(&'static str, Route)> {
         ),
         (
             "/organizations/acme/cookbooks",
-            json_route(json!({"app": cookbook.clone()})),
+            json_route(&json!({"app": cookbook})),
         ),
         (
             "/organizations/acme/cookbooks/app",
-            json_route(json!({"app": cookbook})),
+            json_route(&json!({"app": cookbook})),
         ),
         (
             "/organizations/acme/cookbooks/app/1.2.3",
@@ -533,7 +552,7 @@ fn blob_crawl_routes(version_body: Value) -> Vec<(&'static str, Route)> {
     ]
 }
 
-fn cookbook_version_with_files(files: Value) -> Value {
+fn cookbook_version_with_files(files: &Value) -> Value {
     json!({
         "name": "app-1.2.3",
         "cookbook": "app",
@@ -555,7 +574,7 @@ fn org_blob_path(bookshelf: &std::path::Path, checksum: &str) -> std::path::Path
 fn blob_request_count(records: &Arc<Mutex<Vec<Recorded>>>, path: &str) -> usize {
     records
         .lock()
-        .unwrap()
+        .expect("test mutex poisoned")
         .iter()
         .filter(|record| record.path == path)
         .count()
@@ -573,22 +592,22 @@ fn downloads_absolute_cookbook_blobs_into_the_local_object_store() {
         ("/blobs/first", bytes_route(200, first.clone())),
         ("/blobs/second", bytes_route(200, second.clone())),
     ]);
-    let version = cookbook_version_with_files(json!([
+    let version = cookbook_version_with_files(&json!([
         {
             "name": "first.txt",
             "path": "files/first.txt",
-            "checksum": first_md5.clone(),
+            "checksum": first_md5,
             "url": format!("{blob_url}/blobs/first?X-Amz-Signature=blob-secret")
         },
         {
             "name": "second.txt",
             "path": "root_files/second.txt",
-            "checksum": second_md5.clone(),
+            "checksum": second_md5,
             "url": format!("{blob_url}/blobs/second?X-Amz-Credential=blob-credential")
         }
     ]));
 
-    let (url, _records) = start_server(blob_crawl_routes(version));
+    let (url, _records) = start_server(blob_crawl_routes(&version));
     let mut options = options(&url, dir.path());
     options.org = Some("acme".to_string());
     let bookshelf = dir.path().join("bookshelf");
@@ -630,16 +649,16 @@ fn a_second_crawl_skips_existing_cookbook_blobs() {
     let checksum = md5_hex(&body);
     let (blob_url, blob_records) =
         start_server(vec![("/blobs/one", bytes_route(200, body.clone()))]);
-    let version = cookbook_version_with_files(json!([
+    let version = cookbook_version_with_files(&json!([
         {
             "name": "one.txt",
             "path": "files/one.txt",
-            "checksum": checksum.clone(),
+            "checksum": checksum,
             "url": format!("{blob_url}/blobs/one")
         }
     ]));
 
-    let (url, _records) = start_server(blob_crawl_routes(version));
+    let (url, _records) = start_server(blob_crawl_routes(&version));
     let mut options = options(&url, dir.path());
     options.org = Some("acme".to_string());
     options.bookshelf_dir = Some(dir.path().join("bookshelf"));
@@ -670,18 +689,18 @@ fn a_checksum_mismatch_aborts_without_leaving_a_blob_or_leaking_the_url() {
     let expected = md5_hex(b"expected cookbook file\n");
     let (blob_url, _blob_records) =
         start_server(vec![("/blobs/tampered", bytes_route(200, returned))]);
-    let version = cookbook_version_with_files(json!([
+    let version = cookbook_version_with_files(&json!([
         {
             "name": "tampered.txt",
             "path": "files/tampered.txt",
-            "checksum": expected.clone(),
+            "checksum": expected,
             "url": format!(
                 "{blob_url}/blobs/tampered?X-Amz-Signature=super-secret-token"
             )
         }
     ]));
 
-    let (url, _records) = start_server(blob_crawl_routes(version));
+    let (url, _records) = start_server(blob_crawl_routes(&version));
     let mut options = options(&url, dir.path());
     options.org = Some("acme".to_string());
     let bookshelf = dir.path().join("bookshelf");
@@ -712,16 +731,16 @@ fn metadata_only_crawl_does_not_request_or_write_cookbook_blobs() {
     let body = b"metadata only cookbook file\n".to_vec();
     let checksum = md5_hex(&body);
     let (blob_url, blob_records) = start_server(vec![("/blobs/unused", bytes_route(200, body))]);
-    let version = cookbook_version_with_files(json!([
+    let version = cookbook_version_with_files(&json!([
         {
             "name": "unused.txt",
             "path": "files/unused.txt",
-            "checksum": checksum.clone(),
+            "checksum": checksum,
             "url": format!("{blob_url}/blobs/unused")
         }
     ]));
 
-    let (url, _records) = start_server(blob_crawl_routes(version));
+    let (url, _records) = start_server(blob_crawl_routes(&version));
     let mut options = options(&url, dir.path());
     options.org = Some("acme".to_string());
 
@@ -733,7 +752,7 @@ fn metadata_only_crawl_does_not_request_or_write_cookbook_blobs() {
     );
     assert!(snapshot.source.data_dir.is_none());
     assert!(!dir.path().join("bookshelf").exists());
-    assert!(blob_records.lock().unwrap().is_empty());
+    assert_eq!(blob_records.lock().unwrap().len(), 0);
 }
 
 #[test]
@@ -741,16 +760,16 @@ fn resolves_a_relative_cookbook_blob_url_against_the_base_url() {
     let dir = tempfile::tempdir().unwrap();
     let body = b"relative cookbook file\n".to_vec();
     let checksum = md5_hex(&body);
-    let version = cookbook_version_with_files(json!([
+    let version = cookbook_version_with_files(&json!([
         {
             "name": "relative.txt",
             "path": "files/relative.txt",
-            "checksum": checksum.clone(),
+            "checksum": checksum,
             "url": "/blobs/relative"
         }
     ]));
 
-    let mut routes = blob_crawl_routes(version);
+    let mut routes = blob_crawl_routes(&version);
     routes.push(("/blobs/relative", bytes_route(200, body.clone())));
     let (url, records) = start_server(routes);
     let mut options = options(&url, dir.path());
@@ -778,6 +797,10 @@ fn resolves_a_relative_cookbook_blob_url_against_the_base_url() {
 }
 
 #[test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "a single ordered end-to-end scenario; the step order is part of the behaviour under test"
+)]
 fn crawls_a_legacy_server_with_signed_requests_and_a_complete_snapshot() {
     let dir = tempfile::tempdir().unwrap();
     let (url, records) = start_server(full_routes());
@@ -1004,7 +1027,7 @@ fn crawls_a_legacy_server_with_signed_requests_and_a_complete_snapshot() {
         .is_some());
 
     let records = records.lock().unwrap();
-    assert!(!records.is_empty());
+    assert_ne!(records.len(), 0);
     for record in records.iter() {
         assert!(
             record.verified,
@@ -1037,7 +1060,7 @@ fn honours_the_requested_api_version() {
     let dir = tempfile::tempdir().unwrap();
     let (url, records) = start_server(vec![(
         "/organizations/acme",
-        json_route(json!({"name": "acme", "full_name": "Acme"})),
+        json_route(&json!({"name": "acme", "full_name": "Acme"})),
     )]);
     let mut options = options(&url, dir.path());
     options.org = Some("acme".to_string());
@@ -1045,7 +1068,7 @@ fn honours_the_requested_api_version() {
     from_api_with_options(&options).unwrap();
 
     let records = records.lock().unwrap();
-    assert!(!records.is_empty());
+    assert_ne!(records.len(), 0);
     assert!(records
         .iter()
         .all(|record| record.verified && record.headers["x-ops-server-api-version"] == "1"));
@@ -1096,11 +1119,11 @@ fn tolerates_missing_optional_collections() {
     let (url, _records) = start_server(vec![
         (
             "/organizations",
-            json_route(json!({"acme": "/organizations/acme"})),
+            json_route(&json!({"acme": "/organizations/acme"})),
         ),
         (
             "/organizations/acme",
-            json_route(json!({"name": "acme", "full_name": "Acme Corp"})),
+            json_route(&json!({"name": "acme", "full_name": "Acme Corp"})),
         ),
     ]);
     let options = options(&url, dir.path());
@@ -1108,9 +1131,9 @@ fn tolerates_missing_optional_collections() {
 
     assert_eq!(snapshot.data.orgs.len(), 1);
     assert_eq!(snapshot.data.orgs[0].name, "acme");
-    assert!(snapshot.data.users.is_empty());
-    assert!(snapshot.data.nodes.is_empty());
-    assert!(snapshot.data.cookbooks.is_empty());
+    assert_eq!(snapshot.data.users.len(), 0);
+    assert_eq!(snapshot.data.nodes.len(), 0);
+    assert_eq!(snapshot.data.cookbooks.len(), 0);
 }
 
 #[test]
@@ -1119,25 +1142,25 @@ fn follows_paginated_collections() {
     let (url, records) = start_server(vec![
         (
             "/organizations",
-            json_route(json!({
+            json_route(&json!({
                 "results": [{"name": "acme", "url": "/organizations/acme"}],
                 "next": "/organizations/page2"
             })),
         ),
         (
             "/organizations/page2",
-            json_route(json!({
+            json_route(&json!({
                 "results": [{"name": "beta", "url": "/organizations/beta"}],
                 "next": null
             })),
         ),
         (
             "/organizations/acme",
-            json_route(json!({"name": "acme", "full_name": "Acme Corp"})),
+            json_route(&json!({"name": "acme", "full_name": "Acme Corp"})),
         ),
         (
             "/organizations/beta",
-            json_route(json!({"name": "beta", "full_name": "Beta Inc"})),
+            json_route(&json!({"name": "beta", "full_name": "Beta Inc"})),
         ),
     ]);
     let options = options(&url, dir.path());
@@ -1173,14 +1196,14 @@ fn rejects_an_invalid_url_before_sending_requests() {
 fn accepts_a_single_key_object_from_the_keys_api() {
     let dir = tempfile::tempdir().unwrap();
     let (url, _records) = start_server(vec![
-        ("/users", json_route(json!({"alice": "/users/alice"}))),
+        ("/users", json_route(&json!({"alice": "/users/alice"}))),
         (
             "/users/alice",
-            json_route(json!({"username": "alice", "email": "alice@example.com"})),
+            json_route(&json!({"username": "alice", "email": "alice@example.com"})),
         ),
         (
             "/users/alice/keys",
-            json_route(json!({
+            json_route(&json!({
                 "name": "default",
                 "public_key": PUBLIC_KEY,
                 "expiration_date": "infinity"
@@ -1200,10 +1223,10 @@ fn accepts_a_single_key_object_from_the_keys_api() {
 fn accepts_an_inline_public_key_when_the_keys_api_is_absent() {
     let dir = tempfile::tempdir().unwrap();
     let (url, _records) = start_server(vec![
-        ("/users", json_route(json!({"alice": "/users/alice"}))),
+        ("/users", json_route(&json!({"alice": "/users/alice"}))),
         (
             "/users/alice",
-            json_route(json!({"username": "alice", "public_key": PUBLIC_KEY})),
+            json_route(&json!({"username": "alice", "public_key": PUBLIC_KEY})),
         ),
     ]);
     let options = options(&url, dir.path());
@@ -1218,19 +1241,19 @@ fn container_routes() -> Vec<(String, Route)> {
     let mut routes = vec![
         (
             "/users".to_string(),
-            json_route(json!({"alice": "/users/alice"})),
+            json_route(&json!({"alice": "/users/alice"})),
         ),
         (
             "/users/alice".to_string(),
-            json_route(json!({"username": "alice"})),
+            json_route(&json!({"username": "alice"})),
         ),
         (
             "/organizations/acme".to_string(),
-            json_route(json!({"name": "acme", "full_name": "Acme Corp", "guid": ORG_ID})),
+            json_route(&json!({"name": "acme", "full_name": "Acme Corp", "guid": ORG_ID})),
         ),
         (
             "/organizations/acme/users".to_string(),
-            json_route(json!([])),
+            json_route(&json!([])),
         ),
     ];
     let mut listed = serde_json::Map::new();
@@ -1241,16 +1264,16 @@ fn container_routes() -> Vec<(String, Route)> {
         );
         routes.push((
             format!("/organizations/acme/containers/{name}"),
-            json_route(json!({"containername": name, "containerpath": name})),
+            json_route(&json!({"containername": name, "containerpath": name})),
         ));
     }
     routes.push((
         "/organizations/acme/containers".to_string(),
-        json_route(Value::Object(listed)),
+        json_route(&Value::Object(listed)),
     ));
     routes.push((
         "/organizations/acme/containers/clients/_acl".to_string(),
-        json_route(acl(&["alice"], &[])),
+        json_route(&acl(&["alice"], &[])),
     ));
     routes
 }
@@ -1343,11 +1366,11 @@ fn crawls_and_imports_organization_containers_with_their_acls() {
 fn falls_back_to_the_canonical_containers_when_the_collection_is_missing() {
     let dir = tempfile::tempdir().unwrap();
     let (url, _records) = start_server(vec![
-        ("/users", json_route(json!({"alice": "/users/alice"}))),
-        ("/users/alice", json_route(json!({"username": "alice"}))),
+        ("/users", json_route(&json!({"alice": "/users/alice"}))),
+        ("/users/alice", json_route(&json!({"username": "alice"}))),
         (
             "/organizations/acme",
-            json_route(json!({"name": "acme", "guid": ORG_ID})),
+            json_route(&json!({"name": "acme", "guid": ORG_ID})),
         ),
     ]);
     let mut options = options(&url, dir.path());
@@ -1363,15 +1386,15 @@ fn crawls_every_wrapped_cookbook_with_its_versions() {
     let mut routes: Vec<(String, Route)> = vec![
         (
             "/users".to_string(),
-            json_route(json!({"alice": "/users/alice"})),
+            json_route(&json!({"alice": "/users/alice"})),
         ),
         (
             "/users/alice".to_string(),
-            json_route(json!({"username": "alice"})),
+            json_route(&json!({"username": "alice"})),
         ),
         (
             "/organizations/acme".to_string(),
-            json_route(json!({"name": "acme", "guid": ORG_ID})),
+            json_route(&json!({"name": "acme", "guid": ORG_ID})),
         ),
     ];
     let mut listed = serde_json::Map::new();
@@ -1387,7 +1410,7 @@ fn crawls_every_wrapped_cookbook_with_its_versions() {
         );
         routes.push((
             format!("/organizations/acme/cookbooks/{name}"),
-            json_route({
+            json_route(&{
                 let mut wrapper = serde_json::Map::new();
                 wrapper.insert(
                     name.to_string(),
@@ -1400,8 +1423,8 @@ fn crawls_every_wrapped_cookbook_with_its_versions() {
             }),
         ));
         routes.push((
-            version_url.clone(),
-            json_route(json!({
+            version_url,
+            json_route(&json!({
                 "name": format!("{name}-{version}"),
                 "cookbook": name,
                 "version": version,
@@ -1417,7 +1440,7 @@ fn crawls_every_wrapped_cookbook_with_its_versions() {
     }
     routes.push((
         "/organizations/acme/cookbooks".to_string(),
-        json_route(Value::Object(listed)),
+        json_route(&Value::Object(listed)),
     ));
 
     let (url, _records) = start_server(routes);
@@ -1432,11 +1455,11 @@ fn crawls_every_wrapped_cookbook_with_its_versions() {
 
 fn tls_routes() -> Vec<(&'static str, Route)> {
     vec![
-        ("/users", json_route(json!({"alice": "/users/alice"}))),
-        ("/users/alice", json_route(json!({"username": "alice"}))),
+        ("/users", json_route(&json!({"alice": "/users/alice"}))),
+        ("/users/alice", json_route(&json!({"username": "alice"}))),
         (
             "/organizations/acme",
-            json_route(json!({"name": "acme", "guid": ORG_ID})),
+            json_route(&json!({"name": "acme", "guid": ORG_ID})),
         ),
     ]
 }
@@ -1460,35 +1483,40 @@ fn start_tls_server(
     let provider = Arc::new(rustls::crypto::aws_lc_rs::default_provider());
     let config = rustls::ServerConfig::builder_with_provider(provider)
         .with_safe_default_protocol_versions()
-        .unwrap()
+        .expect("with_safe_default_protocol_versions failed")
         .with_no_client_auth()
         .with_single_cert(chain, key.into())
-        .unwrap();
+        .expect("with_single_cert failed");
 
-    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
-    listener.set_nonblocking(true).unwrap();
-    let address = listener.local_addr().unwrap();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").expect("bind failed");
+    listener
+        .set_nonblocking(true)
+        .expect("set_nonblocking failed");
+    let address = listener.local_addr().expect("local_addr failed");
     std::thread::spawn(move || {
-        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let runtime = tokio::runtime::Runtime::new().expect("new failed");
         runtime.block_on(async move {
             let server = axum_server::from_tcp_rustls(
                 listener,
                 axum_server::tls_rustls::RustlsConfig::from_config(Arc::new(config)),
             )
-            .unwrap();
-            server.serve(app.into_make_service()).await.unwrap();
+            .expect("from_tcp_rustls failed");
+            server
+                .serve(app.into_make_service())
+                .await
+                .expect("the test server task failed");
         });
     });
     format!("https://{address}")
 }
 
 fn ca_true_self_signed_leaf() -> (Vec<CertificateDer<'static>>, PrivatePkcs8KeyDer<'static>) {
-    let mut params = CertificateParams::new(vec!["127.0.0.1".to_string()]).unwrap();
+    let mut params = CertificateParams::new(vec!["127.0.0.1".to_string()]).expect("new failed");
     params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
     params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
     params.distinguished_name.push(DnType::CommonName, "legacy");
-    let key = KeyPair::generate().unwrap();
-    let cert = params.self_signed(&key).unwrap();
+    let key = KeyPair::generate().expect("generate failed");
+    let cert = params.self_signed(&key).expect("self_signed failed");
     (
         vec![CertificateDer::from(cert.der().to_vec())],
         PrivatePkcs8KeyDer::from(key.serialize_der()),
@@ -1500,20 +1528,21 @@ fn private_ca_leaf() -> (
     PrivatePkcs8KeyDer<'static>,
     String,
 ) {
-    let mut ca_params = CertificateParams::new(Vec::<String>::new()).unwrap();
+    let mut ca_params = CertificateParams::new(Vec::<String>::new()).expect("new failed");
     ca_params.is_ca = IsCa::Ca(BasicConstraints::Unconstrained);
     ca_params
         .distinguished_name
         .push(DnType::CommonName, "test CA");
-    let ca_key = KeyPair::generate().unwrap();
-    let ca_cert = ca_params.self_signed(&ca_key).unwrap();
+    let ca_key = KeyPair::generate().expect("generate failed");
+    let ca_cert = ca_params.self_signed(&ca_key).expect("self_signed failed");
 
-    let mut leaf_params = CertificateParams::new(vec!["127.0.0.1".to_string()]).unwrap();
+    let mut leaf_params =
+        CertificateParams::new(vec!["127.0.0.1".to_string()]).expect("new failed");
     leaf_params.extended_key_usages = vec![ExtendedKeyUsagePurpose::ServerAuth];
-    let leaf_key = KeyPair::generate().unwrap();
+    let leaf_key = KeyPair::generate().expect("generate failed");
     let leaf_cert = leaf_params
         .signed_by(&leaf_key, &Issuer::from_params(&ca_params, &ca_key))
-        .unwrap();
+        .expect("signed_by failed");
 
     (
         vec![

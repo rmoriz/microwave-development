@@ -1,3 +1,5 @@
+//! Users, their keys and the unauthenticated authentication and recovery
+//! routes.
 use crate::chef_json::ChefJson;
 use crate::helpers::{
     base_url, is_configured_superuser, location_headers, require_global_container_permission,
@@ -18,6 +20,7 @@ use std::collections::HashMap;
 
 const AUTHENTICATION_FAILED: &str = "Failed to authenticate: Username and password incorrect";
 
+/// Build the router for the user, authentication and recovery endpoints.
 pub fn routes() -> Router<AppState> {
     Router::new()
         .route("/users", get(list_users).post(create_user))
@@ -211,6 +214,78 @@ async fn get_user(
     Ok(Json(user_json(&state, &user, api_version).await?))
 }
 
+/// Validate an update body and build the store patch plus the requested key
+/// change.
+fn update_patch(
+    body: &serde_json::Map<String, Value>,
+    current: &User,
+    api_version: u8,
+) -> Result<(UserPatch, UpdateKey), ApiError> {
+    let new_username = username_from_body(body)?;
+    validate_username(&new_username)?;
+    let display_name = required_string(body, "display_name")?.to_string();
+    // The store patch uses the same three states, so the mapping is local.
+    let into_patch = |field: PatchField| match field {
+        PatchField::Absent => None,
+        PatchField::Clear => Some(None),
+        PatchField::Value(value) => Some(Some(value)),
+    };
+    let first_name = into_patch(optional_patch_string(body, "first_name")?);
+    let middle_name = into_patch(optional_patch_string(body, "middle_name")?);
+    let last_name = into_patch(optional_patch_string(body, "last_name")?);
+
+    let external_authentication_uid = match body.get("external_authentication_uid") {
+        None => None,
+        Some(Value::Null) => Some(None),
+        Some(Value::String(value)) => Some(Some(value.clone()).filter(|value| !value.is_empty())),
+        Some(_) => {
+            return Err(ApiError::bad_request(
+                "external_authentication_uid must be a string",
+            ))
+        }
+    };
+    // A cleared UID must not fall back to the stored one: that would keep
+    // `external_auth` true and later accept a user with neither UID nor email.
+    let external_auth = match &external_authentication_uid {
+        Some(value) => value.is_some(),
+        None => current.external_authentication_uid.is_some(),
+    };
+
+    let email = match optional_string(body, "email")? {
+        Some(email) if !email.is_empty() => {
+            validate_email(&email)?;
+            Some(email.to_lowercase())
+        }
+        _ if external_auth => None,
+        Some(_) => return Err(ApiError::bad_request("email must be valid")),
+        None => return Err(ApiError::bad_request("email is required")),
+    };
+
+    let password = match optional_string(body, "password")? {
+        Some(password) => {
+            let hash = hash_password(&password)
+                .map_err(|_| ApiError::bad_request("Password must have at least 6 characters"))?;
+            Some((hash.hash, hash.salt, hash.hash_type))
+        }
+        None => None,
+    };
+
+    let key = prepare_update_key(body, api_version)?;
+    let patch = UserPatch {
+        new_username: Some(new_username),
+        email,
+        password,
+        admin: optional_bool(body, "admin")?,
+        recovery_authentication_enabled: optional_bool(body, "recovery_authentication_enabled")?,
+        external_authentication_uid,
+        display_name: Some(Some(display_name)),
+        first_name,
+        middle_name,
+        last_name,
+    };
+    Ok((patch, key))
+}
+
 async fn update_user(
     State(state): State<AppState>,
     Extension(auth): Extension<AuthContext>,
@@ -239,65 +314,7 @@ async fn update_user(
     } else {
         require_permission(&state, &auth, &current.authz_id, Permission::Update).await?;
     }
-    let new_username = username_from_body(body)?;
-    validate_username(&new_username)?;
-    let display_name = required_string(body, "display_name")?.to_string();
-    let first_name = optional_patch_string(body, "first_name")?;
-    let middle_name = optional_patch_string(body, "middle_name")?;
-    let last_name = optional_patch_string(body, "last_name")?;
-
-    let external_authentication_uid = match body.get("external_authentication_uid") {
-        None => None,
-        Some(Value::Null) => Some(None),
-        Some(Value::String(value)) => Some(Some(value.clone()).filter(|value| !value.is_empty())),
-        Some(_) => {
-            return Err(ApiError::bad_request(
-                "external_authentication_uid must be a string",
-            ))
-        }
-    };
-    // A cleared UID must not fall back to the stored one: that would keep
-    // `external_auth` true and later accept a user with neither UID nor email.
-    let external_auth = match &external_authentication_uid {
-        Some(value) => value.is_some(),
-        None => current.external_authentication_uid.is_some(),
-    };
-
-    let email = match optional_string(body, "email")? {
-        Some(email) if !email.is_empty() => {
-            validate_email(&email)?;
-            Some(email.to_lowercase())
-        }
-        Some(_) if external_auth => None,
-        Some(_) => return Err(ApiError::bad_request("email must be valid")),
-        None if external_auth => None,
-        None => return Err(ApiError::bad_request("email is required")),
-    };
-
-    let password = match optional_string(body, "password")? {
-        Some(password) => {
-            let hash = hash_password(&password)
-                .map_err(|_| ApiError::bad_request("Password must have at least 6 characters"))?;
-            Some((hash.hash, hash.salt, hash.hash_type))
-        }
-        None => None,
-    };
-    let recovery = optional_bool(body, "recovery_authentication_enabled")?;
-
-    let key = prepare_update_key(body, api_version)?;
-
-    let patch = UserPatch {
-        new_username: Some(new_username.clone()),
-        email,
-        password,
-        admin: optional_bool(body, "admin")?,
-        recovery_authentication_enabled: recovery,
-        external_authentication_uid,
-        display_name: Some(Some(display_name)),
-        first_name,
-        middle_name,
-        last_name,
-    };
+    let (patch, key) = update_patch(body, &current, api_version)?;
     let user = state
         .store
         .update_user_patch(&username, &patch)
@@ -531,16 +548,25 @@ fn optional_string(
     }
 }
 
-/// Distinguish an absent update field from an explicit JSON null. Absent
-/// fields are left alone; null clears the stored value.
+/// A PATCH field that distinguishes absent, an explicit JSON null and a value.
+/// Absent fields are left alone; null clears the stored value.
+enum PatchField {
+    /// The field was not sent; the stored value stays.
+    Absent,
+    /// The field was sent as `null`; the stored value is cleared.
+    Clear,
+    /// The field was sent with a value.
+    Value(String),
+}
+
 fn optional_patch_string(
     body: &serde_json::Map<String, Value>,
     field: &str,
-) -> Result<Option<Option<String>>, ApiError> {
+) -> Result<PatchField, ApiError> {
     match body.get(field) {
-        None => Ok(None),
-        Some(Value::Null) => Ok(Some(None)),
-        Some(Value::String(value)) => Ok(Some(Some(value.clone()))),
+        None => Ok(PatchField::Absent),
+        Some(Value::Null) => Ok(PatchField::Clear),
+        Some(Value::String(value)) => Ok(PatchField::Value(value.clone())),
         Some(_) => Err(ApiError::bad_request(format!("{field} must be a string"))),
     }
 }

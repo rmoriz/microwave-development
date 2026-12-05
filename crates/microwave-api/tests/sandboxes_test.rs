@@ -1,3 +1,5 @@
+//! Sandbox creation, checksum upload and commit semantics.
+
 mod support;
 
 use axum::body::Body;
@@ -20,8 +22,12 @@ async fn create_org(app: &axum::Router) {
             "pivotal",
         ))
         .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::CREATED);
+        .expect("the router handles the organization create request");
+    assert_eq!(
+        response.status(),
+        StatusCode::CREATED,
+        "creating the acme fixture organization must succeed"
+    );
 }
 
 async fn request(app: &axum::Router, method: &str, path: &str, body: &[u8]) -> (StatusCode, Value) {
@@ -35,7 +41,7 @@ async fn request(app: &axum::Router, method: &str, path: &str, body: &[u8]) -> (
             "pivotal",
         ))
         .await
-        .unwrap();
+        .expect("the router handles the signed request");
     let status = response.status();
     let value = support::response_json(response).await;
     (status, value)
@@ -48,12 +54,14 @@ async fn create_sandbox(app: &axum::Router, checksums: &[&str]) -> (StatusCode, 
             .map(|checksum| (checksum.to_string(), Value::Null))
             .collect::<serde_json::Map<_, _>>()
     }))
-    .unwrap();
+    .expect("the sandbox fixture serializes");
     request(app, "POST", "/organizations/acme/sandboxes", &body).await
 }
 
 async fn upload(app: &axum::Router, url: &str, content: &str) {
-    let path = url.strip_prefix("http://0.0.0.0:8000").unwrap();
+    let path = url
+        .strip_prefix("http://0.0.0.0:8000")
+        .expect("the sandbox checksum url names this server");
     let response = app
         .clone()
         .oneshot(
@@ -62,11 +70,15 @@ async fn upload(app: &axum::Router, url: &str, content: &str) {
                 .uri(path)
                 .header("content-md5", "XrY7u+Ae7tCTyyK7j1rNww==")
                 .body(Body::from(content.to_string()))
-                .unwrap(),
+                .expect("the request builder accepts the body"),
         )
         .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::OK);
+        .expect("the router handles the checksum upload");
+    assert_eq!(
+        response.status(),
+        StatusCode::OK,
+        "uploading the checksum content must succeed"
+    );
 }
 
 #[tokio::test]
@@ -128,7 +140,7 @@ async fn validates_sandbox_checksums() {
     let app = support::app(support::state_with_pivotal());
     create_org(&app).await;
 
-    let (status, error) = request(&app, "POST", "/organizations/acme/sandboxes", br#"{}"#).await;
+    let (status, error) = request(&app, "POST", "/organizations/acme/sandboxes", br"{}").await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
     assert_eq!(error, json!({"error": ["Field 'checksums' missing"]}));
 

@@ -1,3 +1,4 @@
+//! Organization containers (`sandboxes`, `environments`, …).
 use crate::chef_json::ChefJson;
 use crate::helpers::{
     base_url, container_authz, location_headers, organization, require_permission,
@@ -10,6 +11,7 @@ use axum::{Extension, Json, Router};
 use microwave_store::{Container, Org, Permission};
 use serde_json::{json, Map, Value};
 
+/// Build the router for the organization containers endpoints.
 pub fn routes() -> Router<AppState> {
     Router::new()
         .route(

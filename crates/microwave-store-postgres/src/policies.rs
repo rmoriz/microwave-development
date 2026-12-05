@@ -10,7 +10,6 @@ use sqlx::{Row, Transaction};
 use crate::store::{db, new_id, now, unique, PostgresStore};
 
 #[async_trait]
-#[allow(clippy::too_many_arguments)]
 impl PolicyRepository for PostgresStore {
     async fn create_policy_revision(
         &self,
@@ -39,12 +38,14 @@ impl PolicyRepository for PostgresStore {
         insert_revision(
             &mut transaction,
             &revision_row_id,
-            org_id,
-            &policy_id,
-            name,
-            revision_id,
+            &RevisionKey {
+                org_id,
+                policy_id: &policy_id,
+                name,
+                revision_id,
+                creator_authz_id,
+            },
             &serialized_object,
-            creator_authz_id,
             &timestamp,
         )
         .await?;
@@ -363,69 +364,32 @@ impl PolicyRepository for PostgresStore {
         .await?;
         let (revision_row_id, serialized_object) = ensure_policy_revision(
             &mut transaction,
-            org_id,
-            &policy_id,
-            policy_name,
-            revision_id,
+            &RevisionKey {
+                org_id,
+                policy_id: &policy_id,
+                name: policy_name,
+                revision_id,
+                creator_authz_id,
+            },
             body,
-            creator_authz_id,
             self.compression(),
         )
         .await?;
 
-        let existing_id: Option<String> = sqlx::query_scalar(
-            "SELECT id FROM policy_group_revision_associations
-             WHERE org_id = $1 AND policy_group_name = $2 AND policy_revision_name = $3",
+        let (id, created) = upsert_association(
+            &mut transaction,
+            &RevisionAssociation {
+                org_id,
+                group_name,
+                policy_name,
+                revision_id,
+                revision_row_id: &revision_row_id,
+                group_authz_id: &group_authz_id,
+                creator_authz_id,
+                timestamp: &timestamp,
+            },
         )
-        .bind(org_id)
-        .bind(group_name)
-        .bind(policy_name)
-        .fetch_optional(&mut *transaction)
-        .await
-        .map_err(db)?;
-
-        let (id, created) = match existing_id {
-            Some(id) => {
-                sqlx::query(
-                    "UPDATE policy_group_revision_associations
-                     SET policy_revision_id = $2, policy_revision_revision_id = $3,
-                         last_updated_by = $4, updated_at = $5
-                     WHERE id = $1",
-                )
-                .bind(&id)
-                .bind(&revision_row_id)
-                .bind(revision_id)
-                .bind(creator_authz_id)
-                .bind(&timestamp)
-                .execute(&mut *transaction)
-                .await
-                .map_err(db)?;
-                (id, false)
-            }
-            None => {
-                let id = new_id();
-                sqlx::query(
-                    "INSERT INTO policy_group_revision_associations
-                     (id, org_id, policy_revision_id, policy_group_authz_id,
-                      policy_revision_name, policy_revision_revision_id, policy_group_name,
-                      last_updated_by, created_at, updated_at)
-                     VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $9)",
-                )
-                .bind(&id)
-                .bind(org_id)
-                .bind(&revision_row_id)
-                .bind(&group_authz_id)
-                .bind(policy_name)
-                .bind(revision_id)
-                .bind(group_name)
-                .bind(creator_authz_id)
-                .bind(&timestamp)
-                .execute(&mut *transaction)
-                .await
-                .map_err(db)?;
-                (id, true)
-            }
-        };
+        .await?;
         transaction.commit().await.map_err(db)?;
 
         Ok((
@@ -655,24 +619,101 @@ async fn ensure_policy_group(
     Ok((id, authz_id))
 }
 
-#[allow(clippy::too_many_arguments)]
+/// Key and payload of one `policy_group_revision_associations` row.
+struct RevisionAssociation<'a> {
+    org_id: &'a str,
+    group_name: &'a str,
+    policy_name: &'a str,
+    revision_id: &'a str,
+    /// Row id of the `policy_revisions` row to point at.
+    revision_row_id: &'a str,
+    /// Authz entity of the policy group.
+    group_authz_id: &'a str,
+    creator_authz_id: &'a str,
+    timestamp: &'a str,
+}
+
+/// Point an existing group/revision association at `revision_row_id`, or create
+/// the row. Returns the row id and whether it was created.
+async fn upsert_association(
+    transaction: &mut Transaction<'_, Postgres>,
+    spec: &RevisionAssociation<'_>,
+) -> Result<(String, bool), StoreError> {
+    let existing_id: Option<String> = sqlx::query_scalar(
+        "SELECT id FROM policy_group_revision_associations
+         WHERE org_id = $1 AND policy_group_name = $2 AND policy_revision_name = $3",
+    )
+    .bind(spec.org_id)
+    .bind(spec.group_name)
+    .bind(spec.policy_name)
+    .fetch_optional(&mut **transaction)
+    .await
+    .map_err(db)?;
+
+    if let Some(id) = existing_id {
+        sqlx::query(
+            "UPDATE policy_group_revision_associations
+             SET policy_revision_id = $2, policy_revision_revision_id = $3,
+                 last_updated_by = $4, updated_at = $5
+             WHERE id = $1",
+        )
+        .bind(&id)
+        .bind(spec.revision_row_id)
+        .bind(spec.revision_id)
+        .bind(spec.creator_authz_id)
+        .bind(spec.timestamp)
+        .execute(&mut **transaction)
+        .await
+        .map_err(db)?;
+        return Ok((id, false));
+    }
+
+    let id = new_id();
+    sqlx::query(
+        "INSERT INTO policy_group_revision_associations
+         (id, org_id, policy_revision_id, policy_group_authz_id,
+          policy_revision_name, policy_revision_revision_id, policy_group_name,
+          last_updated_by, created_at, updated_at)
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $9)",
+    )
+    .bind(&id)
+    .bind(spec.org_id)
+    .bind(spec.revision_row_id)
+    .bind(spec.group_authz_id)
+    .bind(spec.policy_name)
+    .bind(spec.revision_id)
+    .bind(spec.group_name)
+    .bind(spec.creator_authz_id)
+    .bind(spec.timestamp)
+    .execute(&mut **transaction)
+    .await
+    .map_err(db)?;
+    Ok((id, true))
+}
+
+/// Identity of one `policy_revisions` row. The caller supplies the generated
+/// row id, the serialized body and the timestamp separately.
+struct RevisionKey<'a> {
+    org_id: &'a str,
+    policy_id: &'a str,
+    name: &'a str,
+    revision_id: &'a str,
+    creator_authz_id: &'a str,
+}
+
 async fn ensure_policy_revision(
     transaction: &mut Transaction<'_, Postgres>,
-    org_id: &str,
-    policy_id: &str,
-    name: &str,
-    revision_id: &str,
+    key: &RevisionKey<'_>,
     body: &str,
-    creator_authz_id: &str,
     compression: Compression,
 ) -> Result<(String, String), StoreError> {
     if let Some((id, serialized_object)) = sqlx::query_as::<_, (String, String)>(
         "SELECT id, serialized_object FROM policy_revisions
          WHERE org_id = $1 AND name = $2 AND revision_id = $3",
     )
-    .bind(org_id)
-    .bind(name)
-    .bind(revision_id)
+    .bind(key.org_id)
+    .bind(key.name)
+    .bind(key.revision_id)
     .fetch_optional(&mut **transaction)
     .await
     .map_err(db)?
@@ -683,31 +724,15 @@ async fn ensure_policy_revision(
     let id = new_id();
     let timestamp = now();
     let serialized_object = encode_serialized(body, compression)?;
-    insert_revision(
-        transaction,
-        &id,
-        org_id,
-        policy_id,
-        name,
-        revision_id,
-        &serialized_object,
-        creator_authz_id,
-        &timestamp,
-    )
-    .await?;
+    insert_revision(transaction, &id, key, &serialized_object, &timestamp).await?;
     Ok((id, body.into()))
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn insert_revision(
     transaction: &mut Transaction<'_, Postgres>,
     id: &str,
-    org_id: &str,
-    policy_id: &str,
-    name: &str,
-    revision_id: &str,
+    key: &RevisionKey<'_>,
     serialized_object: &str,
-    creator_authz_id: &str,
     timestamp: &str,
 ) -> Result<(), StoreError> {
     sqlx::query(
@@ -717,19 +742,22 @@ async fn insert_revision(
          VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $8)",
     )
     .bind(id)
-    .bind(org_id)
-    .bind(policy_id)
-    .bind(revision_id)
-    .bind(name)
+    .bind(key.org_id)
+    .bind(key.policy_id)
+    .bind(key.revision_id)
+    .bind(key.name)
     .bind(serialized_object)
-    .bind(creator_authz_id)
+    .bind(key.creator_authz_id)
     .bind(timestamp)
     .execute(&mut **transaction)
     .await
     .map_err(|error| {
         unique(
             error,
-            format!("policy {name} revision {revision_id} already exists"),
+            format!(
+                "policy {} revision {} already exists",
+                key.name, key.revision_id
+            ),
         )
     })?;
     Ok(())

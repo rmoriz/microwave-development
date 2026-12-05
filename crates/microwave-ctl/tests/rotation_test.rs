@@ -48,7 +48,7 @@ fn ctl_command(kind: &str, service: Option<&str>) -> CtlCommand {
 
 /// Run one CLI command in a child test process and capture its output.
 fn run_ctl(config: &Path, kind: &str, service: Option<&str>) -> Output {
-    let mut command = Command::new(std::env::current_exe().unwrap());
+    let mut command = Command::new(std::env::current_exe().expect("current test executable"));
     command
         .args(["--exact", "rotation_child_dispatch", "--nocapture"])
         .env_remove("MW_CONFIG")
@@ -65,7 +65,7 @@ fn run_ctl(config: &Path, kind: &str, service: Option<&str>) -> Output {
             command.env_remove("MW_ROTATION_TEST_SERVICE");
         }
     }
-    command.output().unwrap()
+    command.output().expect("run child test binary")
 }
 
 /// A temporary installation with a resolved SQLite path and config file.
@@ -77,15 +77,15 @@ struct Installation {
 
 impl Installation {
     fn new() -> Self {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = tempfile::tempdir().expect("create temporary directory");
         let data_dir = dir.path().join("data");
-        std::fs::create_dir_all(&data_dir).unwrap();
+        std::fs::create_dir_all(&data_dir).expect("create data directory");
         let config = dir.path().join("microwave.toml");
         std::fs::write(
             &config,
             format!("[paths]\ndata_dir = \"{}\"\n", data_dir.display()),
         )
-        .unwrap();
+        .expect("write microwave.toml");
         Self {
             _dir: dir,
             config,
@@ -94,17 +94,17 @@ impl Installation {
     }
 
     fn seed(&self, values: &[(&str, &str, &str)]) {
-        let store = SqliteStore::open(&self.database).unwrap();
+        let store = SqliteStore::open(&self.database).expect("open test database");
         for &(group, name, value) in values {
-            store.set_secret(group, name, value).unwrap();
+            store.set_secret(group, name, value).expect("seed secret");
         }
     }
 
     fn secret(&self, group: &str, name: &str) -> Option<String> {
         SqliteStore::open(&self.database)
-            .unwrap()
+            .expect("open test database")
             .get_secret(group, name)
-            .unwrap()
+            .expect("read secret")
     }
 }
 

@@ -138,7 +138,7 @@ impl ActionDispatcher {
 
         let retained = meta.retained_bytes();
         let bytes = u32::try_from(retained).unwrap_or(u32::MAX);
-        if bytes as usize > QUEUE_BYTE_BUDGET {
+        if usize::try_from(bytes).expect("a u32 fits into a usize") > QUEUE_BYTE_BUDGET {
             let dropped = self.dropped.fetch_add(1, Ordering::Relaxed) + 1;
             tracing::warn!(
                 dropped,
@@ -148,18 +148,15 @@ impl ActionDispatcher {
             );
             return;
         }
-        let permit = match self.budget.clone().try_acquire_many_owned(bytes) {
-            Ok(permit) => permit,
-            Err(_) => {
-                let dropped = self.dropped.fetch_add(1, Ordering::Relaxed) + 1;
-                tracing::warn!(
-                    dropped,
-                    bytes = retained,
-                    budget = QUEUE_BYTE_BUDGET,
-                    "data collector action queue byte budget is full; dropping notification"
-                );
-                return;
-            }
+        let Ok(permit) = Arc::clone(&self.budget).try_acquire_many_owned(bytes) else {
+            let dropped = self.dropped.fetch_add(1, Ordering::Relaxed) + 1;
+            tracing::warn!(
+                dropped,
+                bytes = retained,
+                budget = QUEUE_BYTE_BUDGET,
+                "data collector action queue byte budget is full; dropping notification"
+            );
+            return;
         };
 
         let mut guard = self.sender.lock().await;
@@ -173,7 +170,7 @@ impl ActionDispatcher {
                 self.client.clone(),
                 root_url,
                 self.timeout,
-                self.store.clone(),
+                Arc::clone(&self.store),
                 self.configured_token.clone(),
                 self.service_hostname.clone(),
             ));
@@ -321,14 +318,14 @@ impl RequestMeta {
         method: &Method,
         path: &str,
         headers: &HeaderMap,
-        body: Bytes,
+        body: &Bytes,
         principal: &Principal,
         org: Option<&Org>,
     ) -> Option<Self> {
         if !matches!(method, &Method::POST | &Method::PUT | &Method::DELETE) {
             return None;
         }
-        let (data, entity_data, data_bytes) = prepare_action_data(&body);
+        let (data, entity_data, data_bytes) = prepare_action_data(body);
         Some(Self {
             method: method.clone(),
             path: path.to_string(),
@@ -381,9 +378,7 @@ fn prepare_action_data(body: &[u8]) -> (Option<Value>, Option<Value>, usize) {
         return (None, entity_hint(&value), 0);
     }
     let value = scrub_data(value);
-    let bytes = serde_json::to_vec(&value)
-        .map(|encoded| encoded.len())
-        .unwrap_or(0);
+    let bytes = serde_json::to_vec(&value).map_or(0, |encoded| encoded.len());
     (Some(value), None, bytes)
 }
 
@@ -488,6 +483,10 @@ pub(crate) async fn resolve_invitation_username(
         .map(|invitation| invitation.username)
 }
 
+#[expect(
+    clippy::struct_field_names,
+    reason = "the fields stay parallel to `parent_type`/`parent_name`; renaming them to `kind`/`name` would break that symmetry"
+)]
 struct Entity {
     entity_type: &'static str,
     entity_name: String,
@@ -537,8 +536,7 @@ fn build_payload(
         "organization_name".into(),
         meta.organization_name
             .as_ref()
-            .map(|name| json!(name))
-            .unwrap_or(Value::Null),
+            .map_or(Value::Null, |name| json!(name)),
     );
     payload.insert(
         "service_hostname".into(),
@@ -556,9 +554,7 @@ fn build_payload(
     );
     payload.insert(
         "remote_hostname".into(),
-        header(&meta.headers, "x-forwarded-for")
-            .map(|value| json!(value))
-            .unwrap_or(Value::Null),
+        header(&meta.headers, "x-forwarded-for").map_or(Value::Null, |value| json!(value)),
     );
     payload.insert(
         "request_id".into(),
@@ -569,9 +565,7 @@ fn build_payload(
     payload.insert("requestor_type".into(), json!(meta.requestor_type));
     payload.insert(
         "user_agent".into(),
-        header(&meta.headers, "user-agent")
-            .map(|value| json!(value))
-            .unwrap_or(Value::Null),
+        header(&meta.headers, "user-agent").map_or(Value::Null, |value| json!(value)),
     );
     payload.insert("id".into(), json!(uuid::Uuid::new_v4().to_string()));
     payload.insert("task".into(), json!(task));
@@ -649,17 +643,16 @@ fn strip_port(host: String) -> String {
         .unwrap_or(host)
 }
 
-fn task_for(meta: &RequestMeta, status: StatusCode, data: Option<&Value>) -> String {
-    let parts = path_parts(&meta.path);
-    // Association endpoints use upstream's verbs rather than create/delete.
+/// The upstream verb for an association endpoint, if the path names one.
+fn association_task(meta: &RequestMeta, parts: &[&str], data: Option<&Value>) -> Option<String> {
     if parts.first() == Some(&"organizations") {
         match (meta.method.as_str(), parts.get(2).copied(), parts.len()) {
             ("POST", Some("users"), 3) | ("PUT", Some("users"), 4) => {
-                return "associate".to_string();
+                return Some("associate".to_string());
             }
-            ("DELETE", Some("users"), 4) => return "dissociate".to_string(),
-            ("POST", Some("association_requests"), 3) => return "invite".to_string(),
-            ("DELETE", Some("association_requests"), 4) => return "reject".to_string(),
+            ("DELETE", Some("users"), 4) => return Some("dissociate".to_string()),
+            ("POST", Some("association_requests"), 3) => return Some("invite".to_string()),
+            ("DELETE", Some("association_requests"), 4) => return Some("reject".to_string()),
             _ => {}
         }
     }
@@ -667,14 +660,25 @@ fn task_for(meta: &RequestMeta, status: StatusCode, data: Option<&Value>) -> Str
         && parts.get(2) == Some(&"association_requests")
         && meta.method == Method::PUT
     {
-        return match data
-            .and_then(|data| data.get("response"))
-            .and_then(Value::as_str)
-        {
-            Some("accept") => "associate".to_string(),
-            Some("reject") => "reject".to_string(),
-            _ => "update".to_string(),
-        };
+        return Some(
+            match data
+                .and_then(|data| data.get("response"))
+                .and_then(Value::as_str)
+            {
+                Some("accept") => "associate".to_string(),
+                Some("reject") => "reject".to_string(),
+                _ => "update".to_string(),
+            },
+        );
+    }
+    None
+}
+
+fn task_for(meta: &RequestMeta, status: StatusCode, data: Option<&Value>) -> String {
+    let parts = path_parts(&meta.path);
+    // Association endpoints use upstream's verbs rather than create/delete.
+    if let Some(task) = association_task(meta, &parts, data) {
+        return task;
     }
 
     match meta.method {
@@ -684,7 +688,6 @@ fn task_for(meta: &RequestMeta, status: StatusCode, data: Option<&Value>) -> Str
         Method::PUT if status == StatusCode::CREATED && is_cookbook_version_path(&parts) => {
             "create".to_string()
         }
-        Method::PUT => "update".to_string(),
         Method::DELETE => "delete".to_string(),
         _ => "update".to_string(),
     }
@@ -705,6 +708,22 @@ fn entity_for(meta: &RequestMeta, data: Option<&Value>) -> Option<Entity> {
     }
 }
 
+/// The permission entity upstream reports for an `_acl` write.
+fn acl_entity(parts: &[&str], position: usize, org: &str) -> Option<Entity> {
+    let permission = parts.get(position + 1)?;
+    let parent = if position == 2 {
+        ("organization", org.to_string())
+    } else {
+        let object_type = parts.get(2)?;
+        let object_name = parts.get(3)?;
+        (parent_type(object_type), (*object_name).to_string())
+    };
+    let mut entity = Entity::simple("permission", *permission);
+    entity.parent_type = Some(parent.0);
+    entity.parent_name = Some(parent.1);
+    Some(entity)
+}
+
 fn organization_entity(meta: &RequestMeta, data: Option<&Value>, parts: &[&str]) -> Option<Entity> {
     if parts.len() == 1 {
         return body_name(data, &["name"]).map(|name| Entity::simple("organization", name));
@@ -718,18 +737,7 @@ fn organization_entity(meta: &RequestMeta, data: Option<&Value>, parts: &[&str])
     // ACL updates are reported as permission entities, matching
     // `acl_state` in `oc_chef_action.erl`.
     if let Some(position) = parts.iter().position(|part| *part == "_acl") {
-        let permission = parts.get(position + 1)?;
-        let parent = if position == 2 {
-            ("organization", org.to_string())
-        } else {
-            let object_type = parts.get(2)?;
-            let object_name = parts.get(3)?;
-            (parent_type(object_type), (*object_name).to_string())
-        };
-        let mut entity = Entity::simple("permission", *permission);
-        entity.parent_type = Some(parent.0);
-        entity.parent_name = Some(parent.1);
-        return Some(entity);
+        return acl_entity(parts, position, org);
     }
 
     let resource = *parts.get(2)?;
@@ -745,7 +753,7 @@ fn organization_entity(meta: &RequestMeta, data: Option<&Value>, parts: &[&str])
                 let parent = name?;
                 let key = parts
                     .get(5)
-                    .map(|key| key.to_string())
+                    .map(std::string::ToString::to_string)
                     .or_else(|| body_name(data, &["name"]))
                     .or_else(|| (meta.method == Method::POST).then_some("default".to_string()))?;
                 Some(Entity::child("key", key, "client", parent))
@@ -864,7 +872,7 @@ fn user_entity(data: Option<&Value>, parts: &[&str]) -> Option<Entity> {
         let username = *parts.get(1)?;
         let key = parts
             .get(3)
-            .map(|key| key.to_string())
+            .map(std::string::ToString::to_string)
             .or_else(|| body_name(data, &["name"]))
             .or_else(|| (parts.len() == 3).then_some("default".to_string()))?;
         return Some(Entity::child("key", key, "user", username));

@@ -59,11 +59,17 @@ async fn stub_collector(status: u16) -> (String, mpsc::Receiver<Vec<u8>>) {
     let app = Router::new()
         .route("/v1/metrics", post(collect))
         .with_state(Stub { status, bodies });
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("the stub collector binds an ephemeral port");
+    let address = listener
+        .local_addr()
+        .expect("the bound listener has an address");
     // Leaked for the test's lifetime; the other test binds its own port.
     tokio::spawn(async move {
-        axum::serve(listener, app).await.unwrap();
+        axum::serve(listener, app)
+            .await
+            .expect("the stub collector serves until the test ends");
     });
     (format!("http://{address}"), received)
 }
@@ -129,8 +135,13 @@ fn assert_attribute(attributes: &HashMap<String, String>, key: &str, expected: &
 async fn exports_a_request_histogram_to_a_stub_collector() {
     let (endpoint, mut received) = stub_collector(200).await;
     let metrics = Arc::new(Metrics::new());
-    let guard =
-        microwave_otel::init(&config_for(&endpoint), metrics.clone(), "http", "embedded").unwrap();
+    let guard = microwave_otel::init(
+        &config_for(&endpoint),
+        Arc::clone(&metrics),
+        "http",
+        "embedded",
+    )
+    .unwrap();
     metrics.record_http("/_status", "GET", "acme", 200, Duration::from_millis(3));
     guard.force_flush().await.unwrap();
 
@@ -166,8 +177,13 @@ async fn exports_a_request_histogram_to_a_stub_collector() {
 async fn a_failing_collector_does_not_break_recording() {
     let (endpoint, mut received) = stub_collector(500).await;
     let metrics = Arc::new(Metrics::new());
-    let guard =
-        microwave_otel::init(&config_for(&endpoint), metrics.clone(), "http", "embedded").unwrap();
+    let guard = microwave_otel::init(
+        &config_for(&endpoint),
+        Arc::clone(&metrics),
+        "http",
+        "embedded",
+    )
+    .unwrap();
     metrics.record_http("/_status", "GET", "_default", 200, Duration::from_millis(1));
     // The flush itself fails; that must not touch the recording or the snapshot.
     assert!(guard.force_flush().await.is_err());

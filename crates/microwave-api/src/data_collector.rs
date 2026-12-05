@@ -71,6 +71,8 @@ pub(crate) async fn validated_token(state: &AppState, headers: &HeaderMap) -> Op
     bool::from(expected.as_bytes().ct_eq(provided.as_bytes())).then_some(expected)
 }
 
+/// Build the router for the data-collector forwarding endpoint, with its
+/// raised body limit.
 pub fn routes() -> Router<AppState> {
     Router::new()
         .route(

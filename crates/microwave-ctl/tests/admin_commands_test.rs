@@ -10,7 +10,7 @@
 
 use microwave_crypto::{hash_password, verify_password, PasswordHash};
 use microwave_ctl::{Cli, Command, CtlError};
-use microwave_store::{SqliteStore, UserProfile};
+use microwave_store::{Admin, Confidential, SqliteStore, UserProfile};
 use std::path::{Path, PathBuf};
 use tempfile::TempDir;
 
@@ -26,7 +26,7 @@ struct TestEnv {
 
 impl TestEnv {
     fn new() -> Self {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = tempfile::tempdir().expect("create temporary directory");
         let data_dir = dir.path().join("data");
         let config_path = dir.path().join("microwave.toml");
         let config = format!(
@@ -34,7 +34,7 @@ impl TestEnv {
             data_dir.to_string_lossy(),
             SUPERUSER
         );
-        std::fs::write(&config_path, config).unwrap();
+        std::fs::write(&config_path, config).expect("write microwave.toml");
         Self {
             dir,
             config_path,
@@ -43,12 +43,12 @@ impl TestEnv {
     }
 
     fn store(&self) -> SqliteStore {
-        SqliteStore::open(&self.database_path).unwrap()
+        SqliteStore::open(&self.database_path).expect("open test database")
     }
 
     fn write_input(&self, name: &str, contents: &str) -> PathBuf {
         let path = self.dir.path().join(name);
-        std::fs::write(&path, contents).unwrap();
+        std::fs::write(&path, contents).expect("write command input");
         path
     }
 
@@ -56,11 +56,11 @@ impl TestEnv {
         &self,
         username: &str,
         email: &str,
-        admin: bool,
+        admin: &AdminRole,
         password: &str,
         profile: &UserProfile,
     ) {
-        let hash = hash_password(password).unwrap();
+        let hash = hash_password(password).expect("hash test password");
         self.store()
             .create_user_with_profile(
                 username,
@@ -68,10 +68,22 @@ impl TestEnv {
                 &hash.hash_type,
                 &hash.hash,
                 &hash.salt,
-                admin,
+                Admin::from(admin.is_admin()),
                 profile,
             )
-            .unwrap();
+            .expect("create user");
+    }
+}
+
+/// Whether a seeded user is a server administrator.
+enum AdminRole {
+    Admin,
+    Regular,
+}
+
+impl AdminRole {
+    fn is_admin(&self) -> bool {
+        matches!(self, Self::Admin)
     }
 }
 
@@ -95,10 +107,11 @@ fn run(
     let stdout_path = env.dir.path().join("command.stdout");
     let result_path = env.dir.path().join("command.result");
     let stderr_path = env.dir.path().join("command.stderr");
-    let stdout = std::fs::File::create(&stdout_path).unwrap();
-    let stderr = std::fs::File::create(&stderr_path).unwrap();
+    let stdout = std::fs::File::create(&stdout_path).expect("create command stdout file");
+    let stderr = std::fs::File::create(&stderr_path).expect("create command stderr file");
 
-    let mut process = std::process::Command::new(std::env::current_exe().unwrap());
+    let mut process =
+        std::process::Command::new(std::env::current_exe().expect("current test executable"));
     process
         .args([
             "--exact",
@@ -130,7 +143,7 @@ fn run(
         .env("MW_CTL_TEST_CONFIG", &env.config_path)
         .env("MW_CTL_TEST_RESULT", &result_path);
 
-    match &command {
+    match command {
         TestCommand::UserEdit { user, input } => {
             process
                 .env("MW_CTL_TEST_COMMAND", "user-edit")
@@ -149,9 +162,9 @@ fn run(
         process.env("VISUAL", visual);
     }
 
-    let status = process.status().unwrap();
-    let captured = std::fs::read_to_string(&stdout_path).unwrap();
-    let stderr = std::fs::read_to_string(&stderr_path).unwrap();
+    let status = process.status().expect("run child command process");
+    let captured = std::fs::read_to_string(&stdout_path).expect("read command stdout");
+    let stderr = std::fs::read_to_string(&stderr_path).expect("read command stderr");
     assert!(
         status.success(),
         "child command process failed with {status}\nstdout:\n{captured}\nstderr:\n{stderr}"
@@ -223,7 +236,7 @@ fn profile() -> UserProfile {
     }
 }
 
-fn error_message(error: CtlError) -> String {
+fn error_message(error: &CtlError) -> String {
     error.to_string()
 }
 
@@ -233,7 +246,7 @@ fn user_edit_input_updates_profile_admin_clear_and_rename() {
     env.seed_user(
         "alice",
         "alice@example.com",
-        false,
+        &AdminRole::Regular,
         "old-password",
         &profile(),
     );
@@ -297,17 +310,18 @@ fn user_edit_input_updates_profile_admin_clear_and_rename() {
 
 #[test]
 fn user_edit_password_produces_a_verifiable_hash_and_is_not_printed() {
+    const NEW_PASSWORD: &str = "correct horse battery staple";
+
     let env = TestEnv::new();
     let old_hash = hash_password("old-password").unwrap();
     env.seed_user(
         "alice",
         "alice@example.com",
-        false,
+        &AdminRole::Regular,
         "old-password",
         &profile(),
     );
 
-    const NEW_PASSWORD: &str = "correct horse battery staple";
     let input = env.write_input(
         "password.json",
         &format!(r#"{{"password": {NEW_PASSWORD:?}}}"#),
@@ -340,7 +354,13 @@ fn user_edit_password_produces_a_verifiable_hash_and_is_not_printed() {
 #[test]
 fn user_edit_refuses_to_demote_the_configured_superuser() {
     let env = TestEnv::new();
-    env.seed_user(SUPERUSER, "pivotal@example.com", true, "secret", &profile());
+    env.seed_user(
+        SUPERUSER,
+        "pivotal@example.com",
+        &AdminRole::Admin,
+        "secret",
+        &profile(),
+    );
 
     let input = env.write_input("demote.json", r#"{"admin": false}"#);
     let (result, _) = run(
@@ -351,7 +371,7 @@ fn user_edit_refuses_to_demote_the_configured_superuser() {
         },
         None,
     );
-    let message = error_message(result.unwrap_err());
+    let message = error_message(&result.unwrap_err());
 
     assert!(
         message.contains("cannot remove the base superuser pivotal"),
@@ -366,7 +386,7 @@ fn user_edit_rejects_bad_documents_and_missing_users() {
     env.seed_user(
         "alice",
         "alice@example.com",
-        false,
+        &AdminRole::Regular,
         "old-password",
         &profile(),
     );
@@ -380,7 +400,7 @@ fn user_edit_rejects_bad_documents_and_missing_users() {
         },
         None,
     );
-    let message = error_message(result.unwrap_err());
+    let message = error_message(&result.unwrap_err());
     assert!(message.contains("invalid JSON"), "{message}");
 
     let unknown = env.write_input("unknown.json", r#"{"nickname": "ali"}"#);
@@ -392,7 +412,7 @@ fn user_edit_rejects_bad_documents_and_missing_users() {
         },
         None,
     );
-    let message = error_message(result.unwrap_err());
+    let message = error_message(&result.unwrap_err());
     assert!(message.contains("unknown field \"nickname\""), "{message}");
 
     let wrong_type = env.write_input("wrong_type.json", r#"{"admin": "yes"}"#);
@@ -404,7 +424,7 @@ fn user_edit_rejects_bad_documents_and_missing_users() {
         },
         None,
     );
-    let message = error_message(result.unwrap_err());
+    let message = error_message(&result.unwrap_err());
     assert!(
         message.contains("admin") && message.contains("must be a boolean"),
         "{message}"
@@ -419,7 +439,7 @@ fn user_edit_rejects_bad_documents_and_missing_users() {
         },
         None,
     );
-    let message = error_message(result.unwrap_err());
+    let message = error_message(&result.unwrap_err());
     assert!(
         message.contains("not found") && message.contains("ghost"),
         "{message}"
@@ -434,7 +454,7 @@ fn user_edit_opens_the_document_in_the_editor() {
     env.seed_user(
         "alice",
         "alice@example.com",
-        false,
+        &AdminRole::Regular,
         "old-password",
         &profile(),
     );
@@ -472,7 +492,7 @@ fn oc_id_show_app_prints_the_application_credentials() {
             "supermarket",
             "https://supermarket.example.com/auth/chef_oauth2/callback",
             "read write",
-            true,
+            Confidential::Yes,
         )
         .unwrap();
 
@@ -515,7 +535,12 @@ fn oc_id_show_app_prints_the_application_credentials() {
 fn oc_id_show_app_errors_for_a_missing_application() {
     let env = TestEnv::new();
     env.store()
-        .create_oauth_application("supermarket", "https://example.com/callback", "read", true)
+        .create_oauth_application(
+            "supermarket",
+            "https://example.com/callback",
+            "read",
+            Confidential::Yes,
+        )
         .unwrap();
 
     let (result, output) = run(
@@ -525,7 +550,7 @@ fn oc_id_show_app_errors_for_a_missing_application() {
         },
         None,
     );
-    let message = error_message(result.unwrap_err());
+    let message = error_message(&result.unwrap_err());
 
     assert!(message.contains("not found"), "{message}");
     assert!(message.contains("missing"), "{message}");

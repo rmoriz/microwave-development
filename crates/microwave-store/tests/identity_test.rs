@@ -1,4 +1,9 @@
-use microwave_store::{ActorType, Permission, SqliteStore, UserPatch, UserProfile};
+//! Organization, user and client identity, including actor keys and ACL
+//! defaults.
+
+use microwave_store::{
+    ActorType, Admin, Permission, SqliteStore, UserPatch, UserProfile, Validator,
+};
 
 #[test]
 fn creates_and_finds_org_user_client_and_keys() {
@@ -13,12 +18,14 @@ fn creates_and_finds_org_user_client_and_keys() {
             "bcrypt",
             "hash",
             "salt",
-            false,
+            Admin::No,
         )
         .unwrap();
     assert_eq!(store.find_user("alice").unwrap().unwrap().id, user.id);
 
-    let client = store.create_client(&org.id, "web1", false, false).unwrap();
+    let client = store
+        .create_client(&org.id, "web1", Validator::No, Admin::No)
+        .unwrap();
     assert_eq!(
         store.find_client(&org.id, "web1").unwrap().unwrap().id,
         client.id
@@ -53,7 +60,7 @@ fn stores_user_profile_and_patches_it() {
     let store = SqliteStore::open_in_memory().unwrap();
     let profile = UserProfile {
         first_name: Some("Alice".into()),
-        middle_name: Some("".into()),
+        middle_name: Some(String::new()),
         last_name: Some("Smith".into()),
         display_name: Some("Alice Smith".into()),
         ..Default::default()
@@ -65,7 +72,7 @@ fn stores_user_profile_and_patches_it() {
             "bcrypt",
             "hash",
             "salt",
-            false,
+            Admin::No,
             &profile,
         )
         .unwrap();
@@ -112,7 +119,7 @@ fn user_email_conflicts_are_case_insensitive() {
             "bcrypt",
             "h",
             "s",
-            false,
+            Admin::No,
             &profile,
         )
         .unwrap();
@@ -123,7 +130,7 @@ fn user_email_conflicts_are_case_insensitive() {
             "bcrypt",
             "h",
             "s",
-            false,
+            Admin::No,
             &profile,
         )
         .unwrap_err();
@@ -134,10 +141,10 @@ fn user_email_conflicts_are_case_insensitive() {
 fn filters_users_by_email_and_external_uid() {
     let store = SqliteStore::open_in_memory().unwrap();
     store
-        .create_user("alice", "User@aol.com", "bcrypt", "h", "s", false)
+        .create_user("alice", "User@aol.com", "bcrypt", "h", "s", Admin::No)
         .unwrap();
     let saml = store
-        .create_user("saml", "saml@example.com", "bcrypt", "h", "s", false)
+        .create_user("saml", "saml@example.com", "bcrypt", "h", "s", Admin::No)
         .unwrap();
     store
         .update_user_patch(
@@ -174,7 +181,14 @@ fn create_user_copies_custom_container_aces() {
     let store = SqliteStore::open_in_memory().unwrap();
     let container = store.ensure_global_container("users").unwrap();
     let reader = store
-        .create_user("reader", "reader@example.com", "bcrypt", "h", "s", false)
+        .create_user(
+            "reader",
+            "reader@example.com",
+            "bcrypt",
+            "h",
+            "s",
+            Admin::No,
+        )
         .unwrap();
     store
         .set_acl(
@@ -185,7 +199,14 @@ fn create_user_copies_custom_container_aces() {
         )
         .unwrap();
     let created = store
-        .create_user("copied", "copied@example.com", "bcrypt", "h", "s", false)
+        .create_user(
+            "copied",
+            "copied@example.com",
+            "bcrypt",
+            "h",
+            "s",
+            Admin::No,
+        )
         .unwrap();
     let entries = store.get_acl_entries(&created.authz_id).unwrap();
     let read = entries
@@ -230,7 +251,7 @@ fn password_rehash_only_replaces_the_hash_it_verified() {
             "bcrypt",
             "old-hash",
             "old-salt",
-            false,
+            Admin::No,
         )
         .unwrap();
 

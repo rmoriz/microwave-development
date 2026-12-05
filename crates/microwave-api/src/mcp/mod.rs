@@ -18,9 +18,11 @@ use axum::routing::any;
 use axum::Router;
 use rmcp::transport::streamable_http_server::session::local::LocalSessionManager;
 use rmcp::transport::streamable_http_server::{StreamableHttpServerConfig, StreamableHttpService};
+use std::sync::Arc;
 use tools::McpServer;
 use tower::ServiceExt;
 
+/// Build the router for the organization MCP endpoint.
 pub fn routes() -> Router<AppState> {
     Router::new().route("/organizations/{organization}/mcp", any(handle))
 }
@@ -53,7 +55,7 @@ async fn handle(
     let config = server_config(&state);
     let service: StreamableHttpService<McpServer, LocalSessionManager> = StreamableHttpService::new(
         move || Ok(McpServer::new(ctx.clone())),
-        Default::default(),
+        Arc::default(),
         config,
     );
     let response = service

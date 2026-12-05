@@ -1,8 +1,10 @@
+//! goiardi crawl behavior against the shared signed axum fixture.
+
 mod common;
 
 use common::{
-    bytes_route, cookbook_routes, json_route, options, raw_route, start_server, Route, BAG_ITEM,
-    CLIENT, DEFAULT_ENV, ENV, NODE, ROLE, USER,
+    bytes_route, cookbook_routes, json_route, options, raw_route, start_server, BlobRoute, Route,
+    BAG_ITEM, CLIENT, DEFAULT_ENV, ENV, NODE, ROLE, USER,
 };
 use microwave_migrate::{
     crawl_from_goiardi, from_goiardi_with_options, validate_snapshot, GoiardiOptions,
@@ -14,28 +16,28 @@ const SYNTHESIZED_ADMIN: &str =
     "source has no user named \"admin\"; synthesized one for the organization association";
 
 fn tempdir() -> tempfile::TempDir {
-    tempfile::tempdir().unwrap()
+    tempfile::tempdir().expect("tempdir failed")
 }
 
 fn crawl_objects_routes() -> Vec<(&'static str, Route)> {
     vec![
-        ("/nodes", json_route(json!({"web1": "/nodes/web1"}))),
+        ("/nodes", json_route(&json!({"web1": "/nodes/web1"}))),
         ("/nodes/web1", raw_route(NODE)),
-        ("/roles", json_route(json!({"web": "/roles/web"}))),
+        ("/roles", json_route(&json!({"web": "/roles/web"}))),
         ("/roles/web", raw_route(ROLE)),
         (
             "/environments",
-            json_route(json!({
+            json_route(&json!({
                 "_default": "/environments/_default",
                 "production": "/environments/production",
             })),
         ),
         ("/environments/production", raw_route(ENV)),
         ("/environments/_default", raw_route(DEFAULT_ENV)),
-        ("/data", json_route(json!({"secrets": "/data/secrets"}))),
+        ("/data", json_route(&json!({"secrets": "/data/secrets"}))),
         (
             "/data/secrets",
-            json_route(json!({"db": "/data/secrets/db"})),
+            json_route(&json!({"db": "/data/secrets/db"})),
         ),
         ("/data/secrets/db", raw_route(BAG_ITEM)),
     ]
@@ -77,7 +79,7 @@ fn crawls_objects_raw_and_skips_default_environment() {
 fn node_in_default_environment_does_not_warn_when_the_source_omits_it() {
     let dir = tempdir();
     let mut routes = crawl_objects_routes();
-    routes[4].1 = json_route(json!({}));
+    routes[4].1 = json_route(&json!({}));
     let (url, _) = start_server(routes);
     let (_, summary) = crawl_from_goiardi(&options(&url, dir.path())).unwrap();
     assert_eq!(summary.warnings, [SYNTHESIZED_ADMIN]);
@@ -105,7 +107,7 @@ fn skip_orphan_clients_keeps_validator_and_webui() {
     routes.extend([
         (
             "/clients",
-            json_route(json!({
+            json_route(&json!({
                 "web1": "/clients/web1",
                 "old1": "/clients/old1",
                 "chef-validator": "/clients/chef-validator",
@@ -143,7 +145,7 @@ fn skip_orphan_clients_keeps_validator_and_webui() {
         .iter()
         .find(|key| key.actor_id == old1.id)
         .expect("old1 has a key");
-    assert!(!old1_key.public_key.is_empty());
+    assert_ne!(old1_key.public_key.len(), 0);
     assert!(unfiltered
         .data
         .authz_entities
@@ -179,9 +181,9 @@ fn crawls_users_and_clients_with_keys_and_marks_the_layout() {
     let dir = tempdir();
     let dir_path = dir.path();
     let routes = vec![
-        ("/users", json_route(json!({"admin": "/users/admin"}))),
+        ("/users", json_route(&json!({"admin": "/users/admin"}))),
         ("/users/admin", raw_route(USER)),
-        ("/clients", json_route(json!({"web1": "/clients/web1"}))),
+        ("/clients", json_route(&json!({"web1": "/clients/web1"}))),
         ("/clients/web1", raw_route(CLIENT)),
     ];
     let (url, records) = start_server(routes);
@@ -194,7 +196,7 @@ fn crawls_users_and_clients_with_keys_and_marks_the_layout() {
     assert_eq!(snapshot.data.actor_keys[0].public_key, PUBLIC_KEY);
     assert_eq!(summary.clients, 1);
     let records = records.lock().unwrap();
-    assert!(!records.is_empty());
+    assert_ne!(records.len(), 0);
     for record in records.iter() {
         assert_eq!(record.method, "GET");
         assert!(
@@ -209,7 +211,7 @@ fn crawls_users_and_clients_with_keys_and_marks_the_layout() {
 fn derives_a_missing_blob_url_from_base_and_copies_the_blob() {
     let out = tempdir();
     let bookshelf = tempdir();
-    let (routes, checksum, body) = cookbook_routes(true);
+    let (routes, checksum, body) = cookbook_routes(BlobRoute::Served);
     let (url, _) = start_server(routes);
     let options = GoiardiOptions {
         bookshelf_dir: Some(bookshelf.path().to_path_buf()),
@@ -261,10 +263,10 @@ fn an_empty_cookbook_file_copies_the_empty_blob() {
     let routes = vec![
         (
             "/cookbooks",
-            json_route(json!({"empty": cookbook["empty"]})),
+            json_route(&json!({"empty": cookbook["empty"]})),
         ),
-        ("/cookbooks/empty", json_route(cookbook)),
-        ("/cookbooks/empty/2.0.0", json_route(version)),
+        ("/cookbooks/empty", json_route(&cookbook)),
+        ("/cookbooks/empty/2.0.0", json_route(&version)),
         (
             "/file_store/d41d8cd98f00b204e9800998ecf8427e",
             bytes_route(200, Vec::new()),
@@ -290,7 +292,7 @@ fn an_empty_cookbook_file_copies_the_empty_blob() {
 fn a_checksum_without_a_blob_is_an_error_when_blobs_are_requested() {
     let out = tempdir();
     let bookshelf = tempdir();
-    let (routes, _, _) = cookbook_routes(false);
+    let (routes, _, _) = cookbook_routes(BlobRoute::Missing);
     let (url, _) = start_server(routes);
     let options = GoiardiOptions {
         bookshelf_dir: Some(bookshelf.path().to_path_buf()),
@@ -304,7 +306,7 @@ fn dry_run_writes_no_snapshot_and_fetches_no_blob() {
     let dir = tempdir();
     let bookshelf = tempdir();
     let output = dir.path().join("snapshot.json");
-    let (routes, _, _) = cookbook_routes(true);
+    let (routes, _, _) = cookbook_routes(BlobRoute::Served);
     let (url, records) = start_server(routes);
     let mut options = options(&url, dir.path());
     options.bookshelf_dir = Some(bookshelf.path().to_path_buf());
@@ -322,7 +324,7 @@ fn dry_run_writes_no_snapshot_and_fetches_no_blob() {
 #[test]
 fn a_real_run_without_a_bookshelf_counts_checksums_but_copies_no_blob() {
     let dir = tempdir();
-    let (routes, _, _) = cookbook_routes(false);
+    let (routes, _, _) = cookbook_routes(BlobRoute::Missing);
     let (url, records) = start_server(routes);
     let summary = from_goiardi_with_options(&options(&url, dir.path())).unwrap();
     assert_eq!(summary.checksums, 1);
@@ -357,7 +359,7 @@ fn an_object_without_acl_is_rejected() {
 fn a_missing_blob_is_rejected_by_validation_and_names_the_checksum() {
     let dir = tempdir();
     let bookshelf = tempdir();
-    let (routes, checksum, _) = cookbook_routes(false);
+    let (routes, checksum, _) = cookbook_routes(BlobRoute::Missing);
     let (url, _) = start_server(routes);
     let mut options = options(&url, dir.path());
     options.dry_run = true;
@@ -371,7 +373,7 @@ fn a_missing_blob_is_rejected_by_validation_and_names_the_checksum() {
 fn dry_run_counts_checksums_but_writes_nothing() {
     let dir = tempdir();
     let output = dir.path().join("snapshot.json");
-    let (routes, _, _) = cookbook_routes(false);
+    let (routes, _, _) = cookbook_routes(BlobRoute::Missing);
     let (url, _) = start_server(routes);
     let mut options = options(&url, dir.path());
     options.dry_run = true;

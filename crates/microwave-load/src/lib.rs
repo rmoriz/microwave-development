@@ -36,6 +36,11 @@ use thiserror::Error;
 ///
 /// [`Self::Completed`] also covers a run whose retries were exhausted: the
 /// report says how many nodes did not complete instead.
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "the load harness owns this enum and matches on it exhaustively; \
+              `#[non_exhaustive]` would only add an unreachable arm to `status`"
+)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
 pub enum ExitStatus {
@@ -48,24 +53,40 @@ pub enum ExitStatus {
 }
 
 impl ExitStatus {
+    /// The process exit code this status stands for.
     pub fn code(self) -> ExitCode {
-        ExitCode::from(self as u8)
+        match self {
+            Self::Completed => ExitCode::SUCCESS,
+            Self::Unavailable => ExitCode::from(2),
+            Self::Diagnostic => ExitCode::from(3),
+        }
     }
 }
 
 /// Everything a failed seed can report.
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "the load harness owns this error type and matches on it exhaustively \
+              in `status`; downstream code only formats it"
+)]
 #[derive(Debug, Error)]
 pub enum LoadError {
+    /// A setup problem the seed or the driver describes itself.
     #[error("{0}")]
     Message(String),
+    /// The metadata store refused an operation.
     #[error("store: {0}")]
     Store(#[from] microwave_store::StoreError),
+    /// The object store refused a blob write or read.
     #[error("object store: {0}")]
     ObjectStore(#[from] microwave_objectstore::ObjectStoreError),
+    /// Signing a request failed.
     #[error("crypto: {0}")]
     Crypto(#[from] microwave_crypto::CryptoError),
+    /// A fixture or report file could not be read or written.
     #[error("io: {0}")]
     Io(#[from] std::io::Error),
+    /// A fingerprint file or report payload was not valid JSON.
     #[error("json: {0}")]
     Json(#[from] serde_json::Error),
     /// The server was unreachable at start or the fixture is missing.
@@ -74,13 +95,18 @@ pub enum LoadError {
     /// Fingerprint or report failure.
     #[error("{0}")]
     Diagnostic(String),
+    /// The transport failed on every attempt of the retry budget.
     #[error(
         "transport after {retries} retries ({solver_503} solver 503s, {limit_503} limit 503s): {source}"
     )]
     Transport {
+        /// Retries the request needed before giving up.
         retries: RetryCount,
+        /// `503` answers that named the dependency solver.
         solver_503: SolverOverloaded,
+        /// `503` answers that came from a request limit.
         limit_503: LimitOverloaded,
+        /// The transport error of the last attempt.
         #[source]
         source: reqwest::Error,
     },
@@ -135,6 +161,10 @@ impl LoadError {
 }
 
 /// Parse process arguments, dispatch, and turn a failure into its exit status.
+#[expect(
+    clippy::print_stderr,
+    reason = "the load-test binary reports its failure on stderr; this crate is the harness's main"
+)]
 pub fn run() -> ExitStatus {
     match dispatch(Cli::parse()) {
         Ok(()) => ExitStatus::Completed,
@@ -146,10 +176,15 @@ pub fn run() -> ExitStatus {
 }
 
 /// Execute an already-parsed command.
+///
+/// # Errors
+///
+/// Whatever [`seed`] or the driver returns: a setup, fixture, transport or
+/// diagnostic failure of that command.
 pub fn dispatch(cli: Cli) -> Result<(), LoadError> {
     match cli.command {
         Command::Seed(args) => seed(args),
-        Command::Run(args) => run_load(args),
+        Command::Run(args) => run_load(&args),
     }
 }
 
@@ -162,6 +197,22 @@ pub fn dispatch(cli: Cli) -> Result<(), LoadError> {
 /// runs before the fixture build and keygen: a doomed re-seed must not spend
 /// minutes on keys and overwrite the `--keys` manifest and its PEM files while
 /// the surviving database keeps the previous seed's public keys.
+///
+/// # Errors
+///
+/// [`LoadError::Message`] when the store already holds organizations or the
+/// sizes cannot be laid out, plus the store, object-store, crypto and io errors
+/// of building and applying the fixture. A re-seed of a populated store leaves
+/// the existing database and manifest untouched.
+#[expect(
+    clippy::print_stdout,
+    reason = "the seed line is the load-test driver's own output on stdout"
+)]
+#[expect(
+    clippy::needless_pass_by_value,
+    reason = "public entry point of the seed command; it owns the parsed CLI args, \
+              and taking them by reference would change the crate's public API"
+)]
 pub fn seed(args: SeedArgs) -> Result<(), LoadError> {
     let sizes = Sizes {
         nodes: args.nodes,
@@ -171,35 +222,31 @@ pub fn seed(args: SeedArgs) -> Result<(), LoadError> {
         canary: args.canary,
     };
 
-    let actors = match &args.postgres_url {
-        Some(url) => {
-            let runtime = tokio::runtime::Builder::new_current_thread()
-                .enable_all()
-                .build()?;
-            runtime.block_on(async {
-                let store =
-                    microwave_store_postgres::PostgresStore::connect_with_compression_and_pool(
-                        url,
-                        Compression::None,
-                        2,
-                    )
-                    .await?;
-                require_empty(store.list_orgs().await?.len(), "--postgres-url")?;
-                let (fixture, books, actors) = prepare(&args, sizes)?;
-                write_books(&args.data_dir, &books)?;
-                store.import_snapshot(&fixture.snapshot).await?;
-                Ok::<_, LoadError>(actors)
-            })?
-        }
-        None => {
-            let database = args.data_dir.join("microwave.db");
-            let store = SqliteStore::open_with_compression(&database, Compression::None)?;
-            require_empty(store.list_orgs()?.len(), "--data-dir")?;
+    let actors = if let Some(url) = &args.postgres_url {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()?;
+        runtime.block_on(async {
+            let store = microwave_store_postgres::PostgresStore::connect_with_compression_and_pool(
+                url,
+                Compression::None,
+                2,
+            )
+            .await?;
+            require_empty(store.list_orgs().await?.len(), "--postgres-url")?;
             let (fixture, books, actors) = prepare(&args, sizes)?;
             write_books(&args.data_dir, &books)?;
-            store.import_snapshot(&fixture.snapshot)?;
-            actors
-        }
+            store.import_snapshot(&fixture.snapshot).await?;
+            Ok::<_, LoadError>(actors)
+        })?
+    } else {
+        let database = args.data_dir.join("microwave.db");
+        let store = SqliteStore::open_with_compression(&database, Compression::None)?;
+        require_empty(store.list_orgs()?.len(), "--data-dir")?;
+        let (fixture, books, actors) = prepare(&args, sizes)?;
+        write_books(&args.data_dir, &books)?;
+        store.import_snapshot(&fixture.snapshot)?;
+        actors
     };
 
     println!(
@@ -264,7 +311,7 @@ fn target(args: &SeedArgs) -> String {
 ///
 /// A client entry names its node: the fixture pairs `load-client-NNNNN` with
 /// `load-node-NNNNN`, and canary entries are left to a real `chef-client`.
-fn run_load(args: RunArgs) -> Result<(), LoadError> {
+fn run_load(args: &RunArgs) -> Result<(), LoadError> {
     let concurrency = args.concurrency.max(1);
     let http = client::run_http(concurrency)?;
     let runtime = tokio::runtime::Builder::new_multi_thread()
@@ -287,29 +334,7 @@ fn run_load(args: RunArgs) -> Result<(), LoadError> {
 
     // Targets before the fingerprint: a broken fixture must fail as a fixture
     // (exit `2`), not as a diagnostic `3`.
-    let mut targets = Vec::new();
-    for entry in manifest
-        .iter()
-        .filter(|entry| entry.kind == KeyKind::Client)
-    {
-        // `--superuser` asks for every target to sign as the fixture's
-        // superuser. Without it the client key itself must be exercised, or
-        // the report claims a client run while every request was superuser.
-        let signer = if args.superuser {
-            superuser.as_ref().expect("checked above")
-        } else {
-            entry
-        };
-        targets.push(sequence::Target {
-            node: entry.name.replacen("load-client-", "load-node-", 1),
-            client: NodeClient::new(
-                http.clone(),
-                args.server_url.clone(),
-                signer.name.clone(),
-                signer.private_key.clone(),
-            ),
-        });
-    }
+    let targets = load_targets(args, &manifest, superuser.as_ref(), &http);
     if targets.is_empty() {
         return Err(LoadError::Fixture(format!(
             "manifest {} has no client entries",
@@ -319,7 +344,7 @@ fn run_load(args: RunArgs) -> Result<(), LoadError> {
 
     let credentials = stats_credentials(args.stats_user.clone(), args.stats_pass.clone())?;
 
-    let mut fingerprint = fingerprint(&args, &runtime)?;
+    let mut fingerprint = fingerprint(args, &runtime)?;
 
     let config = sequence::RunConfig {
         org: ORG_NAME.to_string(),
@@ -357,36 +382,109 @@ fn run_load(args: RunArgs) -> Result<(), LoadError> {
     }
 
     // The canary runs after the driver and never changes the exit status.
-    let canary = if args.canary == 0 {
-        canary::Canary::default()
+    let canary = run_canary(args, &manifest, &runtime);
+    let signer = if args.superuser {
+        "superuser"
     } else {
-        let targets = manifest
-            .iter()
-            .filter(|entry| entry.kind == KeyKind::Canary)
-            .take(args.canary)
-            .map(|entry| canary::Target {
-                node: entry.name.clone(),
-                key: entry.path.clone(),
-            })
-            .collect();
-        // A real chef-client points at an organization, not the server root:
-        // the node, its run list, the ACL checks and the data-collector path
-        // all live below `/organizations/<org>`.
-        let org_url = format!(
-            "{}/organizations/{ORG_NAME}",
-            args.server_url.trim_end_matches('/')
-        );
-        runtime.block_on(canary::run(&args.chef_client, targets, &org_url))
+        "their clients"
     };
+    // Read before the report takes the samples out of the metrics.
+    let pool_samples = metrics.pool_samples.len();
 
-    println!(
-        "converged {nodes} nodes as {}",
-        if args.superuser {
-            "superuser"
-        } else {
-            "their clients"
-        }
+    let mut results = report::Results::new(
+        nodes,
+        metrics.completed,
+        metrics.failed,
+        metrics.failures().to_vec(),
+        metrics.summaries(),
+        std::mem::take(&mut metrics.pool_samples),
+        metrics.superuser,
     );
+    results.canary = canary.lines();
+    results.canary_note.clone_from(&canary.note);
+    let path = report::write(&args.out, &fingerprint, &config_json, &results)
+        .map_err(|error| LoadError::Diagnostic(format!("report: {error}")))?;
+    print_summary(&metrics, &canary, nodes, signer, pool_samples, &path);
+    Ok(())
+}
+
+/// One [`sequence::Target`] per client entry of the manifest.
+///
+/// `--superuser` asks for every target to sign as the fixture's superuser.
+/// Without it the client key itself must be exercised, or the report claims a
+/// client run while every request was superuser.
+fn load_targets(
+    args: &RunArgs,
+    manifest: &[keys::KeyFile],
+    superuser: Option<&keys::KeyFile>,
+    http: &reqwest::Client,
+) -> Vec<sequence::Target> {
+    let mut targets = Vec::new();
+    for entry in manifest
+        .iter()
+        .filter(|entry| entry.kind == KeyKind::Client)
+    {
+        let signer = if args.superuser {
+            superuser.expect("checked before the targets are built")
+        } else {
+            entry
+        };
+        targets.push(sequence::Target {
+            node: entry.name.replacen("load-client-", "load-node-", 1),
+            client: NodeClient::new(
+                http.clone(),
+                args.server_url.clone(),
+                signer.name.clone(),
+                signer.private_key.clone(),
+            ),
+        });
+    }
+    targets
+}
+
+/// Run the real `chef-client` canaries of the manifest.
+///
+/// A real chef-client points at an organization, not the server root: the node,
+/// its run list, the ACL checks and the data-collector path all live below
+/// `/organizations/<org>`.
+fn run_canary(
+    args: &RunArgs,
+    manifest: &[keys::KeyFile],
+    runtime: &tokio::runtime::Runtime,
+) -> canary::Canary {
+    if args.canary == 0 {
+        return canary::Canary::default();
+    }
+    let targets = manifest
+        .iter()
+        .filter(|entry| entry.kind == KeyKind::Canary)
+        .take(args.canary)
+        .map(|entry| canary::Target {
+            node: entry.name.clone(),
+            key: entry.path.clone(),
+        })
+        .collect();
+    let org_url = format!(
+        "{}/organizations/{ORG_NAME}",
+        args.server_url.trim_end_matches('/')
+    );
+    runtime.block_on(canary::run(&args.chef_client, targets, &org_url))
+}
+
+/// Print the driver summary, then the canary block, then the report path.
+#[expect(
+    clippy::print_stdout,
+    reason = "the summary is the load-test driver's own output on stdout"
+)]
+fn print_summary(
+    metrics: &Metrics,
+    canary: &canary::Canary,
+    nodes: usize,
+    signer: &str,
+    pool_samples: usize,
+    report: &Path,
+) {
+    println!("converged {nodes} nodes as {signer}");
     println!(
         "completed: {}, failed: {}",
         metrics.completed, metrics.failed
@@ -394,11 +492,10 @@ fn run_load(args: RunArgs) -> Result<(), LoadError> {
     for failure in metrics.failures() {
         println!("failed: {failure}");
     }
-    if metrics.failed as usize > metrics.failures().len() {
-        println!(
-            "… {} more failures not listed",
-            metrics.failed as usize - metrics.failures().len()
-        );
+    let listed = u64::try_from(metrics.failures().len()).expect("a length fits u64");
+    if metrics.failed > listed {
+        let unlisted = metrics.failed - listed;
+        println!("… {unlisted} more failures not listed");
     }
     for (endpoint, summary) in metrics.summaries() {
         println!(
@@ -414,7 +511,7 @@ fn run_load(args: RunArgs) -> Result<(), LoadError> {
             summary.limit_503
         );
     }
-    println!("pool samples: {}", metrics.pool_samples.len());
+    println!("pool samples: {pool_samples}");
     if metrics.failed > 0 {
         println!("{} nodes did not complete", metrics.failed);
     }
@@ -425,22 +522,7 @@ fn run_load(args: RunArgs) -> Result<(), LoadError> {
     if let Some(note) = &canary.note {
         println!("{note}");
     }
-
-    let mut results = report::Results::new(
-        nodes,
-        metrics.completed,
-        metrics.failed,
-        metrics.failures().to_vec(),
-        metrics.summaries(),
-        std::mem::take(&mut metrics.pool_samples),
-        metrics.superuser,
-    );
-    results.canary = canary.lines();
-    results.canary_note = canary.note;
-    let path = report::write(&args.out, &fingerprint, &config_json, &results)
-        .map_err(|error| LoadError::Diagnostic(format!("report: {error}")))?;
-    println!("report: {}", path.display());
-    Ok(())
+    println!("report: {}", report.display());
 }
 
 /// Refuse to start against a server that does not answer its liveness probe.
@@ -484,7 +566,7 @@ fn fingerprint(
             .map_err(|error| LoadError::Diagnostic(format!("fingerprint: {error}")))?;
         fingerprint.merge_under(&wrapper);
     }
-    if let Some(commit) = non_empty(&args.commit) {
+    if let Some(commit) = non_empty(args.commit.as_deref()) {
         fingerprint.server_commit = Some(commit);
     }
     if let Some(url) = &args.postgres_url {
@@ -513,11 +595,8 @@ fn stats_credentials(
 }
 
 /// An optional flag value that is `None` when the flag was given empty.
-fn non_empty(value: &Option<String>) -> Option<String> {
-    value
-        .as_deref()
-        .filter(|value| !value.is_empty())
-        .map(str::to_string)
+fn non_empty(value: Option<&str>) -> Option<String> {
+    value.filter(|value| !value.is_empty()).map(str::to_string)
 }
 
 /// The server's pool size as the last poller sample saw it.
@@ -546,9 +625,9 @@ mod tests {
 
     #[test]
     fn an_empty_commit_counts_as_absent() {
-        assert_eq!(non_empty(&None), None);
-        assert_eq!(non_empty(&Some(String::new())), None);
-        assert_eq!(non_empty(&Some("abc1234".into())), Some("abc1234".into()));
+        assert_eq!(non_empty(None), None);
+        assert_eq!(non_empty(Some("")), None);
+        assert_eq!(non_empty(Some("abc1234")), Some("abc1234".into()));
     }
 
     #[test]

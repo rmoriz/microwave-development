@@ -1,3 +1,5 @@
+//! Access control lists for users, organizations, cookbooks and cookbook
+//! artifacts.
 use crate::chef_json::ChefJson;
 use crate::helpers::{is_superuser, organization, require_permission};
 use crate::{ApiError, AppState, AuthContext};
@@ -8,6 +10,8 @@ use microwave_store::{Org, Permission};
 use serde_json::{json, Map, Value};
 use std::collections::HashMap;
 
+/// Build the router for the `_acl` endpoints of users, organizations,
+/// cookbooks and cookbook artifacts.
 pub fn routes() -> Router<AppState> {
     Router::new()
         .route("/users/{username}/_acl", get(get_user_acl))
@@ -72,7 +76,7 @@ async fn get_user_acl(
         .map_err(ApiError::from)?
         .ok_or_else(|| ApiError::not_found(format!("user {username}")))?;
     require_user_acl_access(&state, &auth, &user.id, &user.authz_id).await?;
-    acl_json(&state, &user.authz_id, is_granular(&query)).await
+    acl_json(&state, &user.authz_id, acl_detail(&query)).await
 }
 
 async fn put_user_acl(
@@ -102,7 +106,7 @@ async fn get_organization_acl(
 ) -> Result<Json<Value>, ApiError> {
     let org = organization(&auth)?;
     require_grant(&state, &auth, &org.authz_id).await?;
-    acl_json(&state, &org.authz_id, is_granular(&query)).await
+    acl_json(&state, &org.authz_id, acl_detail(&query)).await
 }
 
 async fn get_organization_acl_compat(
@@ -113,7 +117,7 @@ async fn get_organization_acl_compat(
 ) -> Result<Json<Value>, ApiError> {
     let org = organization(&auth)?;
     require_grant(&state, &auth, &org.authz_id).await?;
-    acl_json(&state, &org.authz_id, is_granular(&query)).await
+    acl_json(&state, &org.authz_id, acl_detail(&query)).await
 }
 
 async fn put_organization_acl(
@@ -194,7 +198,7 @@ async fn get_object_acl_inner(
     let org = organization(auth)?;
     let target = resolve_target(state, org, object_type, name).await?;
     require_grant(state, auth, &target).await?;
-    acl_json(state, &target, is_granular(query)).await
+    acl_json(state, &target, acl_detail(query)).await
 }
 
 async fn put_object_acl(
@@ -312,11 +316,10 @@ async fn enforce_grant_constraint(
         .get_acl_entries(target)
         .await
         .map_err(ApiError::from)?;
-    let current_groups = entries
+    let current_groups: &[String] = entries
         .iter()
         .find(|entry| entry.permission == Permission::Grant)
-        .map(|entry| entry.groups.as_slice())
-        .unwrap_or(&[]);
+        .map_or(&[], |entry| entry.groups.as_slice());
     if current_groups.iter().any(|group| group == "admins")
         && !new_groups.iter().any(|group| group == "admins")
     {
@@ -359,14 +362,28 @@ fn parse_permission(value: &str) -> Result<Permission, ApiError> {
         .ok_or_else(|| ApiError::bad_request(format!("invalid permission {value}")))
 }
 
-fn is_granular(query: &HashMap<String, String>) -> bool {
-    query.get("detail").map(String::as_str) == Some("granular")
+/// How detailed the rendered ACL document is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AclDetail {
+    /// One `actors` list per permission, the legacy shape.
+    Flat,
+    /// Separate `actors`, `users` and `clients` members, for `?detail=granular`.
+    Granular,
+}
+
+/// The document detail requested by `?detail=` on the ACL routes.
+fn acl_detail(query: &HashMap<String, String>) -> AclDetail {
+    if query.get("detail").map(String::as_str) == Some("granular") {
+        AclDetail::Granular
+    } else {
+        AclDetail::Flat
+    }
 }
 
 async fn acl_json(
     state: &AppState,
     target_authz_id: &str,
-    granular: bool,
+    detail: AclDetail,
 ) -> Result<Json<Value>, ApiError> {
     let entries = state
         .store
@@ -376,7 +393,7 @@ async fn acl_json(
     let mut acl = Map::new();
     for entry in entries {
         let mut ace = Map::new();
-        if granular {
+        if detail == AclDetail::Granular {
             ace.insert("actors".into(), json!([]));
             ace.insert("users".into(), json!(entry.users));
             ace.insert("clients".into(), json!(entry.clients));

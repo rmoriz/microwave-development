@@ -1,8 +1,12 @@
+//! Client ACL rules: a client reads the default environment and its own
+//! permissions come from the groups it belongs to.
+
 mod support;
 
 use axum::http::StatusCode;
 use microwave_crypto::SignVersion;
 use microwave_store::ActorType;
+use microwave_store::Admin;
 use serde_json::{json, Value};
 use tower::ServiceExt;
 
@@ -35,7 +39,7 @@ async fn request_with_key(
             key,
         ))
         .await
-        .unwrap();
+        .expect("router accepts the signed request");
     let status = response.status();
     let value = support::response_json(response).await;
     (status, value)
@@ -50,7 +54,11 @@ async fn create_org(app: &axum::Router) {
         "pivotal",
     )
     .await;
-    assert_eq!(status, StatusCode::CREATED);
+    assert_eq!(
+        status,
+        StatusCode::CREATED,
+        "organization should be created"
+    );
 }
 
 async fn create_client(app: &axum::Router, name: &str) {
@@ -63,7 +71,7 @@ async fn create_client(app: &axum::Router, name: &str) {
         "pivotal",
     )
     .await;
-    assert_eq!(status, StatusCode::CREATED);
+    assert_eq!(status, StatusCode::CREATED, "client should be created");
 }
 
 fn add_user(state: &microwave_api::AppState, name: &str) -> microwave_store::User {
@@ -75,13 +83,13 @@ fn add_user(state: &microwave_api::AppState, name: &str) -> microwave_store::Use
             "bcrypt",
             "h",
             "s",
-            false,
+            Admin::No,
         )
-        .unwrap();
+        .expect("user is created");
     state
         .sqlite()
         .add_actor_key(&user.id, ActorType::User, "default", support::PUBLIC_KEY)
-        .unwrap();
+        .expect("actor key is added");
     user
 }
 
@@ -91,11 +99,15 @@ fn add_member(
     group: &str,
     authz_id: &str,
 ) {
-    let group = state.sqlite().find_group(&org.id, group).unwrap().unwrap();
+    let group = state
+        .sqlite()
+        .find_group(&org.id, group)
+        .expect("group lookup succeeds")
+        .expect("group exists");
     state
         .sqlite()
         .add_group_member(&group.authz_id, authz_id)
-        .unwrap();
+        .expect("group membership is added");
 }
 
 #[tokio::test]

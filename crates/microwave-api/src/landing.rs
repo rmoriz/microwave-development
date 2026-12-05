@@ -15,6 +15,7 @@ use axum::response::Response;
 
 /// Where the project is documented and introduced.
 pub const WEBSITE_URL: &str = "https://rmoriz.github.io/microwave-development/";
+/// Stylesheets served under `/css/`, in cascade order.
 pub const CSS_FILES: [&str; 5] = [
     "tokens.css",
     "global.css",
@@ -22,6 +23,7 @@ pub const CSS_FILES: [&str; 5] = [
     "fonts.css",
     "landing.css",
 ];
+/// Font files served under `/fonts/`.
 pub const FONT_FILES: [&str; 2] = ["inter-latin.woff2", "space-grotesk-latin.woff2"];
 
 const CONTENT_SECURITY_POLICY: &str = "default-src 'none'; style-src 'self'; img-src 'self'; font-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";

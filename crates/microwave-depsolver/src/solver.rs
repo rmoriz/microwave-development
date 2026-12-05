@@ -1,6 +1,6 @@
 use crate::version::{Constraint, Version};
 use std::collections::{BTreeMap, BTreeSet};
-use std::fmt;
+use std::fmt::{self, Write as _};
 use std::time::{Duration, Instant};
 
 /// Upstream's default depsolver timeout.
@@ -11,6 +11,8 @@ const MAX_ERROR_PATHS: usize = 100;
 /// Options controlling a solve.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SolveOptions {
+    /// Maximum wall-clock time the search may take before it returns
+    /// [`SolveError::Timeout`].
     pub timeout: Duration,
 }
 
@@ -23,6 +25,7 @@ impl Default for SolveOptions {
 }
 
 impl SolveOptions {
+    /// Options with the given timeout in milliseconds.
     pub fn with_timeout_ms(timeout_ms: u64) -> Self {
         Self {
             timeout: Duration::from_millis(timeout_ms),
@@ -33,7 +36,9 @@ impl SolveOptions {
 /// One version of a cookbook and its dependency constraints.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PackageVersion {
+    /// The cookbook version these dependency constraints belong to.
     pub version: Version,
+    /// Dependency cookbook name and the constraint it must satisfy.
     pub dependencies: Vec<(String, Constraint)>,
 }
 
@@ -44,6 +49,7 @@ pub struct World {
 }
 
 impl World {
+    /// An empty world with no cookbook versions.
     pub fn new() -> Self {
         Self::default()
     }
@@ -63,6 +69,7 @@ impl World {
         );
     }
 
+    /// Whether the world has at least one version of `name`.
     pub fn contains(&self, name: &str) -> bool {
         self.packages.contains_key(name)
     }
@@ -72,6 +79,13 @@ impl World {
     /// Versions excluded by `environment_constraints` are removed before the
     /// search, matching upstream's `find_solution/2` behavior. The solution is
     /// sorted by cookbook name so callers get deterministic output.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SolveError::InvalidConstraints`] when a goal names an unknown
+    /// cookbook or no version satisfies its constraint, [`SolveError::NoSolution`]
+    /// when the constraints conflict, and [`SolveError::Timeout`] when the
+    /// deadline in `options` is reached.
     pub fn solve(
         &self,
         goals: &[Goal],
@@ -150,7 +164,7 @@ impl World {
             }
             Err(SearchFailure::Timeout) => Err(SolveError::Timeout),
             Err(SearchFailure::Conflict(failure)) => {
-                Err(SolveError::NoSolution(search.explain(failure)))
+                Err(SolveError::NoSolution(search.explain(&failure)))
             }
         }
     }
@@ -163,19 +177,21 @@ impl World {
         self.packages
             .get(name)
             .and_then(|versions| versions.get(version))
-            .map(|package| package.dependencies.as_slice())
-            .unwrap_or(&[])
+            .map_or(&[], |package| package.dependencies.as_slice())
     }
 }
 
 /// A run-list goal: a cookbook name and the constraint it must satisfy.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Goal {
+    /// Cookbook the run list asks for.
     pub name: String,
+    /// Constraint every selected version must satisfy.
     pub constraint: Constraint,
 }
 
 impl Goal {
+    /// A goal that accepts any available version.
     pub fn any(name: impl Into<String>) -> Self {
         Self {
             name: name.into(),
@@ -183,6 +199,7 @@ impl Goal {
         }
     }
 
+    /// A goal pinned to exactly `version`.
     pub fn exact(name: impl Into<String>, version: Version) -> Self {
         Self {
             name: name.into(),
@@ -194,10 +211,13 @@ impl Goal {
 /// A selected cookbook version.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
 pub struct ResolvedPackage {
+    /// Cookbook name.
     pub name: String,
+    /// The selected version of that cookbook.
     pub version: Version,
 }
 
+/// A complete, dependency-closed set of cookbook versions.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Solution {
     /// Sorted by cookbook name for deterministic output.
@@ -205,6 +225,7 @@ pub struct Solution {
 }
 
 impl Solution {
+    /// The selected version for `name`, if the solution contains it.
     pub fn get(&self, name: &str) -> Option<Version> {
         self.packages
             .iter()
@@ -216,12 +237,14 @@ impl Solution {
 /// Failure details for a run list that cannot be validated at all.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InvalidConstraints {
+    /// Goal names with no cookbook of that name at all.
     pub non_existent_cookbooks: Vec<String>,
     /// Formatted constraints such as `(foo = 2.0.0)`.
     pub cookbooks_with_no_versions: Vec<String>,
 }
 
 impl InvalidConstraints {
+    /// A human-readable summary in the style of the upstream error document.
     pub fn message(&self) -> String {
         let mut parts = Vec::new();
         if !self.non_existent_cookbooks.is_empty() {
@@ -258,9 +281,13 @@ impl InvalidConstraints {
 /// Failure details for a world that has no solution.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NoSolution {
+    /// Full upstream-style explanation of the conflict.
     pub message: String,
+    /// The run-list constraint that started the failing dependency chain.
     pub unsatisfiable_run_list_item: String,
+    /// Goal names with no cookbook of that name at all.
     pub non_existent_cookbooks: Vec<String>,
+    /// Formatted `name = version -> [deps]` entries for the conflict.
     pub most_constrained_cookbooks: Vec<String>,
 }
 
@@ -273,10 +300,18 @@ impl NoSolution {
     }
 }
 
+/// Why a solve did not produce a [`Solution`].
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "closed set of solve outcomes that this workspace matches exhaustively; callers need to handle every case"
+)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum SolveError {
+    /// A goal could not be validated against the world before searching.
     InvalidConstraints(InvalidConstraints),
+    /// The constraints conflict and no assignment satisfies them.
     NoSolution(NoSolution),
+    /// The search exceeded the configured timeout.
     Timeout,
 }
 
@@ -426,7 +461,7 @@ impl Search<'_> {
             .is_none_or(|constraints| constraints.iter().all(|item| item.matches(version)))
     }
 
-    fn explain(&self, failure: Failure) -> NoSolution {
+    fn explain(&self, failure: &Failure) -> NoSolution {
         let exists = self.world.contains(&failure.package);
         let culprit_version = failure.tried.last().copied().or_else(|| {
             self.world
@@ -446,9 +481,9 @@ impl Search<'_> {
                 })
         });
 
-        let dependencies = culprit_version
-            .map(|version| self.world.dependencies(&failure.package, &version))
-            .unwrap_or(&[]);
+        let dependencies: &[(String, Constraint)] = culprit_version.map_or(&[], |version| {
+            self.world.dependencies(&failure.package, &version)
+        });
         let dependency_text = dependencies
             .iter()
             .map(|(name, constraint)| constraint.format_for(name))
@@ -591,7 +626,10 @@ impl Search<'_> {
             .collect()
     }
 
-    #[allow(clippy::too_many_arguments)]
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "recursive path walker that threads the traversal state through explicit parameters to avoid interior mutability"
+    )]
     fn collect_paths(
         &self,
         parent: &str,
@@ -677,7 +715,8 @@ fn render_path(edges: &[PathEdge]) -> String {
             rendered.push_str(" -> ");
         }
         if index == 0 {
-            rendered.push_str(&format!("({} = {}) -> ", edge.parent, edge.parent_version));
+            write!(rendered, "({} = {}) -> ", edge.parent, edge.parent_version)
+                .expect("writing to a String cannot fail");
         }
         rendered.push_str(&edge.constraint.format_for(&edge.child));
     }

@@ -1,3 +1,6 @@
+//! Every create and rename route answers with a `Location` header that points
+//! at the created or updated resource.
+
 mod support;
 
 use axum::http::{HeaderMap, StatusCode};

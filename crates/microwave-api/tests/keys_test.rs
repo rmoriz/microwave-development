@@ -1,3 +1,6 @@
+//! User and client key lifecycles: create, read, regenerate, expiry and the
+//! `WebUI` impersonation paths.
+
 mod support;
 
 use axum::http::StatusCode;
@@ -5,6 +8,7 @@ use axum::Router;
 use microwave_api::AppState;
 use microwave_crypto::hash_password;
 use microwave_crypto::SignVersion;
+use microwave_store::Admin;
 use serde_json::Value;
 use tower::ServiceExt;
 
@@ -25,7 +29,7 @@ async fn send(
             user,
         ))
         .await
-        .unwrap();
+        .expect("the router handles the signed request");
     let status = response.status();
     (status, support::response_json(response).await)
 }
@@ -48,7 +52,7 @@ async fn send_v0(
             "0",
         ))
         .await
-        .unwrap();
+        .expect("the router handles the v0 signed request");
     let status = response.status();
     (status, support::response_json(response).await)
 }
@@ -62,23 +66,35 @@ async fn create_org(app: &Router) {
         "pivotal",
     )
     .await;
-    assert_eq!(status, StatusCode::CREATED);
+    assert_eq!(
+        status,
+        StatusCode::CREATED,
+        "creating the test organization must succeed"
+    );
 }
 
 async fn create_user_with_public_key(app: &Router, username: &str) {
     let body = format!(
         r#"{{"username":"{username}","email":"{username}@example.com","display_name":"{username}","password":"secret","public_key":{}}}"#,
-        serde_json::to_string(support::PUBLIC_KEY).unwrap()
+        serde_json::to_string(support::PUBLIC_KEY).expect("the fixture public key serializes")
     );
     let (status, _) = send(app, "POST", "/users", body.as_bytes(), "pivotal").await;
-    assert_eq!(status, StatusCode::CREATED);
+    assert_eq!(
+        status,
+        StatusCode::CREATED,
+        "creating user {username} with a public key must succeed"
+    );
 }
 
 fn key_names(list: &Value) -> Vec<&str> {
     list.as_array()
-        .unwrap()
+        .expect("a key collection response is a JSON array")
         .iter()
-        .map(|key| key["name"].as_str().unwrap())
+        .map(|key| {
+            key["name"]
+                .as_str()
+                .expect("every key entry carries a string name")
+        })
         .collect()
 }
 
@@ -443,7 +459,7 @@ async fn webui_can_impersonate_an_org_member() {
     let org = support::add_org(&state, "acme").await;
     let bob = state
         .sqlite()
-        .create_user("bob", "bob@example.com", "bcrypt", "h", "s", false)
+        .create_user("bob", "bob@example.com", "bcrypt", "h", "s", Admin::No)
         .unwrap();
     support::associate(&state, &org, &bob);
 
@@ -478,8 +494,8 @@ async fn app_with_bob(state: AppState) -> Router {
     let org = support::add_org(&state, "acme").await;
     let bob = state
         .sqlite()
-        .create_user("bob", "bob@example.com", "bcrypt", "h", "s", false)
-        .unwrap();
+        .create_user("bob", "bob@example.com", "bcrypt", "h", "s", Admin::No)
+        .expect("creating the bob fixture user succeeds");
     support::associate(&state, &org, &bob);
     app
 }
@@ -571,7 +587,7 @@ async fn webui_key_can_authenticate_a_user_login() {
             &hash.hash_type,
             &hash.hash,
             &hash.salt,
-            false,
+            Admin::No,
         )
         .unwrap();
     let app = support::app(state);
@@ -756,14 +772,7 @@ async fn rejects_duplicate_and_invalid_key_payloads() {
     .await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
 
-    let (status, _) = send(
-        &app,
-        "PUT",
-        "/users/alice/keys/default",
-        br#"{}"#,
-        "pivotal",
-    )
-    .await;
+    let (status, _) = send(&app, "PUT", "/users/alice/keys/default", br"{}", "pivotal").await;
     assert_eq!(status, StatusCode::BAD_REQUEST);
 }
 

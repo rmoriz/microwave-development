@@ -23,7 +23,7 @@ const SECRET: &str = "test-secret";
 fn expiry() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
-        .unwrap()
+        .expect("system clock is after the Unix epoch")
         .as_secs()
         + 900
 }
@@ -44,7 +44,7 @@ async fn send(app: &Router, method: &str, path: &str, body: &[u8]) -> axum::resp
                 .method(method)
                 .uri(path)
                 .body(Body::from(body.to_vec()))
-                .unwrap(),
+                .expect("request body is valid"),
         )
         .await
         .unwrap()
@@ -58,7 +58,7 @@ async fn send_range(app: &Router, path: &str, range: &str) -> axum::response::Re
                 .uri(path)
                 .header(header::RANGE, range)
                 .body(Body::empty())
-                .unwrap(),
+                .expect("request body is valid"),
         )
         .await
         .unwrap()
@@ -67,17 +67,20 @@ async fn send_range(app: &Router, path: &str, range: &str) -> axum::response::Re
 async fn body_bytes(response: axum::response::Response) -> Vec<u8> {
     axum::body::to_bytes(response.into_body(), usize::MAX)
         .await
-        .unwrap()
+        .expect("response body collects")
         .to_vec()
 }
 
-fn header_str(response: &axum::response::Response, name: axum::http::HeaderName) -> &str {
+fn header_str<'a>(
+    response: &'a axum::response::Response,
+    name: &axum::http::HeaderName,
+) -> &'a str {
     response
         .headers()
-        .get(&name)
+        .get(name)
         .unwrap_or_else(|| panic!("missing {name} header"))
         .to_str()
-        .unwrap()
+        .expect("header value is visible ASCII")
 }
 
 #[tokio::test]
@@ -89,25 +92,25 @@ async fn put_get_head_delete_roundtrip_carries_upstream_statuses_and_headers() {
 
     let response = send(&app, "PUT", &object_path(&checksum, "PUT"), contents).await;
     assert_eq!(response.status(), StatusCode::OK);
-    assert_eq!(header_str(&response, header::ETAG), expected_etag);
+    assert_eq!(header_str(&response, &header::ETAG), expected_etag);
 
     let response = send(&app, "GET", &object_path(&checksum, "GET"), b"").await;
     assert_eq!(response.status(), StatusCode::OK);
     assert_eq!(
-        header_str(&response, header::CONTENT_TYPE),
+        header_str(&response, &header::CONTENT_TYPE),
         "application/octet-stream"
     );
-    assert_eq!(header_str(&response, header::ETAG), expected_etag);
-    assert_eq!(header_str(&response, header::ACCEPT_RANGES), "bytes");
+    assert_eq!(header_str(&response, &header::ETAG), expected_etag);
+    assert_eq!(header_str(&response, &header::ACCEPT_RANGES), "bytes");
     assert_eq!(
-        header_str(&response, header::CONTENT_LENGTH),
+        header_str(&response, &header::CONTENT_LENGTH),
         contents.len().to_string()
     );
     assert_eq!(
-        header_str(&response, header::CACHE_CONTROL),
+        header_str(&response, &header::CACHE_CONTROL),
         format!("max-age={CACHE_CONTROL_MAX_AGE}")
     );
-    let last_modified = header_str(&response, header::LAST_MODIFIED).to_string();
+    let last_modified = header_str(&response, &header::LAST_MODIFIED).to_string();
     assert!(
         last_modified.ends_with(" GMT"),
         "Last-Modified is not an HTTP date: {last_modified}"
@@ -116,11 +119,11 @@ async fn put_get_head_delete_roundtrip_carries_upstream_statuses_and_headers() {
 
     let response = send(&app, "HEAD", &object_path(&checksum, "GET"), b"").await;
     assert_eq!(response.status(), StatusCode::OK);
-    assert_eq!(header_str(&response, header::ETAG), expected_etag);
-    assert_eq!(header_str(&response, header::LAST_MODIFIED), last_modified);
-    assert_eq!(header_str(&response, header::ACCEPT_RANGES), "bytes");
+    assert_eq!(header_str(&response, &header::ETAG), expected_etag);
+    assert_eq!(header_str(&response, &header::LAST_MODIFIED), last_modified);
+    assert_eq!(header_str(&response, &header::ACCEPT_RANGES), "bytes");
     assert_eq!(
-        header_str(&response, header::CONTENT_LENGTH),
+        header_str(&response, &header::CONTENT_LENGTH),
         contents.len().to_string()
     );
     assert!(
@@ -262,13 +265,13 @@ async fn range_requests_return_partial_content_and_correct_lengths() {
             StatusCode::PARTIAL_CONTENT,
             "{range} did not produce 206"
         );
-        assert_eq!(header_str(&response, header::ACCEPT_RANGES), "bytes");
+        assert_eq!(header_str(&response, &header::ACCEPT_RANGES), "bytes");
         assert_eq!(
-            header_str(&response, header::CONTENT_RANGE),
+            header_str(&response, &header::CONTENT_RANGE),
             expected_content_range
         );
         assert_eq!(
-            header_str(&response, header::CONTENT_LENGTH),
+            header_str(&response, &header::CONTENT_LENGTH),
             expected_body.len().to_string()
         );
         assert_eq!(body_bytes(response).await, expected_body.as_bytes());
@@ -299,8 +302,11 @@ async fn invalid_and_unsatisfiable_ranges_return_416() {
             StatusCode::RANGE_NOT_SATISFIABLE,
             "{range} was not rejected"
         );
-        assert_eq!(header_str(&response, header::CONTENT_RANGE), "bytes */10");
-        assert!(body_bytes(response).await.is_empty());
+        assert_eq!(header_str(&response, &header::CONTENT_RANGE), "bytes */10");
+        assert!(
+            body_bytes(response).await.is_empty(),
+            "range rejection has no body"
+        );
     }
 }
 

@@ -33,6 +33,14 @@ enum Outcome {
 }
 
 /// Validate, signal, and wait for a server-side reload.
+#[expect(
+    clippy::print_stderr,
+    reason = "the tenant-map issues are the command's diagnostic output"
+)]
+#[expect(
+    clippy::print_stdout,
+    reason = "the success line is the command's output"
+)]
 pub(crate) fn run(unit: Option<&str>, config: Option<&Path>) -> Result<(), CtlError> {
     let context = Context::load(config)?;
     let store = context.open_existing_metadata_store()?;
@@ -168,8 +176,7 @@ fn await_status(
                             status
                                 .get("message")
                                 .and_then(serde_json::Value::as_str)
-                                .map(str::to_string)
-                                .unwrap_or_else(|| "reload rejected".to_string()),
+                                .map_or_else(|| "reload rejected".to_string(), str::to_string),
                         )
                     };
                 }
@@ -196,6 +203,10 @@ fn read_json(path: &Path) -> Option<serde_json::Value> {
 }
 
 /// Remove the request file only while it still holds `token`.
+#[expect(
+    clippy::print_stderr,
+    reason = "a failed cleanup is a warning the operator must see"
+)]
 fn remove_while_ours(path: &Path, token: &str) {
     let still = std::fs::read_to_string(path).ok();
     if still.as_deref().map(str::trim) != Some(token) {

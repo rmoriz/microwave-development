@@ -21,7 +21,11 @@ const PUSHY_PUBLIC_KEY: &str = "pushy_pub_key";
 const SHARED_GROUP: &str = "shared";
 
 /// Rotate every known credential in one service group.
-pub fn rotate_credentials(context: &Context, service: &str) -> Result<(), CtlError> {
+#[expect(
+    clippy::print_stdout,
+    reason = "the rotation summary is the command's output"
+)]
+pub(crate) fn rotate_credentials(context: &Context, service: &str) -> Result<(), CtlError> {
     // Validate the group before touching the store so a typo cannot partially
     // rewrite credentials.
     let names = group_credentials(service)?;
@@ -40,7 +44,7 @@ pub fn rotate_credentials(context: &Context, service: &str) -> Result<(), CtlErr
 ///
 /// The shared secret/salt pair is intentionally excluded: only
 /// [`rotate_shared_secrets`] changes it, together with the credential version.
-pub fn rotate_all_credentials(context: &Context) -> Result<(), CtlError> {
+pub(crate) fn rotate_all_credentials(context: &Context) -> Result<(), CtlError> {
     let store = context.open_metadata_store()?;
     for &(group, names) in KNOWN_CREDENTIALS {
         rotate_group(&store, group, names)?;
@@ -53,7 +57,11 @@ pub fn rotate_all_credentials(context: &Context) -> Result<(), CtlError> {
 ///
 /// Nothing is restarted: the operator must distribute the updated secrets and
 /// reconfigure the server.
-pub fn rotate_shared_secrets(context: &Context) -> Result<(), CtlError> {
+#[expect(
+    clippy::print_stdout,
+    reason = "the rotation warning is the command's output"
+)]
+pub(crate) fn rotate_shared_secrets(context: &Context) -> Result<(), CtlError> {
     let store = context.open_metadata_store()?;
 
     store_rotated_secret(&store, SHARED_GROUP, "secret", &random_hex())?;
@@ -78,6 +86,10 @@ pub fn rotate_shared_secrets(context: &Context) -> Result<(), CtlError> {
 /// Keypairs are special: rotating either half regenerates and stores both at
 /// once. The `webui` pair goes through [`set_webui_pair`], which restores the
 /// old private half if the public write fails.
+#[expect(
+    clippy::print_stdout,
+    reason = "prints the name of every rotated credential, never a value"
+)]
 fn rotate_group(store: &StoreHandle, group: &str, names: &[&str]) -> Result<(), CtlError> {
     let mut rotated_pushy_pair = false;
     let mut rotated_webui_pair = false;
@@ -179,6 +191,10 @@ fn random_hex() -> String {
 }
 
 /// Store a value and report the credential name, never the value.
+#[expect(
+    clippy::print_stdout,
+    reason = "prints the rotated credential name, never a value"
+)]
 fn store_rotated_secret(
     store: &StoreHandle,
     group: &str,

@@ -6,7 +6,7 @@ use axum::http::HeaderMap;
 use axum::Json;
 use serde_json::{json, Value};
 
-pub async fn status() -> Json<Value> {
+pub(crate) async fn status() -> Json<Value> {
     Json(json!({
         "status": "ok",
         "erchef": { "status": "reachable" },
@@ -14,7 +14,7 @@ pub async fn status() -> Json<Value> {
     }))
 }
 
-pub async fn me(
+pub(crate) async fn me(
     State(state): State<OAuthState>,
     headers: HeaderMap,
 ) -> Result<Json<Value>, OAuthError> {
@@ -22,7 +22,7 @@ pub async fn me(
     Ok(Json(user_json(&state, &user).await))
 }
 
-pub async fn organizations(
+pub(crate) async fn organizations(
     State(state): State<OAuthState>,
     headers: HeaderMap,
 ) -> Result<Json<Value>, OAuthError> {
@@ -40,7 +40,7 @@ pub async fn organizations(
     Ok(Json(Value::Array(organizations)))
 }
 
-pub async fn user(
+pub(crate) async fn user(
     State(state): State<OAuthState>,
     Path(id): Path<String>,
     headers: HeaderMap,

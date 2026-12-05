@@ -26,8 +26,28 @@ pub struct PostgresStore {
     pub(crate) quotas: Arc<RwLock<QuotaPolicy>>,
 }
 
+impl std::fmt::Debug for PostgresStore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let metrics = self
+            .metrics
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_some();
+        f.debug_struct("PostgresStore")
+            .field("pool", &self.pool)
+            .field("compression", &self.compression)
+            .field("metrics_attached", &metrics)
+            .finish_non_exhaustive()
+    }
+}
+
 impl PostgresStore {
     /// Connect to PostgreSQL and apply the unified schema.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Postgres`] when the pool cannot be opened or the
+    /// schema migration fails.
     pub async fn connect(database_url: &str) -> Result<Self, StoreError> {
         Self::connect_with_compression(database_url, Compression::default()).await
     }
@@ -35,8 +55,13 @@ impl PostgresStore {
     /// Connect to PostgreSQL, apply the unified schema, and use an explicit
     /// serialized-object compression mode for new writes.
     ///
-    /// Opens the pool with [`DEFAULT_POOL_SIZE`]; use
+    /// Opens the pool with the default size; use
     /// [`PostgresStore::connect_with_compression_and_pool`] to size it.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Postgres`] when the pool cannot be opened or the
+    /// schema migration fails.
     pub async fn connect_with_compression(
         database_url: &str,
         compression: Compression,
@@ -46,6 +71,14 @@ impl PostgresStore {
 
     /// Connect to PostgreSQL, apply the unified schema, and use an explicit
     /// compression mode and connection-pool size.
+    ///
+    /// `pool_size` is clamped to at least one connection and saturates at
+    /// `u32::MAX`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Postgres`] when the pool cannot be opened or the
+    /// schema migration fails.
     pub async fn connect_with_compression_and_pool(
         database_url: &str,
         compression: Compression,
@@ -72,6 +105,10 @@ impl PostgresStore {
     /// database whose schema is already managed by a server. Unlike
     /// [`PostgresStore::connect`], this performs no DDL, so it works with a
     /// read-only database role.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Postgres`] when the pool cannot be opened.
     pub async fn connect_existing(database_url: &str) -> Result<Self, StoreError> {
         Self::connect_existing_with_compression(database_url, Compression::default()).await
     }
@@ -79,8 +116,12 @@ impl PostgresStore {
     /// Connect without applying the schema and use an explicit compression
     /// mode for any subsequent writes.
     ///
-    /// Opens the pool with [`DEFAULT_POOL_SIZE`]; use
+    /// Opens the pool with the default size; use
     /// [`PostgresStore::connect_existing_with_compression_and_pool`] to size it.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Postgres`] when the pool cannot be opened.
     pub async fn connect_existing_with_compression(
         database_url: &str,
         compression: Compression,
@@ -95,6 +136,13 @@ impl PostgresStore {
 
     /// Connect without applying the schema and use an explicit compression
     /// mode and connection-pool size.
+    ///
+    /// `pool_size` is clamped to at least one connection and saturates at
+    /// `u32::MAX`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Postgres`] when the pool cannot be opened.
     pub async fn connect_existing_with_compression_and_pool(
         database_url: &str,
         compression: Compression,
@@ -134,6 +182,8 @@ impl PostgresStore {
         }
     }
 
+    /// The underlying connection pool, for diagnostics and tests that need a
+    /// raw connection.
     pub fn pool(&self) -> &PgPool {
         &self.pool
     }
@@ -151,7 +201,7 @@ impl PostgresStore {
         let mut slot = self
             .metrics
             .write()
-            .unwrap_or_else(|poisoned| poisoned.into_inner());
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         *slot = Some(metrics);
     }
 
@@ -161,13 +211,22 @@ impl PostgresStore {
         let metrics = self
             .metrics
             .read()
-            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
             .clone();
         StoreTimer::start(metrics, DbSystem::Postgres, operation)
     }
 
     /// Apply the embedded unified schema. Safe to run repeatedly and from
     /// several processes at once thanks to the advisory transaction lock.
+    ///
+    /// A deadlock with a concurrently serving process is retried up to three
+    /// times before the error is returned.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Postgres`] when the migration transaction cannot
+    /// be started, the schema statement fails, or the transaction cannot be
+    /// committed.
     pub async fn migrate(&self) -> Result<(), StoreError> {
         // Re-running the schema against a server that is already serving can
         // deadlock with its DML. The migration is idempotent, so retry.
@@ -201,7 +260,12 @@ impl PostgresStore {
     }
 
     /// List user tables in the current schema. Used by schema tests and
-    /// operational diagnostics.
+    /// operational diagnostics. The names are sorted.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Postgres`] when the catalog query fails or a row
+    /// does not contain a `table_name` string.
     pub async fn table_names(&self) -> Result<Vec<String>, StoreError> {
         let rows = sqlx::query(
             "SELECT table_name
@@ -227,6 +291,10 @@ fn pool_cap(pool_size: usize) -> u32 {
     u32::try_from(pool_size).unwrap_or(u32::MAX).max(1)
 }
 
+#[expect(
+    clippy::needless_pass_by_value,
+    reason = "used as a plain function value at every `map_err(db)` call site, so the owned sqlx error must be accepted by value; taking a reference would force a closure at each caller"
+)]
 pub(crate) fn db(error: sqlx::Error) -> StoreError {
     StoreError::Postgres(error.to_string())
 }
@@ -268,9 +336,8 @@ pub(crate) fn org_from_row(row: &PgRow) -> Result<microwave_store::Org, sqlx::Er
 /// server's wording for a deadlock, a serialization failure, a lock timeout or a
 /// foreign key that a concurrently deleted row just invalidated.
 pub(crate) fn is_transient(error: &StoreError) -> bool {
-    let message = match error {
-        StoreError::Postgres(message) | StoreError::Invalid(message) => message,
-        _ => return false,
+    let (StoreError::Postgres(message) | StoreError::Invalid(message)) = error else {
+        return false;
     };
     [
         "deadlock detected",

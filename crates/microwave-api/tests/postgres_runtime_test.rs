@@ -14,7 +14,9 @@ use microwave_api::AppState;
 use microwave_config::{Config, DatabaseDriver};
 use microwave_crypto::SignVersion;
 use microwave_objectstore::{LocalObjectStore, ObjectStore};
-use microwave_store::{ActorType, IdentityRepository, MetadataStore, OAuthRepository, SqliteStore};
+use microwave_store::{
+    ActorType, Admin, Confidential, IdentityRepository, MetadataStore, OAuthRepository, SqliteStore,
+};
 use microwave_store_postgres::PostgresStore;
 use serde_json::Value;
 use std::sync::Arc;
@@ -32,6 +34,10 @@ fn suffix() -> String {
 }
 
 async fn postgres_store() -> Option<PostgresStore> {
+    #[expect(
+        clippy::print_stderr,
+        reason = "a skipped integration test must tell the operator why it did not run"
+    )]
     let Some(url) = test_url() else {
         eprintln!(
             "SKIP: MICROWAVE_TEST_POSTGRES_URL is not set; start a disposable \
@@ -56,7 +62,14 @@ async fn pg_state(store: PostgresStore) -> (tempfile::TempDir, Router, PostgresS
     let pivotal = match store.find_user("pivotal").await.expect("find superuser") {
         Some(user) => user,
         None => store
-            .create_user("pivotal", "pivotal@example.com", "bcrypt", "h", "s", true)
+            .create_user(
+                "pivotal",
+                "pivotal@example.com",
+                "bcrypt",
+                "h",
+                "s",
+                Admin::Yes,
+            )
             .await
             .expect("create superuser"),
     };
@@ -89,6 +102,10 @@ async fn pg_state(store: PostgresStore) -> (tempfile::TempDir, Router, PostgresS
         "pg-runtime-secret",
         "http://0.0.0.0:8000",
     ));
+    #[expect(
+        clippy::clone_on_ref_ptr,
+        reason = "AppState::new takes an Arc<dyn MetadataStore>; Arc::clone cannot perform the unsizing coercion that this clone performs"
+    )]
     let state =
         AppState::new(store.clone(), Arc::new(config), object_store).expect("build app state");
     let app = microwave_api::router(state.clone());
@@ -103,7 +120,7 @@ async fn json(response: axum::response::Response) -> Value {
     let status = response.status();
     let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
         .await
-        .unwrap();
+        .expect("the response body can be collected");
     let value: Value = serde_json::from_slice(&bytes).unwrap_or(Value::Null);
     assert!(status.is_success(), "request failed with {status}: {value}");
     value
@@ -114,6 +131,10 @@ fn form_body(value: &str) -> Body {
 }
 
 #[tokio::test]
+#[expect(
+    clippy::too_many_lines,
+    reason = "one linear walk through the live-database protocol; every request depends on the rows the previous one wrote, so splitting would only move the sequence into helpers"
+)]
 async fn core_api_works_against_postgresql() {
     let Some(store) = postgres_store().await else {
         return;
@@ -213,7 +234,7 @@ async fn core_api_works_against_postgresql() {
             &format!("runtime-{org}"),
             "http://127.0.0.1/callback",
             "read",
-            true,
+            Confidential::Yes,
         )
         .await
         .unwrap();
@@ -296,7 +317,7 @@ fn app_state_sqlite_escape_hatch_is_optional() {
         "secret",
         "http://0.0.0.0:8000",
     ));
-    let state = AppState::from_sqlite(store.clone(), Arc::new(config), object_store).unwrap();
+    let state = AppState::from_sqlite(store, Arc::new(config), object_store).unwrap();
     assert!(state.sqlite.is_some());
     let _: &dyn MetadataStore = state.store.as_ref();
 }

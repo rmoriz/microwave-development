@@ -13,7 +13,7 @@ use microwave_store::User;
 use serde_json::json;
 use std::collections::{HashMap, HashSet};
 
-pub async fn home(
+pub(crate) async fn home(
     State(state): State<OAuthState>,
     headers: HeaderMap,
 ) -> Result<Response, OAuthError> {
@@ -35,7 +35,7 @@ pub async fn home(
     .into_response())
 }
 
-pub async fn signin(
+pub(crate) async fn signin(
     State(state): State<OAuthState>,
     headers: HeaderMap,
     Query(query): Query<HashMap<String, String>>,
@@ -82,13 +82,13 @@ pub async fn signin(
         let pre_session = uuid::Uuid::new_v4().simple().to_string();
         set_cookie(
             &mut response,
-            &cookie_header(&pre_session, secure_cookies(&state, &headers)),
+            &cookie_header(&pre_session, secure_cookies(&state, &headers).into()),
         )?;
     }
     Ok(response)
 }
 
-pub async fn create_session(
+pub(crate) async fn create_session(
     State(state): State<OAuthState>,
     headers: HeaderMap,
     Query(query): Query<HashMap<String, String>>,
@@ -134,7 +134,7 @@ pub async fn create_session(
     };
 
     let token = state.store.create_id_session(&user.username).await?;
-    let cookie = cookie_header(&token, secure_cookies(&state, &headers));
+    let cookie = cookie_header(&token, secure_cookies(&state, &headers).into());
 
     if wants_json(&headers) {
         let mut response = Json(json!({
@@ -159,7 +159,7 @@ pub async fn create_session(
     Ok(response)
 }
 
-pub async fn signout(
+pub(crate) async fn signout(
     State(state): State<OAuthState>,
     headers: HeaderMap,
 ) -> Result<Response, OAuthError> {
@@ -170,19 +170,19 @@ pub async fn signout(
         let mut response = Json(json!({})).into_response();
         set_cookie(
             &mut response,
-            &delete_cookie_header(secure_cookies(&state, &headers)),
+            &delete_cookie_header(secure_cookies(&state, &headers).into()),
         )?;
         return Ok(response);
     }
     let mut response = redirect("/id/signin");
     set_cookie(
         &mut response,
-        &delete_cookie_header(secure_cookies(&state, &headers)),
+        &delete_cookie_header(secure_cookies(&state, &headers).into()),
     )?;
     Ok(response)
 }
 
-pub async fn auth_failure(headers: HeaderMap) -> Response {
+pub(crate) async fn auth_failure(headers: HeaderMap) -> Response {
     if wants_json(&headers) {
         return (
             StatusCode::UNAUTHORIZED,
@@ -243,7 +243,7 @@ async fn authorized_for(
     Ok(applications)
 }
 
-pub async fn authorized_applications(
+pub(crate) async fn authorized_applications(
     State(state): State<OAuthState>,
     headers: HeaderMap,
 ) -> Result<Response, OAuthError> {
@@ -270,18 +270,7 @@ pub async fn authorized_applications(
 
     let rows = applications
         .iter()
-        .map(|application| {
-            format!(
-                "<tr><td>{name}</td><td>{scopes}</td><td>{created_at}</td>\
-                 <td><form method=\"post\" action=\"/id/oauth/authorized_applications/{id}\">\
-                 <input type=\"hidden\" name=\"_method\" value=\"DELETE\">\
-                 <button type=\"submit\">Revoke</button></form></td></tr>",
-                id = application.id,
-                name = escape_html(&application.name),
-                scopes = escape_html(&application.scopes),
-                created_at = escape_html(&application.created_at)
-            )
-        })
+        .map(authorized_application_row)
         .collect::<String>();
     let table = if rows.is_empty() {
         "<p>You have not authorized any applications.</p>".to_string()
@@ -303,7 +292,22 @@ pub async fn authorized_applications(
     Ok(page("Authorized Applications", &body).into_response())
 }
 
-pub async fn revoke_authorized_application(
+/// One table row of the authorized-application list, with a revoke form and
+/// every value HTML-escaped.
+fn authorized_application_row(application: &AuthorizedApplication) -> String {
+    format!(
+        "<tr><td>{name}</td><td>{scopes}</td><td>{created_at}</td>\
+         <td><form method=\"post\" action=\"/id/oauth/authorized_applications/{id}\">\
+         <input type=\"hidden\" name=\"_method\" value=\"DELETE\">\
+         <button type=\"submit\">Revoke</button></form></td></tr>",
+        id = application.id,
+        name = escape_html(&application.name),
+        scopes = escape_html(&application.scopes),
+        created_at = escape_html(&application.created_at)
+    )
+}
+
+pub(crate) async fn revoke_authorized_application(
     State(state): State<OAuthState>,
     Path(id): Path<i64>,
     headers: HeaderMap,

@@ -1,3 +1,6 @@
+//! Depsolver timeout and concurrency limits are read from configuration and
+//! validated at startup.
+
 mod support;
 
 use axum::http::StatusCode;
@@ -17,7 +20,7 @@ async fn request(app: &axum::Router, method: &str, path: &str, body: &[u8]) -> (
             "pivotal",
         ))
         .await
-        .unwrap();
+        .expect("router accepts the signed request");
     let status = response.status();
     let value = support::response_json(response).await;
     (status, value)
@@ -31,7 +34,11 @@ async fn create_org(app: &axum::Router) {
         br#"{"name":"acme","full_name":"Acme Corp"}"#,
     )
     .await;
-    assert_eq!(status, StatusCode::CREATED);
+    assert_eq!(
+        status,
+        StatusCode::CREATED,
+        "organization should be created"
+    );
 }
 
 async fn solve(app: &axum::Router) -> (StatusCode, Value) {
@@ -51,11 +58,11 @@ fn depsolver_limits_are_configurable_and_validated() {
     assert_eq!(defaults.depsolver.max_concurrent, 4);
 
     let config = Config::from_toml_str(
-        r#"
+        r"
         [depsolver]
         timeout_ms = 12_500
         max_concurrent = 2
-        "#,
+        ",
     )
     .unwrap();
     assert_eq!(config.depsolver.timeout_ms, 12_500);

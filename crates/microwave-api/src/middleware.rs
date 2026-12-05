@@ -1,3 +1,5 @@
+//! Authentication, request observation, compression and header normalization
+//! middleware.
 use crate::error::ApiError;
 use crate::landing;
 use axum::body::{Body, HttpBody};
@@ -19,7 +21,10 @@ use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 use std::time::Instant;
 use uuid::Uuid;
 
+/// Lowest Chef API version this server accepts in `X-Ops-Server-API-Version`.
 pub const MIN_API_VERSION: u8 = 0;
+/// Highest Chef API version this server accepts in
+/// `X-Ops-Server-API-Version`.
 pub const MAX_API_VERSION: u8 = 2;
 /// Minimum Chef client major version accepted by the API front end, matching
 /// `min_version` in `nginx/habitat/config/dispatch.lua`.
@@ -28,6 +33,8 @@ pub const MIN_CHEF_VERSION: u32 = 10;
 /// Upstream `oc_chef_wm`'s `max_request_size` default. Request bodies larger
 /// than this are rejected with `413` before any JSON parsing happens.
 pub const MAX_REQUEST_SIZE: usize = 2_000_000;
+/// Alias of [`MAX_REQUEST_SIZE`] for callers that name the body rather than
+/// the whole request.
 pub const MAX_REQUEST_BODY: usize = MAX_REQUEST_SIZE;
 
 /// Request-scoped identifier propagated to handlers and echoed on the response.
@@ -93,7 +100,7 @@ pub async fn observe_request(
 
     let request_id = request_id(&request);
     if let Ok(value) = HeaderValue::from_str(&request_id) {
-        request.headers_mut().insert("x-request-id", value.clone());
+        request.headers_mut().insert("x-request-id", value);
     }
     request
         .extensions_mut()
@@ -141,8 +148,7 @@ fn request_id(request: &axum::extract::Request) -> String {
         .get("x-request-id")
         .and_then(|value| value.to_str().ok())
         .filter(|value| valid_request_id(value))
-        .map(ToString::to_string)
-        .unwrap_or_else(|| Uuid::new_v4().to_string())
+        .map_or_else(|| Uuid::new_v4().to_string(), ToString::to_string)
 }
 
 /// Visible ASCII without whitespace, bounded to keep logs and response headers
@@ -294,6 +300,8 @@ pub async fn compress_response(
     compress(response, &method, accept_encoding.as_deref()).await
 }
 
+/// Responses smaller than this many bytes are not compressed, matching the
+/// threshold where gzip stops paying for its own header.
 pub const MIN_COMPRESS_SIZE: usize = 32;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -319,12 +327,17 @@ async fn compress(
         // point of streaming and could exhaust memory.
         return response;
     };
-    if length < MIN_COMPRESS_SIZE as u64 {
+    if length < u64::try_from(MIN_COMPRESS_SIZE).expect("a usize fits into a u64") {
         return response;
     }
 
     let (mut parts, body) = response.into_parts();
-    let Ok(bytes) = axum::body::to_bytes(body, length as usize).await else {
+    let Ok(bytes) = axum::body::to_bytes(
+        body,
+        usize::try_from(length).expect("the body length is a usize"),
+    )
+    .await
+    else {
         return ApiError::internal().into_response();
     };
     let Ok(encoded) = tokio::task::spawn_blocking(move || encode_body(&bytes, encoding)).await
@@ -467,6 +480,8 @@ fn encode_body(bytes: &[u8], encoding: ResponseEncoding) -> std::io::Result<Vec<
     }
 }
 
+/// Authenticate the signed Chef request and reject it when the signature, the
+/// actor or the API version does not check out.
 pub async fn authenticate(
     axum::extract::State(state): axum::extract::State<crate::AppState>,
     mut request: axum::extract::Request,
@@ -647,110 +662,84 @@ async fn authenticate_request(
     response
 }
 
-async fn authenticate_path(
-    path: &str,
-    state: crate::AppState,
-    mut request: axum::extract::Request,
+/// How one of the pre-authentication gates wants a request answered.
+enum PreAuth {
+    /// Fall through to signature verification.
+    Continue,
+    /// Run the router without authenticating, e.g. so it can answer `405` or
+    /// `404` for a compatibility surface.
+    Route,
+    /// Answer with this response, which already carries the version header.
+    Answer(Response),
+}
+
+/// Run the router for a request that bypasses authentication, stamping the
+/// negotiated API version on the response.
+async fn run_with_version(
+    request: axum::extract::Request,
     next: axum::middleware::Next,
+    version: &str,
 ) -> Response {
-    let requested_version = match parse_api_version(request.headers()) {
-        Ok(version) => version,
-        Err(value) => return version_error(&value),
-    };
+    with_version_header(next.run(request).await, version, version)
+}
 
-    // A browser sends no client-version header and no signature. Upstream nginx
-    // answers those requests from `location /` with the static `index.html`
-    // instead of handing them to erchef's `401`.
-    if serves_landing_page(path, request.headers()) {
-        let mut response = landing::page();
-        // `location /` serves the file directly, so `HEAD` is not answered by
-        // a handler that strips the body.
-        if request.method() == Method::HEAD {
-            *response.body_mut() = Body::empty();
-        }
-        return response;
+/// Answer while a credential rotation is pending or the server is draining.
+///
+/// Both checks run before authentication so an unauthenticated request cannot
+/// mutate the store, and health probes stay reachable.
+async fn maintenance_gate(path: &str, state: &crate::AppState, version: &str) -> Option<Response> {
+    if is_maintenance_exempt(path) {
+        return None;
     }
-
-    if let Some(version) = client_version(request.headers()) {
-        if !chef_version_supported(version, MIN_CHEF_VERSION) {
-            return with_version_header(
-                chef_version_error(version),
-                &requested_version.to_string(),
-                &requested_version.to_string(),
-            );
-        }
+    // `.exists()` is false on a permission or I/O error, which keeps a broken
+    // data directory from taking down every request.
+    let marker = std::path::Path::new(&state.config.paths.data_dir)
+        .join(microwave_config::CREDENTIAL_ROTATION_MARKER);
+    if marker.exists() {
+        return Some(with_version_header(
+            ApiError::service_unavailable(
+                "Server credentials must be rotated. Run 'microwave-ctl rotate-shared-secrets'.",
+            )
+            .into_response(),
+            version,
+            version,
+        ));
     }
-
-    // nginx answers the landing page and its assets from static `location`
-    // blocks before `location /`, so they never reach erchef: they bypass
-    // maintenance mode and signature authentication alike. The page is exactly
-    // what an operator wants to see during a drain.
-    if is_static_asset_path(path) {
-        let response = next.run(request).await;
-        return with_version_header(
-            response,
-            &requested_version.to_string(),
-            &requested_version.to_string(),
-        );
-    }
-
-    // A rotation sentinel disables the API until the operator rotates the
-    // shared secrets. Like maintenance mode, it runs before authentication so
-    // an unauthenticated request cannot mutate the store, and health stays
-    // reachable. `.exists()` is false on a permission or I/O error, which
-    // keeps a broken data directory from taking down every request.
-    if !is_maintenance_exempt(path) {
-        let marker = std::path::Path::new(&state.config.paths.data_dir)
-            .join(microwave_config::CREDENTIAL_ROTATION_MARKER);
-        if marker.exists() {
-            return with_version_header(
-                ApiError::service_unavailable(
-                    "Server credentials must be rotated. Run 'microwave-ctl rotate-shared-secrets'.",
-                )
-                .into_response(),
-                &requested_version.to_string(),
-                &requested_version.to_string(),
-            );
+    match state.store.maintenance_enabled().await {
+        Ok(true) => Some(with_version_header(
+            ApiError::service_unavailable("Server is in maintenance mode.").into_response(),
+            version,
+            version,
+        )),
+        Ok(false) => None,
+        Err(error) => {
+            tracing::error!(error = %error, "failed to read maintenance state");
+            Some(with_version_header(
+                ApiError::from(error).into_response(),
+                version,
+                version,
+            ))
         }
     }
+}
 
-    // Maintenance mode rejects normal API traffic before authentication runs,
-    // so an unauthenticated request during a drain cannot mutate the store.
-    // Health checks stay reachable.
-    if !is_maintenance_exempt(path) {
-        match state.store.maintenance_enabled().await {
-            Ok(true) => {
-                return with_version_header(
-                    ApiError::service_unavailable("Server is in maintenance mode.").into_response(),
-                    &requested_version.to_string(),
-                    &requested_version.to_string(),
-                );
-            }
-            Ok(false) => {}
-            Err(error) => {
-                tracing::error!(error = %error, "failed to read maintenance state");
-                return with_version_header(
-                    ApiError::from(error).into_response(),
-                    &requested_version.to_string(),
-                    &requested_version.to_string(),
-                );
-            }
-        }
-    }
-
+/// The nginx-owned compatibility surfaces, which decide before the signature is
+/// verified whether a request is answered by the router or by a fixed response.
+async fn compatibility_gate(
+    path: &str,
+    state: &crate::AppState,
+    request: &mut axum::extract::Request,
+    api_version: u8,
+    version: &str,
+) -> PreAuth {
     // Internal compatibility resources authenticate before their handlers run,
     // but webmachine still answers an unsupported method with 405 first. Let
     // those requests through to the router so the `Allow` header is generated
     // there without requiring a valid signature.
-    if let Some(allowed) = internal_allowed_methods(path) {
-        if !allowed.contains(&request.method().as_str()) {
-            let response = next.run(request).await;
-            return with_version_header(
-                response,
-                &requested_version.to_string(),
-                &requested_version.to_string(),
-            );
-        }
+    if internal_allowed_methods(path)
+        .is_some_and(|allowed| !allowed.contains(&request.method().as_str()))
+    {
+        return PreAuth::Route;
     }
 
     // The org-scoped user key resources are read-only. Upstream reports 405
@@ -760,12 +749,7 @@ async fn authenticate_path(
         && request.method() != axum::http::Method::GET
         && request.method() != axum::http::Method::HEAD
     {
-        let response = next.run(request).await;
-        return with_version_header(
-            response,
-            &requested_version.to_string(),
-            &requested_version.to_string(),
-        );
+        return PreAuth::Route;
     }
 
     // The credential endpoints only accept POST. Upstream reports 405 before
@@ -774,12 +758,7 @@ async fn authenticate_path(
     if (path == "/authenticate_user" || path == "/system_recovery")
         && request.method() != axum::http::Method::POST
     {
-        let response = next.run(request).await;
-        return with_version_header(
-            response,
-            &requested_version.to_string(),
-            &requested_version.to_string(),
-        );
+        return PreAuth::Route;
     }
 
     // Optional compatibility surfaces are defined by nginx upstream rather
@@ -794,85 +773,50 @@ async fn authenticate_path(
         // gate so it cannot bypass signature verification.
         let is_read = method == axum::http::Method::GET || method == axum::http::Method::HEAD;
         if !enabled || !is_read {
-            let response = next.run(request).await;
-            return with_version_header(
-                response,
-                &requested_version.to_string(),
-                &requested_version.to_string(),
-            );
+            return PreAuth::Route;
         }
         if !has_signing_headers(request.headers()) {
-            let response = ApiError::bad_request("Invalid request").into_response();
-            return with_version_header(
-                response,
-                &requested_version.to_string(),
-                &requested_version.to_string(),
-            );
+            return PreAuth::Answer(with_version_header(
+                ApiError::bad_request("Invalid request").into_response(),
+                version,
+                version,
+            ));
         }
     }
 
     if is_controls_path(path) {
         // Upstream `oc_chef_wm_controls` halts in `service_available/2`, so it
         // answers 410 before authentication or organization resolution.
-        let response = next.run(request).await;
-        return with_version_header(
-            response,
-            &requested_version.to_string(),
-            &requested_version.to_string(),
-        );
+        return PreAuth::Route;
     }
 
     if is_mcp_path(path) {
-        let response = next.run(request).await;
-        return with_version_header(
-            response,
-            &requested_version.to_string(),
-            &requested_version.to_string(),
-        );
+        return PreAuth::Route;
     }
 
     if is_data_collector_path(path) {
         let enabled = state.config.data_collector.is_enabled();
         // Upstream rejects non-POST before authentication. Do the same while
         // the route is enabled, even when the caller forgot the token.
-        if enabled && request.method() != axum::http::Method::POST {
-            let response = next.run(request).await;
-            return with_version_header(
-                response,
-                &requested_version.to_string(),
-                &requested_version.to_string(),
-            );
+        if !enabled || request.method() != axum::http::Method::POST {
+            return PreAuth::Route;
         }
-        if !enabled {
-            let response = next.run(request).await;
-            return with_version_header(
-                response,
-                &requested_version.to_string(),
-                &requested_version.to_string(),
-            );
-        }
-        if let Some(token) = crate::data_collector::validated_token(&state, request.headers()).await
+        if let Some(token) = crate::data_collector::validated_token(state, request.headers()).await
         {
             request
                 .extensions_mut()
                 .insert(crate::data_collector::CollectorToken(token));
-            let response = next.run(request).await;
-            return with_version_header(
-                response,
-                &requested_version.to_string(),
-                &requested_version.to_string(),
-            );
+            return PreAuth::Route;
         }
         // A token-only request with a bad token is unauthenticated, not a
         // malformed signed request. Signed requests continue to signature
         // verification so a bad token never blocks a valid signature.
         if !has_signing_headers(request.headers()) {
-            let response = ApiError::unauthorized().into_response();
-            return with_version_header(
-                response,
-                &requested_version.to_string(),
-                &requested_version.to_string(),
-            );
+            return PreAuth::Answer(with_version_header(
+                ApiError::unauthorized().into_response(),
+                version,
+                version,
+            ));
         }
     }
 
@@ -884,28 +828,17 @@ async fn authenticate_path(
         // every method and auth state.
         let is_read = method == axum::http::Method::GET || method == axum::http::Method::HEAD;
         if !enabled || !is_read {
-            let response = next.run(request).await;
-            return with_version_header(
-                response,
-                &requested_version.to_string(),
-                &requested_version.to_string(),
-            );
+            return PreAuth::Route;
         }
     }
 
     if is_principal_path(path) {
         // The principal resource is unauthenticated upstream but still needs
         // the negotiated API version to choose the v0 vs v1+ response shape.
-        let mut request = request;
         request
             .extensions_mut()
-            .insert(crate::state::ApiVersion(requested_version));
-        let response = next.run(request).await;
-        return with_version_header(
-            response,
-            &requested_version.to_string(),
-            &requested_version.to_string(),
-        );
+            .insert(crate::state::ApiVersion(api_version));
+        return PreAuth::Route;
     }
 
     // Paths with their own upstream nginx `location` never reach `location /`,
@@ -914,12 +847,59 @@ async fn authenticate_path(
     // recipe, data collector, compliance proxy) fall through to the signed path
     // below.
     if is_unauthenticated_path(path) {
-        let response = next.run(request).await;
-        return with_version_header(
-            response,
-            &requested_version.to_string(),
-            &requested_version.to_string(),
-        );
+        return PreAuth::Route;
+    }
+
+    PreAuth::Continue
+}
+
+async fn authenticate_path(
+    path: &str,
+    state: crate::AppState,
+    mut request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> Response {
+    let requested_version = match parse_api_version(request.headers()) {
+        Ok(version) => version,
+        Err(value) => return version_error(&value),
+    };
+    let version = requested_version.to_string();
+
+    // A browser sends no client-version header and no signature. Upstream nginx
+    // answers those requests from `location /` with the static `index.html`
+    // instead of handing them to erchef's `401`.
+    if serves_landing_page(path, request.headers()) {
+        let mut response = landing::page();
+        // `location /` serves the file directly, so `HEAD` is not answered by
+        // a handler that strips the body.
+        if request.method() == Method::HEAD {
+            *response.body_mut() = Body::empty();
+        }
+        return response;
+    }
+
+    if let Some(client) = client_version(request.headers()) {
+        if !chef_version_supported(client, MIN_CHEF_VERSION) {
+            return with_version_header(chef_version_error(client), &version, &version);
+        }
+    }
+
+    // nginx answers the landing page and its assets from static `location`
+    // blocks before `location /`, so they never reach erchef: they bypass
+    // maintenance mode and signature authentication alike. The page is exactly
+    // what an operator wants to see during a drain.
+    if is_static_asset_path(path) {
+        return run_with_version(request, next, &version).await;
+    }
+
+    if let Some(response) = maintenance_gate(path, &state, &version).await {
+        return response;
+    }
+
+    match compatibility_gate(path, &state, &mut request, requested_version, &version).await {
+        PreAuth::Continue => {}
+        PreAuth::Route => return run_with_version(request, next, &version).await,
+        PreAuth::Answer(response) => return response,
     }
 
     // Upstream `dispatch.lua` stops with `401` as soon as a client version
@@ -927,34 +907,21 @@ async fn authenticate_path(
     if client_version(request.headers()).is_some()
         && !request.headers().contains_key("x-ops-userid")
     {
-        return with_version_header(
-            ApiError::unauthorized().into_response(),
-            &requested_version.to_string(),
-            &requested_version.to_string(),
-        );
+        return with_version_header(ApiError::unauthorized().into_response(), &version, &version);
     }
 
     match authenticate_signed(state, request, requested_version, next).await {
-        Ok(response) => with_version_header(
-            response,
-            &requested_version.to_string(),
-            &requested_version.to_string(),
-        ),
-        Err(error) => with_version_header(
-            error.into_response(),
-            &requested_version.to_string(),
-            &requested_version.to_string(),
-        ),
+        Ok(response) => with_version_header(response, &version, &version),
+        Err(error) => with_version_header(error.into_response(), &version, &version),
     }
 }
 
-async fn authenticate_signed(
-    state: crate::AppState,
-    request: axum::extract::Request,
-    api_version: u8,
-    next: axum::middleware::Next,
-) -> Result<Response, ApiError> {
-    let (parts, body) = request.into_parts();
+/// Read the request body and apply the payload limits before any signature
+/// work.
+async fn signed_body(
+    parts: &axum::http::request::Parts,
+    body: Body,
+) -> Result<axum::body::Bytes, ApiError> {
     let body_bytes = axum::body::to_bytes(body, MAX_REQUEST_SIZE)
         .await
         .map_err(|_| ApiError::payload_too_large("JSON must be no more than 2000000 bytes."))?;
@@ -963,12 +930,18 @@ async fn authenticate_signed(
             "JSON must be no more than {MAX_REQUEST_BODY} bytes."
         )));
     }
-
     if parts.method == axum::http::Method::POST {
         crate::users::validate_credentials_request(parts.uri.path(), &body_bytes)?;
     }
+    Ok(body_bytes)
+}
 
-    let headers = &parts.headers;
+/// Parse the signing headers and reject a request signed outside the configured
+/// clock-skew window.
+fn signed_auth_headers(
+    headers: &HeaderMap,
+    max_skew: u64,
+) -> Result<microwave_crypto::AuthHeaders, ApiError> {
     let sign = required_header(headers, "x-ops-sign")?;
     let user_id = required_header(headers, "x-ops-userid")?;
     let timestamp = required_header(headers, "x-ops-timestamp")?;
@@ -987,24 +960,173 @@ async fn authenticate_signed(
         .signed_duration_since(signed_at.with_timezone(&chrono::Utc))
         .num_seconds()
         .unsigned_abs();
-    if skew > state.config.auth.skew_seconds {
+    if skew > max_skew {
         return Err(authentication_failure(&user_id));
     }
 
-    let auth_headers = microwave_crypto::AuthHeaders {
+    Ok(microwave_crypto::AuthHeaders {
         version,
-        user_id: user_id.clone(),
-        timestamp: timestamp.clone(),
+        user_id,
+        timestamp,
         content_hash,
         signature,
+    })
+}
+
+/// The organization named by the request path, if the path is org-scoped.
+async fn resolve_signed_org(
+    state: &crate::AppState,
+    path: &str,
+) -> Result<Option<microwave_store::Org>, ApiError> {
+    match organization_name_from_path(path) {
+        Some(name) => Ok(Some(
+            state
+                .store
+                .find_org(&name)
+                .await
+                .map_err(ApiError::from)?
+                .ok_or_else(|| ApiError::not_found(format!("organization {name} not found")))?,
+        )),
+        None => Ok(None),
+    }
+}
+
+/// Verify the signature against every usable key of the candidate principals.
+async fn authenticated_principal(
+    state: &crate::AppState,
+    org: Option<&microwave_store::Org>,
+    principals: Vec<microwave_store::Principal>,
+    headers: &HeaderMap,
+    auth_headers: &microwave_crypto::AuthHeaders,
+    canonical: &microwave_crypto::CanonicalRequest<'_>,
+) -> Result<Option<(microwave_store::Principal, String)>, ApiError> {
+    let mut authenticated = None;
+    'principals: for principal in principals {
+        let keys = state
+            .store
+            .find_principal_keys(&principal)
+            .await
+            .map_err(ApiError::from)?;
+        for key in keys {
+            // Expired keys still appear in the keys API but may not be used to
+            // sign requests.
+            if key.expired {
+                continue;
+            }
+            if microwave_crypto::verify_request(&key.public_key, auth_headers, canonical).is_ok() {
+                authenticated = Some((principal, key.key_name));
+                break 'principals;
+            }
+        }
+    }
+
+    // Web requests may be signed with the dedicated WebUI key while naming the
+    // user to impersonate. When `auth.webui_key` is enabled only that key is
+    // accepted; otherwise the platform superuser key keeps working.
+    if authenticated.is_none()
+        && headers
+            .get("x-ops-request-source")
+            .and_then(|value| value.to_str().ok())
+            == Some("web")
+    {
+        let user_id = auth_headers.user_id.as_str();
+        if state.config.auth.webui_key {
+            let Some(webui_key) = state.webui_key.as_deref() else {
+                tracing::error!(
+                    "auth.webui_key is enabled but no WebUI public key is loaded; refusing web impersonation"
+                );
+                return Err(authentication_failure(user_id));
+            };
+            return impersonated_principal_with_key(
+                state,
+                org,
+                user_id,
+                auth_headers,
+                canonical,
+                webui_key,
+                "webui",
+            )
+            .await;
+        }
+        return impersonated_principal(state, org, user_id, auth_headers, canonical).await;
+    }
+
+    Ok(authenticated)
+}
+
+/// Reject a user principal that is not a member of the request's organization.
+async fn require_org_membership(
+    state: &crate::AppState,
+    org: Option<&microwave_store::Org>,
+    principal: &microwave_store::Principal,
+    user_id: &str,
+) -> Result<(), ApiError> {
+    let Some(org) = org else {
+        return Ok(());
     };
+    if principal.actor_type == ActorType::User
+        && principal.name != state.config.auth.superuser_name
+        && !state
+            .store
+            .is_user_in_org(&org.id, &principal.actor_id)
+            .await
+            .map_err(ApiError::from)?
+    {
+        return Err(ApiError::forbidden_with(format!(
+            "'{user_id}' not associated with organization '{}'",
+            org.name
+        )));
+    }
+    Ok(())
+}
+
+/// Capture the mutation notification for a request, resolving the invited
+/// username when the path names an invitation.
+async fn capture_action(
+    state: &crate::AppState,
+    parts: &axum::http::request::Parts,
+    path: &str,
+    body_bytes: &axum::body::Bytes,
+    principal: &microwave_store::Principal,
+    org: Option<&microwave_store::Org>,
+) -> Option<crate::actions::RequestMeta> {
+    if !state.actions.is_enabled() || !crate::actions::is_candidate(parts.method.as_str(), path) {
+        return None;
+    }
+    let mut meta = crate::actions::RequestMeta::capture(
+        &parts.method,
+        path,
+        &parts.headers,
+        body_bytes,
+        principal,
+        org,
+    )?;
+    if let Some(username) =
+        crate::actions::resolve_invitation_username(state.store.as_ref(), path).await
+    {
+        meta.set_resolved_username(username);
+    }
+    Some(meta)
+}
+
+async fn authenticate_signed(
+    state: crate::AppState,
+    request: axum::extract::Request,
+    api_version: u8,
+    next: axum::middleware::Next,
+) -> Result<Response, ApiError> {
+    let (parts, body) = request.into_parts();
+    let body_bytes = signed_body(&parts, body).await?;
+
+    let headers = &parts.headers;
+    let auth_headers = signed_auth_headers(headers, state.config.auth.skew_seconds)?;
+    let user_id = auth_headers.user_id.clone();
 
     let path = parts.uri.path().to_string();
     let signed_path = parts
         .extensions
         .get::<OriginalRequestPath>()
-        .map(|original| original.0.clone())
-        .unwrap_or_else(|| path.clone());
+        .map_or_else(|| path.clone(), |original| original.0.clone());
     let method = parts.method.as_str().to_string();
     // `chef_wm_validate` signs the path below `/validate/`, not the validation
     // URL itself. The body is still the body that was actually sent:
@@ -1014,17 +1136,7 @@ async fn authenticate_signed(
     // slash), but the canonical request always uses the URI the client signed.
     let validated_path = validate_signed_path(&signed_path);
     let canonical_path = validated_path.as_deref().unwrap_or(signed_path.as_str());
-    let org = match organization_name_from_path(&path) {
-        Some(name) => Some(
-            state
-                .store
-                .find_org(&name)
-                .await
-                .map_err(ApiError::from)?
-                .ok_or_else(|| ApiError::not_found(format!("organization {name} not found")))?,
-        ),
-        None => None,
-    };
+    let org = resolve_signed_org(&state, &path).await?;
 
     let principals = state
         .store
@@ -1041,103 +1153,24 @@ async fn authenticate_signed(
         path: canonical_path,
         body: &body_bytes,
         user_id: &user_id,
-        timestamp: &timestamp,
+        timestamp: &auth_headers.timestamp,
         api_version: Some(&api_version_string),
-        version,
+        version: auth_headers.version,
     };
 
-    let mut authenticated = None;
-    'principals: for principal in principals {
-        let keys = state
-            .store
-            .find_principal_keys(&principal)
-            .await
-            .map_err(ApiError::from)?;
-        for key in keys {
-            // Expired keys still appear in the keys API but may not be used to
-            // sign requests.
-            if key.expired {
-                continue;
-            }
-            if microwave_crypto::verify_request(&key.public_key, &auth_headers, &canonical).is_ok()
-            {
-                authenticated = Some((principal, key.key_name));
-                break 'principals;
-            }
-        }
-    }
-
-    // Web requests may be signed with the dedicated WebUI key while naming the
-    // user to impersonate. When `auth.webui_key` is enabled only that key is
-    // accepted; otherwise the platform superuser key keeps working.
-    if authenticated.is_none()
-        && headers
-            .get("x-ops-request-source")
-            .and_then(|value| value.to_str().ok())
-            == Some("web")
-    {
-        if state.config.auth.webui_key {
-            let Some(webui_key) = state.webui_key.as_deref() else {
-                tracing::error!(
-                    "auth.webui_key is enabled but no WebUI public key is loaded; refusing web impersonation"
-                );
-                return Err(authentication_failure(&user_id));
-            };
-            authenticated = impersonated_principal_with_key(
-                &state,
-                org.as_ref(),
-                &user_id,
-                &auth_headers,
-                &canonical,
-                webui_key,
-                "webui",
-            )
-            .await?;
-        } else {
-            authenticated =
-                impersonated_principal(&state, org.as_ref(), &user_id, &auth_headers, &canonical)
-                    .await?;
-        }
-    }
-
-    let (principal, key_name) = authenticated.ok_or_else(|| authentication_failure(&user_id))?;
-    if let Some(org) = &org {
-        if principal.actor_type == ActorType::User
-            && !(principal.actor_type == ActorType::User
-                && principal.name == state.config.auth.superuser_name)
-            && !state
-                .store
-                .is_user_in_org(&org.id, &principal.actor_id)
-                .await
-                .map_err(ApiError::from)?
-        {
-            return Err(ApiError::forbidden_with(format!(
-                "'{user_id}' not associated with organization '{}'",
-                org.name
-            )));
-        }
-    }
-    let mut action_meta = if state.actions.is_enabled()
-        && crate::actions::is_candidate(parts.method.as_str(), &path)
-    {
-        crate::actions::RequestMeta::capture(
-            &parts.method,
-            &path,
-            &parts.headers,
-            body_bytes.clone(),
-            &principal,
-            org.as_ref(),
-        )
-    } else {
-        None
-    };
-    if let Some(meta) = action_meta.as_mut() {
-        if let Some(username) =
-            crate::actions::resolve_invitation_username(state.store.as_ref(), &path).await
-        {
-            meta.set_resolved_username(username);
-        }
-    }
+    let (principal, key_name) = authenticated_principal(
+        &state,
+        org.as_ref(),
+        principals,
+        headers,
+        &auth_headers,
+        &canonical,
+    )
+    .await?
+    .ok_or_else(|| authentication_failure(&user_id))?;
+    require_org_membership(&state, org.as_ref(), &principal, &user_id).await?;
+    let action_meta =
+        capture_action(&state, &parts, &path, &body_bytes, &principal, org.as_ref()).await;
     let mut request = axum::extract::Request::from_parts(parts, axum::body::Body::from(body_bytes));
     let log = crate::limits::layer::RejectionLog::of(&request);
     let (_org_permit, _principal_permit) =
@@ -1247,8 +1280,8 @@ fn parse_api_version(headers: &HeaderMap) -> Result<u8, String> {
         Some(value) => {
             let value = value.to_str().map_err(|_| "invalid".to_string())?;
             let version: i16 = value.trim().parse().map_err(|_| value.trim().to_string())?;
-            if (MIN_API_VERSION as i16..=MAX_API_VERSION as i16).contains(&version) {
-                Ok(version as u8)
+            if (i16::from(MIN_API_VERSION)..=i16::from(MAX_API_VERSION)).contains(&version) {
+                Ok(u8::try_from(version).expect("the version passed the MIN..=MAX check"))
             } else {
                 Err(value.trim().to_string())
             }
@@ -1400,7 +1433,7 @@ fn is_role_environment_path(path: &str) -> bool {
     if parts.next() != Some("organizations") {
         return false;
     }
-    if !parts.next().is_some_and(|part| !part.is_empty()) {
+    if parts.next().is_none_or(str::is_empty) {
         return false;
     }
     let (Some(third), Some(fourth), Some(fifth)) = (parts.next(), parts.next(), parts.next())
@@ -1601,8 +1634,7 @@ fn with_version_header(
     response_version: &str,
 ) -> Response {
     let header = format!(
-        r#"{{"min_version":"{}","max_version":"{}","request_version":"{}","response_version":"{}"}}"#,
-        MIN_API_VERSION, MAX_API_VERSION, requested, response_version
+        r#"{{"min_version":"{MIN_API_VERSION}","max_version":"{MAX_API_VERSION}","request_version":"{requested}","response_version":"{response_version}"}}"#
     );
     if let Ok(value) = HeaderValue::from_str(&header) {
         response

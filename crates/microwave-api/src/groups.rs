@@ -1,3 +1,4 @@
+//! Organization groups and their membership.
 use crate::chef_json::ChefJson;
 use crate::helpers::{base_url, location_headers, organization, require_permission};
 use crate::{ApiError, AppState, AuthContext};
@@ -8,6 +9,7 @@ use axum::{Extension, Json, Router};
 use microwave_store::{Group, GroupMembers, Org, Permission};
 use serde_json::{json, Map, Value};
 
+/// Build the router for the organization group endpoints.
 pub fn routes() -> Router<AppState> {
     Router::new()
         .route(
@@ -128,9 +130,12 @@ async fn update_group(
 
     let renamed = new_name.as_deref().is_some_and(|name| name != group_name);
     let group = if renamed {
+        let new_name = new_name
+            .as_deref()
+            .expect("a renamed group carries the new name");
         state
             .store
-            .rename_group(&org.id, &group_name, new_name.as_deref().unwrap())
+            .rename_group(&org.id, &group_name, new_name)
             .await
             .map_err(ApiError::from)?
     } else {

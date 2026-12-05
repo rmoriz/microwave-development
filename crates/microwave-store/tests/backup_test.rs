@@ -1,3 +1,6 @@
+//! Backing up a live SQLite database to a verified copy.
+
+use microwave_store::Admin;
 use microwave_store::SqliteStore;
 
 #[test]
@@ -11,7 +14,7 @@ fn backs_up_a_live_database_to_a_verified_copy() {
             "bcrypt",
             "hash",
             "salt",
-            false,
+            Admin::No,
         )
         .unwrap();
 

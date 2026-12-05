@@ -1,3 +1,6 @@
+//! `/principals` response shapes, not-found bodies, and readability without a
+//! valid signature or organization membership.
+
 mod support;
 
 use axum::http::StatusCode;
@@ -16,8 +19,12 @@ async fn create_org(app: &axum::Router) {
             "pivotal",
         ))
         .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::CREATED);
+        .expect("the router handles the organization create request");
+    assert_eq!(
+        response.status(),
+        StatusCode::CREATED,
+        "creating the acme fixture organization must succeed"
+    );
 }
 
 async fn request(

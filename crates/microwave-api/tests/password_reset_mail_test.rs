@@ -1,3 +1,6 @@
+//! Password reset mail delivery: the enabled switch, recipients without an
+//! address, and mailer failures.
+
 mod support;
 
 use axum::body::Body;
@@ -6,19 +9,39 @@ use microwave_api::AppState;
 use microwave_config::Config;
 use microwave_crypto::hash_password;
 use microwave_objectstore::{LocalObjectStore, ObjectStore};
+use microwave_store::Admin;
 use microwave_store::SqliteStore;
 use std::sync::Arc;
 use support::RecordingMailer;
 use tower::ServiceExt;
 
+/// How the recording mailer behaves during a test.
+#[derive(Clone, Copy)]
+enum MailerMode {
+    /// Mail delivery is enabled and succeeds.
+    Delivers,
+    /// Mail delivery is enabled and fails with an error.
+    Fails,
+    /// Mail delivery is disabled.
+    Disabled,
+}
+
+/// Whether the reset token is echoed back in the response body.
+#[derive(Clone, Copy)]
+enum TokenDisclosure {
+    /// The token stays in the mail only.
+    Hidden,
+    /// The token is also returned in the response.
+    InResponse,
+}
+
 fn build_test_state(
-    mailer_enabled: bool,
-    mailer_fail: bool,
-    token_in_response: bool,
+    mailer_mode: MailerMode,
+    disclosure: TokenDisclosure,
     public_url: Option<&str>,
 ) -> (AppState, Arc<RecordingMailer>) {
-    let store = Arc::new(SqliteStore::open_in_memory().unwrap());
-    let hash = hash_password("secret-password").unwrap();
+    let store = Arc::new(SqliteStore::open_in_memory().expect("the in-memory sqlite store opens"));
+    let hash = hash_password("secret-password").expect("the fixture password hashes");
     let _alice = store
         .create_user(
             "alice",
@@ -26,13 +49,14 @@ fn build_test_state(
             &hash.hash_type,
             &hash.hash,
             &hash.salt,
-            false,
+            Admin::No,
         )
-        .unwrap();
+        .expect("the alice fixture user is created");
 
     let mut config = Config::default();
     support::disable_keygen(&mut config);
-    config.auth.password_reset_token_in_response = token_in_response;
+    config.auth.password_reset_token_in_response =
+        matches!(disclosure, TokenDisclosure::InResponse);
     if let Some(url) = public_url {
         config.server.public_url = Some(url.to_string());
     }
@@ -48,12 +72,15 @@ fn build_test_state(
 
     let mailer = Arc::new(RecordingMailer {
         messages: Arc::new(std::sync::Mutex::new(Vec::new())),
-        enabled: mailer_enabled,
-        fail: mailer_fail,
+        enabled: !matches!(mailer_mode, MailerMode::Disabled),
+        fail: matches!(mailer_mode, MailerMode::Fails),
     });
-
+    #[expect(
+        clippy::clone_on_ref_ptr,
+        reason = "with_mailer takes an Arc<dyn Mailer>; Arc::clone cannot perform the unsizing coercion that this clone performs"
+    )]
     let state = AppState::from_sqlite(store, Arc::new(config), object_store)
-        .unwrap()
+        .expect("the test state builds from the sqlite store")
         .with_mailer(mailer.clone());
 
     (state, mailer)
@@ -68,15 +95,19 @@ async fn post_password_reset(app: &axum::Router, username: &str) -> axum::respon
                 .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
                 .header(header::ACCEPT, "application/json")
                 .body(Body::from(format!("username={username}")))
-                .unwrap(),
+                .expect("the request builder accepts the form body"),
         )
         .await
-        .unwrap()
+        .expect("the router handles the password reset request")
 }
 
 #[tokio::test]
 async fn sends_mail_when_enabled_and_flag_is_false() {
-    let (state, mailer) = build_test_state(true, false, false, Some("https://chef.example.com"));
+    let (state, mailer) = build_test_state(
+        MailerMode::Delivers,
+        TokenDisclosure::Hidden,
+        Some("https://chef.example.com"),
+    );
     let app = support::app(state);
 
     let response = post_password_reset(&app, "alice").await;
@@ -102,7 +133,11 @@ async fn sends_mail_when_enabled_and_flag_is_false() {
 
 #[tokio::test]
 async fn sends_mail_and_includes_url_when_flag_is_true() {
-    let (state, mailer) = build_test_state(true, false, true, Some("https://chef.example.com"));
+    let (state, mailer) = build_test_state(
+        MailerMode::Delivers,
+        TokenDisclosure::InResponse,
+        Some("https://chef.example.com"),
+    );
     let app = support::app(state);
 
     let response = post_password_reset(&app, "alice").await;
@@ -123,7 +158,11 @@ async fn sends_mail_and_includes_url_when_flag_is_true() {
 
 #[tokio::test]
 async fn unknown_user_does_not_send_mail() {
-    let (state, mailer) = build_test_state(true, false, false, Some("https://chef.example.com"));
+    let (state, mailer) = build_test_state(
+        MailerMode::Delivers,
+        TokenDisclosure::Hidden,
+        Some("https://chef.example.com"),
+    );
     let app = support::app(state);
 
     let response = post_password_reset(&app, "unknown").await;
@@ -147,7 +186,7 @@ async fn user_without_email_does_not_send_mail() {
             &hash.hash_type,
             &hash.hash,
             &hash.salt,
-            false,
+            Admin::No,
         )
         .unwrap();
 
@@ -170,6 +209,10 @@ async fn user_without_email_does_not_send_mail() {
         fail: false,
     });
 
+    #[expect(
+        clippy::clone_on_ref_ptr,
+        reason = "with_mailer takes an Arc<dyn Mailer>; Arc::clone cannot perform the unsizing coercion that this clone performs"
+    )]
     let state = AppState::from_sqlite(store, Arc::new(config), object_store)
         .unwrap()
         .with_mailer(mailer.clone());
@@ -188,7 +231,11 @@ async fn user_without_email_does_not_send_mail() {
 
 #[tokio::test]
 async fn mailer_error_does_not_change_response() {
-    let (state, _mailer) = build_test_state(true, true, false, Some("https://chef.example.com"));
+    let (state, _mailer) = build_test_state(
+        MailerMode::Fails,
+        TokenDisclosure::Hidden,
+        Some("https://chef.example.com"),
+    );
     let app = support::app(state);
 
     let response = post_password_reset(&app, "alice").await;
@@ -204,7 +251,11 @@ async fn mailer_error_does_not_change_response() {
 
 #[tokio::test]
 async fn mail_disabled_does_not_send_but_flag_still_works() {
-    let (state, mailer) = build_test_state(false, false, true, Some("https://chef.example.com"));
+    let (state, mailer) = build_test_state(
+        MailerMode::Disabled,
+        TokenDisclosure::InResponse,
+        Some("https://chef.example.com"),
+    );
     let app = support::app(state);
 
     let response = post_password_reset(&app, "alice").await;
@@ -231,7 +282,7 @@ async fn expired_token_is_rejected() {
             &hash.hash_type,
             &hash.hash,
             &hash.salt,
-            false,
+            Admin::No,
         )
         .unwrap();
 

@@ -42,18 +42,32 @@ use std::path::Path;
 /// struct is stable because the Compose wrapper writes into it.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Fingerprint {
+    /// `model name`/`Processor`/`Hardware` of `/proc/cpuinfo`.
     pub cpu_model: Option<String>,
+    /// `processor` entries of `/proc/cpuinfo`, i.e. the host's cores under
+    /// Docker, not the cgroup share.
     pub cores: Option<u32>,
+    /// `MemTotal` of `/proc/meminfo`, in bytes.
     pub memory_total_bytes: Option<u64>,
+    /// Kernel release and machine of `uname(2)`.
     pub kernel: Option<String>,
+    /// Device of the `--out` directory as `df` names it.
     pub out_filesystem: Option<String>,
+    /// Bytes free for unprivileged users on the `--out` filesystem.
     pub out_free_bytes: Option<u64>,
+    /// Raw `cpu.max` of the cgroup the driver runs in.
     pub cgroup_cpu_max: Option<String>,
+    /// Raw `memory.max` of the cgroup the driver runs in.
     pub cgroup_memory_max: Option<String>,
+    /// `SELECT version()` of the `--postgres-url` server.
     pub postgres_version: Option<String>,
+    /// `SHOW max_connections` of that server.
     pub postgres_max_connections: Option<u32>,
+    /// `SHOW shared_buffers` of that server.
     pub postgres_shared_buffers: Option<String>,
+    /// Server commit the `--commit` flag or the wrapper named.
     pub server_commit: Option<String>,
+    /// Last `db_pool.max` the `/_stats` poller saw.
     pub pool_size: Option<u32>,
     /// Facts only the wrapper has: image digests, Compose limits, host facts.
     #[serde(default, flatten)]
@@ -97,6 +111,12 @@ impl Fingerprint {
 
     /// Fill the PostgreSQL facts from `url`; the pool is opened read-only, so
     /// an existing schema is enough.
+    ///
+    /// # Errors
+    ///
+    /// The stringified connect error when the database is unreachable or the
+    /// schema is missing, and the stringified query error when one of
+    /// `version()`, `max_connections` or `shared_buffers` cannot be read.
     pub async fn measure_postgres(&mut self, url: &str) -> Result<(), String> {
         use microwave_store::Compression;
         let store =
@@ -154,6 +174,11 @@ pub fn collect_from(proc_root: &Path, cgroup_root: &Path, out: &Path) -> Fingerp
 }
 
 /// Read the wrapper JSON at `path`.
+///
+/// # Errors
+///
+/// The io error of reading the file, or the JSON parse error, both prefixed
+/// with the path so a broken wrapper file names itself.
 pub fn read(path: &Path) -> Result<Fingerprint, String> {
     let bytes = fs::read(path).map_err(|error| format!("{}: {error}", path.display()))?;
     serde_json::from_slice(&bytes).map_err(|error| format!("{}: {error}", path.display()))
@@ -212,7 +237,7 @@ fn kernel() -> Option<String> {
         unsafe { std::mem::zeroed() }
     };
     // SAFETY: `uts` is writable and `uname` only fills it.
-    if unsafe { libc::uname(&mut uts) } != 0 {
+    if unsafe { libc::uname(&raw mut uts) } != 0 {
         return None;
     }
     let release = c_string(&uts.release)?;
@@ -225,7 +250,17 @@ fn c_string(buffer: &[libc::c_char]) -> Option<String> {
     let bytes: Vec<u8> = buffer
         .iter()
         .take_while(|byte| **byte != 0)
-        .map(|byte| *byte as u8)
+        .map(|byte| {
+            #[expect(
+                clippy::as_conversions,
+                clippy::cast_sign_loss,
+                reason = "a `c_char` is one byte of a C string; the cast reinterprets \
+                          the byte instead of changing its value, and a `c_char` is \
+                          signed on some targets and unsigned on others"
+            )]
+            let byte = *byte as u8;
+            byte
+        })
         .collect();
     String::from_utf8(bytes).ok()
 }
@@ -239,8 +274,13 @@ fn out_space(out: &Path) -> (Option<String>, Option<u64>) {
     };
     if let Some(path) = path {
         // SAFETY: `path` is a valid C string and `stats` is writable.
-        if unsafe { libc::statvfs(path.as_ptr(), &mut stats) } == 0 {
-            let free = (stats.f_bavail as u64).saturating_mul(stats.f_frsize as u64);
+        if unsafe { libc::statvfs(path.as_ptr(), &raw mut stats) } == 0 {
+            #[expect(
+                clippy::useless_conversion,
+                reason = "`c_ulong` is `u64` on 64-bit targets but `u32` on 32-bit ones, \
+                          where these conversions are what widens the byte count"
+            )]
+            let free = u64::from(stats.f_bavail).saturating_mul(u64::from(stats.f_frsize));
             return (device(out), Some(free));
         }
     }

@@ -5,12 +5,19 @@ use rusqlite::{params, Connection, OptionalExtension, Row, Transaction};
 /// An outstanding request for a user to join an organization.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Invitation {
+    /// Invitation identifier, also the handle used to accept or reject it.
     pub id: String,
+    /// Organization the user is invited to.
     pub org_id: String,
+    /// That organization's name, joined in for rendering.
     pub org_name: String,
+    /// The invited user.
     pub user_id: String,
+    /// The invited user's name, joined in for rendering.
     pub username: String,
+    /// RFC 3339 creation timestamp.
     pub created_at: String,
+    /// RFC 3339 timestamp of the last change to the row.
     pub updated_at: String,
 }
 
@@ -23,6 +30,10 @@ const INVITATION_JOINS: &str = "FROM org_user_invites i
 
 impl SqliteStore {
     /// Users associated with an organization, ordered by username.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Sqlite`] when the query or a row conversion fails.
     pub fn list_org_users(&self, org_id: &str) -> Result<Vec<User>, StoreError> {
         let connection = self.connection();
         let mut statement = connection.prepare(
@@ -43,6 +54,12 @@ impl SqliteStore {
         Ok(users)
     }
 
+    /// Report whether the user has been associated with the organization, which
+    /// is what a signed request's organization scope is checked against.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Sqlite`] when the query fails.
     pub fn is_user_in_org(&self, org_id: &str, user_id: &str) -> Result<bool, StoreError> {
         let connection = self.connection();
         let exists: i64 = connection.query_row(
@@ -57,6 +74,14 @@ impl SqliteStore {
 
     /// Associate a user with an organization and add them to its `users`
     /// group in a single transaction.
+    ///
+    /// Also creates the user-specific group and grants org read access.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Conflict`] when the association already exists,
+    /// [`StoreError::NotFound`] when the organization has no `users` group, and
+    /// [`StoreError::Sqlite`] when a statement or the commit fails.
     pub fn add_user_to_org(&self, org_id: &str, user_id: &str) -> Result<(), StoreError> {
         let mut connection = self.connection();
         let transaction = connection.transaction()?;
@@ -88,6 +113,13 @@ impl SqliteStore {
     ///
     /// Mirrors the upstream policy: a user who is still in the `admins` group
     /// must be removed from that group first.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::NotFound`] when the user or the association does
+    /// not exist, [`StoreError::Forbidden`] when the user is still an admin of
+    /// the organization, and [`StoreError::Sqlite`] when a statement or the
+    /// commit fails.
     pub fn remove_user_from_org(
         &self,
         org_id: &str,
@@ -136,6 +168,10 @@ impl SqliteStore {
     }
 
     /// Organizations the user belongs to, ordered by name.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Sqlite`] when the query or a row conversion fails.
     pub fn list_user_orgs(&self, user_id: &str) -> Result<Vec<Org>, StoreError> {
         let connection = self.connection();
         let mut statement = connection.prepare(
@@ -163,6 +199,11 @@ impl SqliteStore {
     }
 
     /// Whether an actor is a member of a group, following child groups.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Sqlite`] when the recursive membership query
+    /// fails.
     pub fn user_in_group(
         &self,
         group_authz_id: &str,
@@ -174,6 +215,10 @@ impl SqliteStore {
 
     /// Whether `actor_authz_id` is an admin of any organization the given user
     /// belongs to.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Sqlite`] when the query fails.
     pub fn is_org_admin_for_user(
         &self,
         actor_authz_id: &str,
@@ -209,6 +254,17 @@ impl SqliteStore {
         Ok(exists != 0)
     }
 
+    /// Create a pending invitation for `user_id` to join `org_id`.
+    ///
+    /// The invitation does not grant anything until it is accepted with
+    /// [`Self::accept_invitation`]; it lives until then, so the caller decides
+    /// how long invites stay open.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Conflict`] when the user already has a pending
+    /// invitation for that organization, and [`StoreError::Sqlite`] when the
+    /// insert or the read-back fails.
     pub fn create_invitation(
         &self,
         org_id: &str,
@@ -233,6 +289,13 @@ impl SqliteStore {
             .ok_or_else(|| StoreError::NotFound(format!("association request {id}")))
     }
 
+    /// Look up one invitation by id, or `None` when it was already accepted,
+    /// rejected or never existed.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Sqlite`] when the query or the row conversion
+    /// fails.
     pub fn find_invitation(&self, id: &str) -> Result<Option<Invitation>, StoreError> {
         let connection = self.connection();
         Ok(connection
@@ -244,6 +307,11 @@ impl SqliteStore {
             .optional()?)
     }
 
+    /// Pending invitations into an organization, ordered by invited username.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Sqlite`] when the query or a row conversion fails.
     pub fn list_org_invitations(&self, org_id: &str) -> Result<Vec<Invitation>, StoreError> {
         let connection = self.connection();
         let mut statement = connection.prepare(&format!(
@@ -258,6 +326,11 @@ impl SqliteStore {
         Ok(invitations)
     }
 
+    /// Pending invitations for a user, ordered by organization name.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Sqlite`] when the query or a row conversion fails.
     pub fn list_user_invitations(&self, user_id: &str) -> Result<Vec<Invitation>, StoreError> {
         let connection = self.connection();
         let mut statement = connection.prepare(&format!(
@@ -272,6 +345,12 @@ impl SqliteStore {
         Ok(invitations)
     }
 
+    /// Number of pending invitations for a user, used for the pending-invite
+    /// badge on the user's organization list.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Sqlite`] when the count query fails.
     pub fn count_user_invitations(&self, user_id: &str) -> Result<usize, StoreError> {
         let connection = self.connection();
         let count: i64 = connection.query_row(
@@ -279,9 +358,15 @@ impl SqliteStore {
             [user_id],
             |row| row.get(0),
         )?;
-        Ok(count as usize)
+        Ok(usize::try_from(count).unwrap_or(0))
     }
 
+    /// Delete an invitation without looking at it.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::NotFound`] when no invitation has that id, and
+    /// [`StoreError::Sqlite`] when the delete fails.
     pub fn delete_invitation(&self, id: &str) -> Result<(), StoreError> {
         let connection = self.connection();
         let removed = connection.execute("DELETE FROM org_user_invites WHERE id = ?1", [id])?;
@@ -293,6 +378,16 @@ impl SqliteStore {
 
     /// Accept an invitation: associate the user, add them to the organization's
     /// `users` group, and consume the invitation.
+    ///
+    /// Everything happens in one transaction, so a failure leaves both the
+    /// invitation and the membership untouched. Accepting an association that
+    /// already exists is not an error.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::NotFound`] when the invitation is gone or the
+    /// organization has no `users` group, and [`StoreError::Sqlite`] when a
+    /// statement or the commit fails.
     pub fn accept_invitation(&self, id: &str) -> Result<Invitation, StoreError> {
         let mut connection = self.connection();
         let transaction = connection.transaction()?;
@@ -326,6 +421,11 @@ impl SqliteStore {
     }
 
     /// Reject an invitation without creating an organization association.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::NotFound`] when the invitation does not exist, and
+    /// [`StoreError::Sqlite`] when the delete or the commit fails.
     pub fn reject_invitation(&self, id: &str) -> Result<Invitation, StoreError> {
         let mut connection = self.connection();
         let transaction = connection.transaction()?;
@@ -357,23 +457,22 @@ fn ensure_user_specific_group(
             |row| row.get(0),
         )
         .optional()?;
-    let usag_authz_id = match existing {
-        Some(authz_id) => authz_id,
-        None => {
-            let id = new_id();
-            let authz_id = new_id();
-            transaction.execute(
-                "INSERT INTO authz_entities (authz_id, entity_type, org_id, created_at)
-                 VALUES (?1, 'group', ?2, ?3)",
-                params![authz_id, org_id, now()],
-            )?;
-            transaction.execute(
-                "INSERT INTO groups (id, org_id, authz_id, name, created_at, updated_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?5)",
-                params![id, org_id, authz_id, user_id, now()],
-            )?;
-            authz_id
-        }
+    let usag_authz_id = if let Some(authz_id) = existing {
+        authz_id
+    } else {
+        let id = new_id();
+        let authz_id = new_id();
+        transaction.execute(
+            "INSERT INTO authz_entities (authz_id, entity_type, org_id, created_at)
+             VALUES (?1, 'group', ?2, ?3)",
+            params![authz_id, org_id, now()],
+        )?;
+        transaction.execute(
+            "INSERT INTO groups (id, org_id, authz_id, name, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?5)",
+            params![id, org_id, authz_id, user_id, now()],
+        )?;
+        authz_id
     };
 
     transaction.execute(

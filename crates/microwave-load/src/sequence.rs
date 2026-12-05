@@ -19,31 +19,47 @@ use std::time::{Duration, Instant};
 use tokio::sync::Semaphore;
 use tokio::task::JoinSet;
 
-/// Endpoint labels of the report table.
+// Endpoint labels of the report table, one per request kind.
+
+/// The node document every converge starts from.
 pub const NODE_READ: &str = "GET nodes/:node";
+/// The environment the node names.
 pub const ENVIRONMENT_READ: &str = "GET environments/:env";
+/// The run-list solve.
 pub const SOLVE: &str = "POST environments/:env/cookbook_versions";
+/// One cookbook file of the solution, fetched from its presigned URL.
 pub const FILE_READ: &str = "GET cookbook files";
+/// The converged node document written back.
 pub const NODE_WRITE: &str = "PUT nodes/:node";
+/// The `run_converge` report.
 pub const DATA_COLLECTOR: &str = "POST data-collector";
+/// The sandbox created for a fresh blob.
 pub const SANDBOX_CREATE: &str = "POST sandboxes";
+/// The blob upload through the sandbox's presigned URL.
 pub const BLOB_WRITE: &str = "PUT blob (presigned)";
+/// The sandbox commit that finishes the upload.
 pub const SANDBOX_COMMIT: &str = "PUT sandboxes/:sandbox";
 
 /// Build and run the sequence for one node.
 ///
 /// Returns a failed [`NodeRun`] carrying the endpoint and status of the request
 /// that stopped it; the samples up to that point are kept.
+#[expect(
+    clippy::fn_params_excessive_bools,
+    reason = "public sequence entry point; `upload` is the `--upload` flag and an enum \
+              would be a breaking change in this phase"
+)]
 pub async fn converge(client: &NodeClient, org: &str, node: &str, upload: bool) -> NodeRun {
     let mut run = Converge {
         client,
         samples: Vec::new(),
+        upload,
     };
     let base = format!("/organizations/{org}");
     let node_path = format!("{base}/nodes/{node}");
     let started = Utc::now();
 
-    match run.sequence(&base, node, &node_path, upload, started).await {
+    match run.sequence(&base, node, &node_path, started).await {
         Ok(()) => NodeRun {
             samples: std::mem::take(&mut run.samples),
             completed: true,
@@ -57,6 +73,8 @@ pub async fn converge(client: &NodeClient, org: &str, node: &str, upload: bool) 
 struct Converge<'a> {
     client: &'a NodeClient,
     samples: Vec<Sample>,
+    /// Whether the sequence ships one fresh blob through a sandbox.
+    upload: bool,
 }
 
 impl Converge<'_> {
@@ -65,7 +83,6 @@ impl Converge<'_> {
         base: &str,
         node: &str,
         node_path: &str,
-        upload: bool,
         started: chrono::DateTime<Utc>,
     ) -> Result<(), String> {
         let read = self.call(NODE_READ, Method::GET, node_path, None).await?;
@@ -119,7 +136,7 @@ impl Converge<'_> {
         // The upload runs before the report so the report can only claim
         // success once the whole sequence, upload included, went through. A
         // failed upload still reports, marked as such, and then fails the node.
-        let upload_failure = if upload {
+        let upload_failure = if self.upload {
             self.upload_blob(base, node, iteration).await.err()
         } else {
             None
@@ -339,18 +356,24 @@ fn run_converge(
 }
 
 /// One node to converge, with the client that signs for it.
+#[derive(Debug)]
 pub struct Target {
+    /// Node name to converge; also the name the client signs as.
     pub node: String,
+    /// The client that signs for this node.
     pub client: NodeClient,
 }
 
 /// Everything the scheduler needs besides the targets.
 #[derive(Debug, Clone)]
 pub struct RunConfig {
+    /// Organization every path is scoped to.
     pub org: String,
+    /// Ship one fresh blob per sequence through a sandbox.
     pub upload: bool,
     /// Every request signs as the superuser; the report must say so.
     pub superuser: bool,
+    /// Sequences allowed in flight at once.
     pub concurrency: usize,
     /// Window over which the node starts are spread.
     pub ramp: Duration,
@@ -479,9 +502,10 @@ mod tests {
                 .into_response(),
             ("GET", "/bookshelf/abc") => (AxumStatus::OK, "cookbook file").into_response(),
             ("PUT", path) if path.starts_with("/organizations/load/nodes/") => {
-                (AxumStatus::OK, body.clone()).into_response()
+                (AxumStatus::OK, body).into_response()
             }
-            ("POST", "/organizations/load/data-collector") => {
+            ("POST", "/organizations/load/data-collector")
+            | ("PUT", "/organizations/load/sandboxes/sandbox-1") => {
                 (AxumStatus::OK, "{}").into_response()
             }
             ("POST", "/organizations/load/sandboxes") => {
@@ -498,9 +522,6 @@ mod tests {
                 (AxumStatus::OK, text).into_response()
             }
             ("PUT", "/bookshelf/new") => (AxumStatus::OK, "").into_response(),
-            ("PUT", "/organizations/load/sandboxes/sandbox-1") => {
-                (AxumStatus::OK, "{}").into_response()
-            }
             _ => (AxumStatus::NOT_FOUND, "missing").into_response(),
         }
     }

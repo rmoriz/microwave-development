@@ -6,8 +6,8 @@ use microwave_migrate::{
     SNAPSHOT_FORMAT, SNAPSHOT_VERSION,
 };
 use microwave_store::{
-    AuthzAclActorRow, AuthzEntityRow, AuthzGroupActorRow, GlobalContainerRow, GlobalGroupRow,
-    OrgRow, StoreSnapshot, UserRow,
+    Admin, AuthzAclActorRow, AuthzEntityRow, AuthzGroupActorRow, GlobalContainerRow,
+    GlobalGroupRow, OrgRow, StoreSnapshot, UserRow,
 };
 use std::path::{Path, PathBuf};
 
@@ -94,13 +94,13 @@ fn snapshot_with_user(layout: Option<&str>, username: &str) -> Snapshot {
 
 fn write(dir: &Path, snapshot: &Snapshot) -> PathBuf {
     let path = dir.join("snapshot.json");
-    write_snapshot(snapshot, &path).unwrap();
+    write_snapshot(snapshot, &path).expect("write_snapshot failed");
     path
 }
 
 fn bootstrap_user(dir: &Path, username: &str) {
     let database = dir.join("microwave.db");
-    let store = microwave_store::SqliteStore::open(&database).unwrap();
+    let store = microwave_store::SqliteStore::open(&database).expect("open failed");
     store
         .create_user(
             username,
@@ -108,9 +108,9 @@ fn bootstrap_user(dir: &Path, username: &str) {
             "bcrypt",
             "superuser-hash",
             "superuser-salt",
-            true,
+            Admin::Yes,
         )
-        .unwrap();
+        .expect("create_user failed");
 }
 
 #[test]
@@ -138,7 +138,7 @@ fn accepts_a_target_with_only_the_bootstrap_superuser() {
             "bcrypt",
             "pivotal-hash",
             "pivotal-salt",
-            true,
+            Admin::Yes,
         )
         .unwrap();
     let bootstrap_admins = bootstrap
@@ -248,7 +248,14 @@ fn reuses_the_bootstrap_global_containers() {
     let database = target.path().join("microwave.db");
     let bootstrap = microwave_store::SqliteStore::open(&database).unwrap();
     bootstrap
-        .create_user("pivotal", "pivotal@example.com", "bcrypt", "h", "s", true)
+        .create_user(
+            "pivotal",
+            "pivotal@example.com",
+            "bcrypt",
+            "h",
+            "s",
+            Admin::Yes,
+        )
         .unwrap();
     let bootstrap_users = bootstrap
         .find_global_container("users")

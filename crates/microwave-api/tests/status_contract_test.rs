@@ -1,3 +1,6 @@
+//! The `/status`, `/_stats` and `/version` contracts: documents, formats and
+//! basic-auth protection.
+
 mod support;
 
 use async_trait::async_trait;
@@ -15,9 +18,14 @@ const BASIC_ADMIN_WRONG: &str = "Basic YWRtaW46d3Jvbmc=";
 
 async fn get(app: &axum::Router, path: &str) -> axum::response::Response {
     app.clone()
-        .oneshot(Request::builder().uri(path).body(Body::empty()).unwrap())
+        .oneshot(
+            Request::builder()
+                .uri(path)
+                .body(Body::empty())
+                .expect("the request builder accepts the URI"),
+        )
         .await
-        .unwrap()
+        .expect("the router handles the request")
 }
 
 async fn get_with_authorization(
@@ -31,17 +39,17 @@ async fn get_with_authorization(
                 .uri(path)
                 .header(header::AUTHORIZATION, authorization)
                 .body(Body::empty())
-                .unwrap(),
+                .expect("the request builder accepts the URI"),
         )
         .await
-        .unwrap()
+        .expect("the router handles the request")
 }
 
 async fn body_text(response: axum::response::Response) -> String {
     let body = axum::body::to_bytes(response.into_body(), usize::MAX)
         .await
-        .unwrap();
-    String::from_utf8(body.to_vec()).unwrap()
+        .expect("the response body can be collected");
+    String::from_utf8(body.to_vec()).expect("the response body is valid UTF-8")
 }
 
 #[tokio::test]

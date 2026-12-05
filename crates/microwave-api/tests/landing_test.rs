@@ -1,8 +1,12 @@
+//! The embedded landing page and its assets: hardening headers, exact asset
+//! names and the headerless-browser fallback.
+
 mod support;
 
 use axum::body::Body;
 use axum::http::{header, HeaderName, HeaderValue, Request, StatusCode};
 use microwave_crypto::SignVersion;
+use microwave_store::MaintenanceMode;
 use tower::ServiceExt;
 
 const EXPECTED_CSP: &str = "default-src 'none'; style-src 'self'; img-src 'self'; font-src 'self'; base-uri 'none'; form-action 'none'; frame-ancestors 'none'";
@@ -12,18 +16,35 @@ fn headerless(method: &str, uri: &str) -> Request<Body> {
         .method(method)
         .uri(uri)
         .body(Body::empty())
-        .unwrap()
+        .expect("the static request builder accepts the method and URI")
 }
 
 fn assert_static_headers(response: &axum::response::Response, content_type: &str) {
-    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        response.status(),
+        StatusCode::OK,
+        "static responses must answer 200"
+    );
     let headers = response.headers();
-    assert_eq!(headers[header::CONTENT_TYPE], content_type);
-    assert_eq!(headers["content-security-policy"], EXPECTED_CSP);
-    assert_eq!(headers["x-frame-options"], "DENY");
-    assert_eq!(headers["x-content-type-options"], "nosniff");
-    assert_eq!(headers["x-xss-protection"], "1");
-    assert_eq!(headers["referrer-policy"], "no-referrer");
+    assert_eq!(
+        headers[header::CONTENT_TYPE],
+        content_type,
+        "static responses must carry their declared content type"
+    );
+    assert_eq!(
+        headers["content-security-policy"], EXPECTED_CSP,
+        "static responses must carry the hardening CSP"
+    );
+    assert_eq!(headers["x-frame-options"], "DENY", "framing is forbidden");
+    assert_eq!(
+        headers["x-content-type-options"], "nosniff",
+        "static responses must not be sniffed"
+    );
+    assert_eq!(headers["x-xss-protection"], "1", "legacy XSS filter is on");
+    assert_eq!(
+        headers["referrer-policy"], "no-referrer",
+        "static responses must not leak the referrer"
+    );
 }
 
 #[tokio::test]
@@ -146,7 +167,10 @@ async fn head_returns_headers_without_a_body() {
 #[tokio::test]
 async fn maintenance_mode_keeps_the_static_surface_reachable() {
     let state = support::state_with_pivotal();
-    state.sqlite().set_maintenance_enabled(true).unwrap();
+    state
+        .sqlite()
+        .set_maintenance_enabled(MaintenanceMode::Enabled)
+        .unwrap();
     let app = support::app(state);
     let page = app
         .clone()
@@ -345,7 +369,10 @@ async fn a_normalized_version_path_serves_the_manifest_not_the_page() {
     // nginx answers the manifest from a static file, so a drain does not hide
     // it either.
     let state = support::state_with_pivotal();
-    state.sqlite().set_maintenance_enabled(true).unwrap();
+    state
+        .sqlite()
+        .set_maintenance_enabled(MaintenanceMode::Enabled)
+        .unwrap();
     let response = support::app(state)
         .oneshot(headerless("GET", "/version"))
         .await
@@ -446,7 +473,10 @@ async fn exempt_paths_keep_their_own_vary_value() {
 #[tokio::test]
 async fn maintenance_mode_still_shows_the_page() {
     let state = support::state_with_pivotal();
-    state.sqlite().set_maintenance_enabled(true).unwrap();
+    state
+        .sqlite()
+        .set_maintenance_enabled(MaintenanceMode::Enabled)
+        .unwrap();
     let app = support::app(state);
     let response = app.clone().oneshot(headerless("GET", "/")).await.unwrap();
     assert_static_headers(&response, "text/html; charset=utf-8");

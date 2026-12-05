@@ -1,3 +1,5 @@
+//! Data bag naming rules for the collection and named routes.
+
 mod support;
 
 use axum::http::StatusCode;
@@ -16,7 +18,7 @@ async fn request(app: &axum::Router, method: &str, path: &str, body: &[u8]) -> (
             "pivotal",
         ))
         .await
-        .unwrap();
+        .expect("router accepts the signed request");
     let status = response.status();
     let value = support::response_json(response).await;
     (status, value)
@@ -30,7 +32,11 @@ async fn create_org(app: &axum::Router) {
         br#"{"name":"acme","full_name":"Acme Corp"}"#,
     )
     .await;
-    assert_eq!(status, StatusCode::CREATED);
+    assert_eq!(
+        status,
+        StatusCode::CREATED,
+        "organization should be created"
+    );
 }
 
 #[tokio::test]

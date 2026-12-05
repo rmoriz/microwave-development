@@ -1,10 +1,12 @@
-use microwave_store::{ActorType, NewUserProvision, Permission, SqliteStore, UserProfile};
+//! User creation, provisioning and patch updates.
+
+use microwave_store::{ActorType, Admin, NewUserProvision, Permission, SqliteStore, UserProfile};
 
 #[test]
 fn provisioned_creation_writes_the_key_recovery_flag_and_creator_grant() {
     let store = SqliteStore::open_in_memory().unwrap();
     let creator = store
-        .create_user("root", "root@example.com", "bcrypt", "h", "s", true)
+        .create_user("root", "root@example.com", "bcrypt", "h", "s", Admin::Yes)
         .unwrap();
     let profile = UserProfile {
         display_name: Some("Alice".into()),
@@ -40,7 +42,7 @@ fn provisioned_creation_writes_the_key_recovery_flag_and_creator_grant() {
 fn a_failed_provisioned_creation_leaves_no_user_row() {
     let store = SqliteStore::open_in_memory().unwrap();
     store
-        .create_user("root", "root@example.com", "bcrypt", "h", "s", true)
+        .create_user("root", "root@example.com", "bcrypt", "h", "s", Admin::Yes)
         .unwrap();
     let profile = UserProfile::default();
 
@@ -62,8 +64,8 @@ fn a_failed_provisioned_creation_leaves_no_user_row() {
 
     assert!(error.to_string().contains("already in use"), "{error}");
     let root = store.find_user("root").unwrap().unwrap();
-    assert!(store
-        .find_actor_keys(&root.id, ActorType::User)
-        .unwrap()
-        .is_empty());
+    assert_eq!(
+        store.find_actor_keys(&root.id, ActorType::User).unwrap(),
+        Vec::<microwave_store::ActorKey>::new()
+    );
 }

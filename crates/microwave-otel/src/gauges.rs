@@ -95,19 +95,27 @@ const SCOPE: &str = "scope";
 
 /// The catalogue row for an instrument name.
 fn spec(otlp: &'static str) -> &'static InstrumentSpec {
-    debug_assert!(crate::CATALOGUE.iter().any(|(name, _)| *name == otlp));
+    debug_assert!(
+        crate::CATALOGUE.iter().any(|(name, _)| *name == otlp),
+        "{otlp} must be a catalogue name"
+    );
     INSTRUMENTS
         .iter()
         .find(|spec| spec.otlp == otlp)
         .expect("registered gauges are all in the catalogue")
 }
 
+/// A `usize` registry count as the `u64` the instruments export.
+fn gauge_u64(value: usize) -> u64 {
+    u64::try_from(value).expect("a registry count always fits in u64")
+}
+
 /// The reader behind one keygen gauge, chosen by its catalogue name.
 fn keygen_reader(otlp: &str) -> fn(KeygenGauges) -> u64 {
     match otlp {
-        "microwave.keygen.capacity" => |gauges| gauges.capacity as u64,
-        "microwave.keygen.cached" => |gauges| gauges.cached as u64,
-        "microwave.keygen.workers" => |gauges| gauges.workers as u64,
+        "microwave.keygen.capacity" => |gauges| gauge_u64(gauges.capacity),
+        "microwave.keygen.cached" => |gauges| gauge_u64(gauges.cached),
+        "microwave.keygen.workers" => |gauges| gauge_u64(gauges.workers),
         "microwave.keygen.worker_failures" => |gauges| gauges.worker_failures,
         "microwave.keygen.warm_up_failures" => |gauges| gauges.warm_up_failures,
         "microwave.keygen.generated_on_demand" => |gauges| gauges.generated_on_demand,
@@ -118,7 +126,18 @@ fn keygen_reader(otlp: &str) -> fn(KeygenGauges) -> u64 {
 
 /// Register every observable instrument.
 pub(crate) fn register(meter: &Meter, metrics: &Arc<Metrics>, indexing_mode: &'static str) {
-    let traffic = metrics.clone();
+    register_traffic_counters(meter, metrics);
+    register_process_gauges(meter, metrics);
+    register_pool_gauges(meter, metrics);
+    register_build_info(meter, indexing_mode);
+    register_dependency_gauge(meter, metrics);
+    register_keygen_gauges(meter, metrics);
+    register_limits_gauge(meter, metrics);
+}
+
+/// Request, response and authentication-failure counters.
+fn register_traffic_counters(meter: &Meter, metrics: &Arc<Metrics>) {
+    let traffic = Arc::clone(metrics);
     meter
         .u64_observable_counter(spec("microwave.server.requests").otlp)
         .with_description("HTTP requests seen by the middleware")
@@ -127,7 +146,7 @@ pub(crate) fn register(meter: &Meter, metrics: &Arc<Metrics>, indexing_mode: &'s
         })
         .build();
 
-    let responses = metrics.clone();
+    let responses = Arc::clone(metrics);
     meter
         .u64_observable_counter(spec("microwave.server.responses").otlp)
         .with_description("HTTP responses by status class")
@@ -143,7 +162,7 @@ pub(crate) fn register(meter: &Meter, metrics: &Arc<Metrics>, indexing_mode: &'s
         })
         .build();
 
-    let authentication = metrics.clone();
+    let authentication = Arc::clone(metrics);
     meter
         .u64_observable_counter(spec("microwave.server.authentication.failures").otlp)
         .with_description("Authentication failures")
@@ -151,8 +170,11 @@ pub(crate) fn register(meter: &Meter, metrics: &Arc<Metrics>, indexing_mode: &'s
             observer.observe(authentication.snapshot().authentication_failures, &[]);
         })
         .build();
+}
 
-    let uptime = metrics.clone();
+/// Process-level gauges: uptime, maintenance mode and the stored node count.
+fn register_process_gauges(meter: &Meter, metrics: &Arc<Metrics>) {
+    let uptime = Arc::clone(metrics);
     meter
         .u64_observable_gauge(spec("microwave.server.uptime").otlp)
         .with_unit("s")
@@ -162,7 +184,7 @@ pub(crate) fn register(meter: &Meter, metrics: &Arc<Metrics>, indexing_mode: &'s
         })
         .build();
 
-    let maintenance = metrics.clone();
+    let maintenance = Arc::clone(metrics);
     meter
         .u64_observable_gauge(spec("microwave.server.maintenance").otlp)
         .with_description("Maintenance mode is on")
@@ -171,7 +193,7 @@ pub(crate) fn register(meter: &Meter, metrics: &Arc<Metrics>, indexing_mode: &'s
         })
         .build();
 
-    let nodes = metrics.clone();
+    let nodes = Arc::clone(metrics);
     meter
         .u64_observable_gauge(spec("microwave.server.nodes").otlp)
         .with_description("Stored nodes")
@@ -179,8 +201,11 @@ pub(crate) fn register(meter: &Meter, metrics: &Arc<Metrics>, indexing_mode: &'s
             observer.observe(nodes.nodes(), &[]);
         })
         .build();
+}
 
-    let pool = metrics.clone();
+/// Database pool usage by state and the pool's maximum size.
+fn register_pool_gauges(meter: &Meter, metrics: &Arc<Metrics>) {
+    let pool = Arc::clone(metrics);
     meter
         .u64_observable_gauge(spec("microwave.server.db.pool.connections").otlp)
         .with_description("Database pool connections by state")
@@ -192,7 +217,7 @@ pub(crate) fn register(meter: &Meter, metrics: &Arc<Metrics>, indexing_mode: &'s
         })
         .build();
 
-    let pool_max = metrics.clone();
+    let pool_max = Arc::clone(metrics);
     meter
         .u64_observable_gauge(spec("microwave.server.db.pool.connections.max").otlp)
         .with_description("Database pool maximum connections")
@@ -202,7 +227,10 @@ pub(crate) fn register(meter: &Meter, metrics: &Arc<Metrics>, indexing_mode: &'s
             }
         })
         .build();
+}
 
+/// The constant `1` series that carries version and indexing mode.
+fn register_build_info(meter: &Meter, indexing_mode: &'static str) {
     meter
         .u64_observable_gauge(spec("microwave.server.build.info").otlp)
         .with_description("Build information")
@@ -216,8 +244,11 @@ pub(crate) fn register(meter: &Meter, metrics: &Arc<Metrics>, indexing_mode: &'s
             );
         })
         .build();
+}
 
-    let dependencies = metrics.clone();
+/// Dependency probe results, `1` when up.
+fn register_dependency_gauge(meter: &Meter, metrics: &Arc<Metrics>) {
+    let dependencies = Arc::clone(metrics);
     meter
         .u64_observable_gauge(spec("microwave.server.dependencies").otlp)
         .with_description("Dependency probes, 1 when up")
@@ -233,13 +264,16 @@ pub(crate) fn register(meter: &Meter, metrics: &Arc<Metrics>, indexing_mode: &'s
             }
         })
         .build();
+}
 
-    let keygen = metrics.clone();
+/// One gauge per keygen cache counter.
+fn register_keygen_gauges(meter: &Meter, metrics: &Arc<Metrics>) {
+    let keygen = Arc::clone(metrics);
     for spec in INSTRUMENTS
         .iter()
         .filter(|spec| spec.otlp.starts_with("microwave.keygen."))
     {
-        let keygen = keygen.clone();
+        let keygen = Arc::clone(&keygen);
         let read = keygen_reader(spec.otlp);
         meter
             .u64_observable_gauge(spec.otlp)
@@ -249,8 +283,11 @@ pub(crate) fn register(meter: &Meter, metrics: &Arc<Metrics>, indexing_mode: &'s
             })
             .build();
     }
+}
 
-    let limits = metrics.clone();
+/// Requests currently holding a limit slot, by scope.
+fn register_limits_gauge(meter: &Meter, metrics: &Arc<Metrics>) {
+    let limits = Arc::clone(metrics);
     meter
         .u64_observable_gauge(spec("microwave.limits.in_flight").otlp)
         .with_description("Requests holding a limit slot")

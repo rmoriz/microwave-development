@@ -57,6 +57,18 @@ pub struct KeygenCache {
     workers: Vec<JoinHandle<()>>,
 }
 
+impl std::fmt::Debug for KeygenCache {
+    /// Reports sizes only. The queue and worker state are deliberately left out
+    /// so a debug print can never leak private key material.
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("KeygenCache")
+            .field("capacity", &self.inner.capacity)
+            .field("cached", &self.cached())
+            .field("workers", &self.workers.len())
+            .finish_non_exhaustive()
+    }
+}
+
 struct Inner {
     queue: Mutex<VecDeque<KeyPair>>,
     available: Condvar,
@@ -103,21 +115,18 @@ impl KeygenCache {
 
         let mut handles = Vec::with_capacity(workers);
         for index in 0..workers {
-            let worker = inner.clone();
+            let worker = Arc::clone(&inner);
             let spawned = thread::Builder::new()
                 .name(format!("mw-keygen-{index}"))
-                .spawn(move || worker_loop(worker));
-            match spawned {
-                Ok(handle) => {
-                    inner.started_workers.fetch_add(1, Ordering::Relaxed);
-                    handles.push(handle);
-                }
-                Err(_) => {
-                    // Thread creation failures are rare, but they are a real
-                    // health problem: record it rather than panicking at start.
-                    inner.worker_healthy.store(false, Ordering::Relaxed);
-                    inner.worker_failures.fetch_add(1, Ordering::Relaxed);
-                }
+                .spawn(move || worker_loop(&worker));
+            if let Ok(handle) = spawned {
+                inner.started_workers.fetch_add(1, Ordering::Relaxed);
+                handles.push(handle);
+            } else {
+                // Thread creation failures are rare, but they are a real
+                // health problem: record it rather than panicking at start.
+                inner.worker_healthy.store(false, Ordering::Relaxed);
+                inner.worker_failures.fetch_add(1, Ordering::Relaxed);
             }
         }
 
@@ -151,6 +160,11 @@ impl KeygenCache {
     /// Return a cached keypair, or generate one on demand when the cache is
     /// empty. This never waits for a worker; the inline fallback is the only
     /// potentially slow path and should normally run on a blocking thread.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`CryptoError::InvalidKey`] when the on-demand key generation or
+    /// PEM encoding fails.
     pub fn take(&self) -> Result<KeyPair, CryptoError> {
         if let Some(pair) = self.try_take() {
             return Ok(pair);
@@ -171,18 +185,15 @@ impl KeygenCache {
     pub fn warm_up(&self) -> usize {
         let mut produced = 0;
         while self.cached() < self.inner.capacity {
-            match generate_rsa_keypair() {
-                Ok(pair) => {
-                    if !push(&self.inner, pair) {
-                        break;
-                    }
-                    produced += 1;
-                }
-                Err(_) => {
-                    self.inner.warm_up_failures.fetch_add(1, Ordering::Relaxed);
-                    self.inner.worker_healthy.store(false, Ordering::Relaxed);
+            if let Ok(pair) = generate_rsa_keypair() {
+                if !push(&self.inner, pair) {
                     break;
                 }
+                produced += 1;
+            } else {
+                self.inner.warm_up_failures.fetch_add(1, Ordering::Relaxed);
+                self.inner.worker_healthy.store(false, Ordering::Relaxed);
+                break;
             }
         }
         produced
@@ -221,7 +232,7 @@ impl Drop for KeygenCache {
     }
 }
 
-fn worker_loop(inner: Arc<Inner>) {
+fn worker_loop(inner: &Arc<Inner>) {
     loop {
         let mut queue = lock(&inner.queue);
         while queue.len() >= inner.capacity && !inner.shutting_down.load(Ordering::SeqCst) {
@@ -237,21 +248,18 @@ fn worker_loop(inner: Arc<Inner>) {
         }
         drop(queue);
 
-        match generate_rsa_keypair() {
-            Ok(pair) => {
-                inner.worker_healthy.store(true, Ordering::Relaxed);
-                let mut queue = lock(&inner.queue);
-                if queue.len() < inner.capacity {
-                    queue.push_back(pair);
-                }
+        if let Ok(pair) = generate_rsa_keypair() {
+            inner.worker_healthy.store(true, Ordering::Relaxed);
+            let mut queue = lock(&inner.queue);
+            if queue.len() < inner.capacity {
+                queue.push_back(pair);
             }
-            Err(_) => {
-                // Never log key material or detailed key errors here. Record
-                // only the failure count and back off to avoid a hot loop.
-                inner.worker_healthy.store(false, Ordering::Relaxed);
-                inner.worker_failures.fetch_add(1, Ordering::Relaxed);
-                thread::sleep(Duration::from_millis(250));
-            }
+        } else {
+            // Never log key material or detailed key errors here. Record
+            // only the failure count and back off to avoid a hot loop.
+            inner.worker_healthy.store(false, Ordering::Relaxed);
+            inner.worker_failures.fetch_add(1, Ordering::Relaxed);
+            thread::sleep(Duration::from_millis(250));
         }
     }
 }

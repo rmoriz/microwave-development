@@ -1,3 +1,6 @@
+//! Asynchronous action notifications: the API answers first and posts to the
+//! configured data collector on a best-effort basis.
+
 mod support;
 
 use axum::body::{to_bytes, Body};
@@ -47,7 +50,8 @@ async fn mock_handler(
         tokio::time::sleep(state.delay).await;
     }
     let mut response = Response::new(Body::from(state.body.clone()));
-    *response.status_mut() = StatusCode::from_u16(state.status).unwrap();
+    *response.status_mut() =
+        StatusCode::from_u16(state.status).expect("mock status is a valid code");
     response.headers_mut().insert(
         header::CONTENT_TYPE,
         HeaderValue::from_static("application/json"),
@@ -60,18 +64,24 @@ async fn start_mock(
     body: &str,
     delay: Duration,
 ) -> (String, Arc<Mutex<Vec<CapturedRequest>>>) {
-    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
-    let address = listener.local_addr().unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+        .await
+        .expect("ephemeral port binds");
+    let address = listener
+        .local_addr()
+        .expect("bound listener has an address");
     let captured = Arc::new(Mutex::new(Vec::new()));
     let state = MockState {
         status,
         body: body.to_string(),
         delay,
-        captured: captured.clone(),
+        captured: Arc::clone(&captured),
     };
     let app = Router::new().fallback(mock_handler).with_state(state);
     tokio::spawn(async move {
-        axum::serve(listener, app).await.unwrap();
+        axum::serve(listener, app)
+            .await
+            .expect("mock collector keeps serving");
     });
     // Ensure the listener has accepted at least one connection before the
     // first assertion; this removes cold-start scheduling races.
@@ -120,7 +130,7 @@ async fn wait_for(
 async fn body_bytes(response: Response) -> Vec<u8> {
     to_bytes(response.into_body(), usize::MAX)
         .await
-        .unwrap()
+        .expect("response body collects")
         .to_vec()
 }
 
@@ -404,7 +414,7 @@ async fn failed_mutations_do_not_emit_actions() {
     let app = app_with_actions(action_config(&root_url, None, 10_000)).await;
 
     let response = app
-        .oneshot(signed("POST", "/organizations/acme/nodes", br#"{}"#))
+        .oneshot(signed("POST", "/organizations/acme/nodes", br"{}"))
         .await
         .unwrap();
     assert_eq!(response.status(), StatusCode::BAD_REQUEST);
@@ -452,7 +462,7 @@ async fn a_refused_collector_does_not_change_the_api_response() {
         .unwrap();
     assert_eq!(response.status(), StatusCode::CREATED);
     let body = body_bytes(response).await;
-    assert!(!body.is_empty());
+    assert!(!body.is_empty(), "response body should not be empty");
 }
 
 #[tokio::test]

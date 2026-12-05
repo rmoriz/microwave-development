@@ -1,3 +1,6 @@
+//! The oc-id surface: sign-in, token exchange, authorized applications and the
+//! browser-facing pages.
+
 mod support;
 
 use axum::body::Body;
@@ -5,12 +8,21 @@ use axum::http::{header, HeaderValue, Request, StatusCode};
 use axum::Router;
 use microwave_api::AppState;
 use microwave_crypto::hash_password;
-use microwave_store::{ActorType, SqliteStore, UserPatch};
+use microwave_store::{ActorType, Admin, Confidential, RefreshToken, SqliteStore, UserPatch};
 use serde_json::Value;
 use std::sync::Arc;
 use tower::ServiceExt;
 
 const PASSWORD: &str = "secret-password";
+
+/// Whether the key-generation cache is warmed during fixture setup.
+#[derive(Clone, Copy)]
+enum WarmUp {
+    /// Warm the cache synchronously so a test can take a keypair from it.
+    Warm,
+    /// Leave the cache empty.
+    Cold,
+}
 
 struct Fixture {
     state: AppState,
@@ -18,12 +30,12 @@ struct Fixture {
 }
 
 async fn fixture() -> Fixture {
-    fixture_with_keygen(0, 0, false).await
+    fixture_with_keygen(0, 0, WarmUp::Cold).await
 }
 
-async fn fixture_with_keygen(size: usize, workers: usize, warm_up: bool) -> Fixture {
-    let store = Arc::new(SqliteStore::open_in_memory().unwrap());
-    let hash = hash_password(PASSWORD).unwrap();
+async fn fixture_with_keygen(size: usize, workers: usize, warm_up: WarmUp) -> Fixture {
+    let store = Arc::new(SqliteStore::open_in_memory().expect("the in-memory sqlite store opens"));
+    let hash = hash_password(PASSWORD).expect("the fixture password hashes");
     let admin = store
         .create_user(
             "admin",
@@ -31,9 +43,9 @@ async fn fixture_with_keygen(size: usize, workers: usize, warm_up: bool) -> Fixt
             &hash.hash_type,
             &hash.hash,
             &hash.salt,
-            true,
+            Admin::Yes,
         )
-        .unwrap();
+        .expect("the admin fixture user is created");
     let alice = store
         .create_user(
             "alice",
@@ -41,15 +53,15 @@ async fn fixture_with_keygen(size: usize, workers: usize, warm_up: bool) -> Fixt
             &hash.hash_type,
             &hash.hash,
             &hash.salt,
-            false,
+            Admin::No,
         )
-        .unwrap();
+        .expect("the alice fixture user is created");
     store
         .add_actor_key(&admin.id, ActorType::User, "default", support::PUBLIC_KEY)
-        .unwrap();
+        .expect("the admin public key is attached");
     store
         .add_actor_key(&alice.id, ActorType::User, "default", support::PUBLIC_KEY)
-        .unwrap();
+        .expect("the alice public key is attached");
     let org = microwave_authz::create_organization(
         store.as_ref(),
         "acme",
@@ -59,14 +71,16 @@ async fn fixture_with_keygen(size: usize, workers: usize, warm_up: bool) -> Fixt
         None,
     )
     .await
-    .unwrap();
-    store.add_user_to_org(&org.id, &alice.id).unwrap();
+    .expect("the acme fixture organization is created");
+    store
+        .add_user_to_org(&org.id, &alice.id)
+        .expect("alice joins the acme fixture organization");
 
     let mut config = microwave_config::Config::default();
     support::disable_keygen(&mut config);
     config.keygen.size = size;
     config.keygen.workers = workers;
-    config.keygen.warm_up = warm_up;
+    config.keygen.warm_up = matches!(warm_up, WarmUp::Warm);
     config.auth.password_reset_token_in_response = true;
     config.object_store.secret = Some("test".into());
     let object_store: Arc<dyn microwave_objectstore::ObjectStore + Send + Sync> =
@@ -77,7 +91,8 @@ async fn fixture_with_keygen(size: usize, workers: usize, warm_up: bool) -> Fixt
         ));
 
     Fixture {
-        state: AppState::from_sqlite(store, Arc::new(config), object_store).unwrap(),
+        state: AppState::from_sqlite(store, Arc::new(config), object_store)
+            .expect("the test state builds from the sqlite store"),
         admin_id: admin.id,
     }
 }
@@ -99,7 +114,10 @@ async fn request(
         .uri(path)
         .header(header::CONTENT_TYPE, content_type);
     for (name, value) in headers {
-        builder = builder.header(*name, HeaderValue::from_str(value).unwrap());
+        builder = builder.header(
+            *name,
+            HeaderValue::from_str(value).expect("the test header value is valid"),
+        );
     }
     if matches!(method, "POST" | "PUT" | "PATCH" | "DELETE") {
         builder = builder
@@ -107,22 +125,26 @@ async fn request(
             .header(header::ORIGIN, "http://0.0.0.0:8000");
     }
     app.clone()
-        .oneshot(builder.body(Body::from(body.to_string())).unwrap())
+        .oneshot(
+            builder
+                .body(Body::from(body.to_string()))
+                .expect("the request builder accepts the body"),
+        )
         .await
-        .unwrap()
+        .expect("the router handles the request")
 }
 
 async fn body_json(response: axum::response::Response) -> Value {
     let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
         .await
-        .unwrap();
+        .expect("the response body can be collected");
     serde_json::from_slice(&bytes).unwrap_or(Value::Null)
 }
 
 async fn body_text(response: axum::response::Response) -> String {
     let bytes = axum::body::to_bytes(response.into_body(), usize::MAX)
         .await
-        .unwrap();
+        .expect("the response body can be collected");
     String::from_utf8_lossy(&bytes).into_owned()
 }
 
@@ -148,11 +170,15 @@ async fn signin_page(app: &Router) -> (String, String, String) {
         &[("accept", "text/html".to_string())],
     )
     .await;
-    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        response.status(),
+        StatusCode::OK,
+        "the signin page must answer 200"
+    );
     let cookie = cookie_from(&response);
     let html = body_text(response).await;
     let token = csrf_token_from(&html);
-    assert!(!token.is_empty());
+    assert_ne!(token, "", "the signin page carries a CSRF token");
     (cookie, token, html)
 }
 
@@ -184,12 +210,12 @@ fn cookie_from(response: &axum::response::Response) -> String {
     response
         .headers()
         .get(header::SET_COOKIE)
-        .unwrap()
+        .expect("the response sets a cookie")
         .to_str()
-        .unwrap()
+        .expect("the session cookie is valid ASCII")
         .split(';')
         .next()
-        .unwrap()
+        .expect("the cookie header carries a name/value pair")
         .to_string()
 }
 
@@ -216,13 +242,24 @@ fn admin_bearer(fixture: &Fixture) -> String {
     let application = fixture
         .state
         .sqlite()
-        .create_oauth_application("Bootstrap", "https://bootstrap.example/cb", "read", true)
-        .unwrap();
+        .create_oauth_application(
+            "Bootstrap",
+            "https://bootstrap.example/cb",
+            "read",
+            Confidential::Yes,
+        )
+        .expect("the bootstrap oauth application is created");
     fixture
         .state
         .sqlite()
-        .create_oauth_access_token(&fixture.admin_id, application.id, "read", Some(3600), false)
-        .unwrap()
+        .create_oauth_access_token(
+            &fixture.admin_id,
+            application.id,
+            "read",
+            Some(3600),
+            RefreshToken::Omit,
+        )
+        .expect("the bootstrap access token is created")
         .token
 }
 
@@ -236,7 +273,7 @@ async fn signs_in_with_password_and_reads_profile() {
     let cookie = cookie_from(&response);
     let signed_in = body_json(response).await;
     assert_eq!(signed_in["username"], "alice");
-    assert!(!signed_in["session_token"].as_str().unwrap().is_empty());
+    assert_ne!(signed_in["session_token"].as_str().unwrap(), "");
 
     let profile = request(
         &app,
@@ -379,71 +416,119 @@ async fn authorization_code_token_refresh_and_revoke_flow() {
             "Supermarket",
             "https://supermarket.example/cb",
             "read",
-            true,
+            Confidential::Yes,
         )
         .unwrap();
 
     let (_, session) = sign_in(&app, "alice", PASSWORD).await;
     let cookie = cookie_from(&session);
 
+    let code = authorize_and_read_code(&app, &application, &cookie).await;
+    let token = exchange_code_for_token(&app, &application, &code).await;
+    assert_authorization_code_is_single_use(&app, &application, &code).await;
+
+    let access_token = token["access_token"]
+        .as_str()
+        .expect("the token response carries an access token")
+        .to_string();
+    assert_token_grants_identity(&app, &access_token).await;
+
+    let refresh_token = token["refresh_token"]
+        .as_str()
+        .expect("the token response carries a refresh token")
+        .to_string();
+    exercise_refresh_and_revocation(&app, &application, &access_token, &refresh_token).await;
+}
+
+/// Grants consent on the authorization page and returns the issued code.
+async fn authorize_and_read_code(
+    app: &Router,
+    application: &microwave_store::OAuthApplication,
+    cookie: &str,
+) -> String {
     let authorize_path = format!(
         "/id/oauth/authorize?client_id={}&redirect_uri={}&response_type=code&state=abc",
         application.uid, "https://supermarket.example/cb"
     );
     let response = request(
-        &app,
+        app,
         "GET",
         &authorize_path,
         "",
         "",
-        &[(header::COOKIE.as_str(), cookie.clone())],
+        &[(header::COOKIE.as_str(), cookie.to_string())],
     )
     .await;
-    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        response.status(),
+        StatusCode::OK,
+        "the consent page must answer 200"
+    );
     let html = axum::body::to_bytes(response.into_body(), usize::MAX)
         .await
-        .unwrap();
-    assert!(String::from_utf8_lossy(&html).contains("Authorization Required"));
-    let consent_csrf = csrf_token_from(&String::from_utf8_lossy(&html));
+        .expect("the consent page body can be collected");
+    let consent_page = String::from_utf8_lossy(&html).into_owned();
+    assert!(
+        consent_page.contains("Authorization Required"),
+        "the consent page asks for authorization"
+    );
+    let consent_csrf = csrf_token_from(&consent_page);
 
     let body = format!(
         "client_id={}&redirect_uri={}&response_type=code&state=abc&authenticity_token={consent_csrf}",
         application.uid, "https://supermarket.example/cb"
     );
     let response = request(
-        &app,
+        app,
         "POST",
         "/id/oauth/authorize",
         &body,
         "application/x-www-form-urlencoded",
-        &[(header::COOKIE.as_str(), cookie)],
+        &[(header::COOKIE.as_str(), cookie.to_string())],
     )
     .await;
-    assert_eq!(response.status(), StatusCode::FOUND);
+    assert_eq!(
+        response.status(),
+        StatusCode::FOUND,
+        "approving consent redirects to the application"
+    );
     let location = response
         .headers()
         .get(header::LOCATION)
-        .unwrap()
+        .expect("the redirect carries a location")
         .to_str()
-        .unwrap()
+        .expect("the redirect location is valid ASCII")
         .to_string();
-    assert!(location.starts_with("https://supermarket.example/cb?code="));
-    assert!(location.ends_with("&state=abc"));
-    let code = location
+    assert!(
+        location.starts_with("https://supermarket.example/cb?code="),
+        "the redirect carries the authorization code, got {location}"
+    );
+    assert!(
+        location.ends_with("&state=abc"),
+        "the redirect echoes the state, got {location}"
+    );
+    location
         .split("code=")
         .nth(1)
-        .unwrap()
+        .expect("the redirect carries the code parameter")
         .split('&')
         .next()
-        .unwrap()
-        .to_string();
+        .expect("the code parameter is delimited")
+        .to_string()
+}
 
+/// Exchanges the authorization code for an access/refresh token pair.
+async fn exchange_code_for_token(
+    app: &Router,
+    application: &microwave_store::OAuthApplication,
+    code: &str,
+) -> Value {
     let body = format!(
         "grant_type=authorization_code&code={code}&client_id={}&client_secret={}&redirect_uri={}",
         application.uid, application.secret, "https://supermarket.example/cb"
     );
     let response = request(
-        &app,
+        app,
         "POST",
         "/id/oauth/token",
         &body,
@@ -451,20 +536,32 @@ async fn authorization_code_token_refresh_and_revoke_flow() {
         &[],
     )
     .await;
-    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        response.status(),
+        StatusCode::OK,
+        "the code exchange must succeed"
+    );
     let token = body_json(response).await;
-    let access_token = token["access_token"].as_str().unwrap().to_string();
-    let refresh_token = token["refresh_token"].as_str().unwrap().to_string();
-    assert_eq!(token["token_type"], "bearer");
-    assert_eq!(token["scope"], "read");
+    assert_eq!(token["token_type"], "bearer", "the token is a bearer token");
+    assert_eq!(
+        token["scope"], "read",
+        "the token carries the granted scope"
+    );
+    token
+}
 
-    // A code is single-use.
+/// A code is single-use.
+async fn assert_authorization_code_is_single_use(
+    app: &Router,
+    application: &microwave_store::OAuthApplication,
+    code: &str,
+) {
     let replay = format!(
         "grant_type=authorization_code&code={code}&client_id={}&client_secret={}&redirect_uri={}",
         application.uid, application.secret, "https://supermarket.example/cb"
     );
     let response = request(
-        &app,
+        app,
         "POST",
         "/id/oauth/token",
         &replay,
@@ -472,11 +569,18 @@ async fn authorization_code_token_refresh_and_revoke_flow() {
         &[],
     )
     .await;
-    assert_eq!(body_json(response).await["error"], "invalid_grant");
+    let body = body_json(response).await;
+    assert_eq!(
+        body["error"], "invalid_grant",
+        "a replayed code is rejected, got {body}"
+    );
+}
 
+/// The access token reads the profile and organization endpoints of its owner.
+async fn assert_token_grants_identity(app: &Router, access_token: &str) {
     let bearer = format!("Bearer {access_token}");
     let response = request(
-        &app,
+        app,
         "GET",
         "/id/v1/me",
         "",
@@ -484,13 +588,20 @@ async fn authorization_code_token_refresh_and_revoke_flow() {
         &[(header::AUTHORIZATION.as_str(), bearer)],
     )
     .await;
-    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        response.status(),
+        StatusCode::OK,
+        "the access token reads /id/v1/me"
+    );
     let me = body_json(response).await;
-    assert_eq!(me["username"], "alice");
-    assert_eq!(me["email"], "alice@example.com");
+    assert_eq!(me["username"], "alice", "the token belongs to alice");
+    assert_eq!(
+        me["email"], "alice@example.com",
+        "the profile carries the account email"
+    );
 
     let response = request(
-        &app,
+        app,
         "GET",
         "/id/v1/me/organizations",
         "",
@@ -501,12 +612,19 @@ async fn authorization_code_token_refresh_and_revoke_flow() {
         )],
     )
     .await;
-    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        response.status(),
+        StatusCode::OK,
+        "the access token lists the owner organizations"
+    );
     let organizations = body_json(response).await;
-    assert_eq!(organizations[0]["name"], "acme");
+    assert_eq!(
+        organizations[0]["name"], "acme",
+        "alice belongs to the acme organization"
+    );
 
     let response = request(
-        &app,
+        app,
         "GET",
         "/id/v1/users/alice",
         "",
@@ -517,15 +635,44 @@ async fn authorization_code_token_refresh_and_revoke_flow() {
         )],
     )
     .await;
-    assert_eq!(response.status(), StatusCode::OK);
-    assert_eq!(body_json(response).await["username"], "alice");
+    assert_eq!(
+        response.status(),
+        StatusCode::OK,
+        "the access token reads the owner profile"
+    );
+    assert_eq!(
+        body_json(response).await["username"],
+        "alice",
+        "the user document belongs to alice"
+    );
+}
 
+/// Refreshes the token, checks rotation, and revokes the grant in both
+/// directions.
+async fn exercise_refresh_and_revocation(
+    app: &Router,
+    application: &microwave_store::OAuthApplication,
+    access_token: &str,
+    refresh_token: &str,
+) {
+    let refreshed =
+        refresh_and_assert_rotation(app, application, access_token, refresh_token).await;
+    revoke_and_assert_dead(app, application, &refreshed).await;
+}
+
+/// Refreshing rotates the pair and kills the previous refresh token.
+async fn refresh_and_assert_rotation(
+    app: &Router,
+    application: &microwave_store::OAuthApplication,
+    access_token: &str,
+    refresh_token: &str,
+) -> Value {
     let body = format!(
         "grant_type=refresh_token&refresh_token={refresh_token}&client_id={}&client_secret={}",
         application.uid, application.secret
     );
     let response = request(
-        &app,
+        app,
         "POST",
         "/id/oauth/token",
         &body,
@@ -533,10 +680,19 @@ async fn authorization_code_token_refresh_and_revoke_flow() {
         &[],
     )
     .await;
-    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        response.status(),
+        StatusCode::OK,
+        "refreshing the token must succeed"
+    );
     let refreshed = body_json(response).await;
-    let refreshed_token = refreshed["access_token"].as_str().unwrap().to_string();
-    assert_ne!(refreshed_token, access_token);
+    let refreshed_token = refreshed["access_token"]
+        .as_str()
+        .expect("the refreshed response carries an access token");
+    assert_ne!(
+        refreshed_token, access_token,
+        "refreshing rotates the access token"
+    );
 
     // The rotated refresh token is dead.
     let stale = format!(
@@ -544,7 +700,7 @@ async fn authorization_code_token_refresh_and_revoke_flow() {
         application.uid, application.secret
     );
     let response = request(
-        &app,
+        app,
         "POST",
         "/id/oauth/token",
         &stale,
@@ -552,14 +708,31 @@ async fn authorization_code_token_refresh_and_revoke_flow() {
         &[],
     )
     .await;
-    assert_eq!(body_json(response).await["error"], "invalid_grant");
+    let body = body_json(response).await;
+    assert_eq!(
+        body["error"], "invalid_grant",
+        "the rotated refresh token is dead, got {body}"
+    );
+    refreshed
+}
 
+/// Revoking the access token kills the token and the refresh token of its
+/// grant.
+async fn revoke_and_assert_dead(
+    app: &Router,
+    application: &microwave_store::OAuthApplication,
+    refreshed: &Value,
+) {
+    let refreshed_token = refreshed["access_token"]
+        .as_str()
+        .expect("the refreshed response carries an access token")
+        .to_string();
     let body = format!(
         "token={refreshed_token}&client_id={}&client_secret={}",
         application.uid, application.secret
     );
     let response = request(
-        &app,
+        app,
         "POST",
         "/id/oauth/revoke",
         &body,
@@ -567,10 +740,14 @@ async fn authorization_code_token_refresh_and_revoke_flow() {
         &[],
     )
     .await;
-    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        response.status(),
+        StatusCode::OK,
+        "revoking the token must succeed"
+    );
 
     let response = request(
-        &app,
+        app,
         "GET",
         "/id/v1/me",
         "",
@@ -581,16 +758,23 @@ async fn authorization_code_token_refresh_and_revoke_flow() {
         )],
     )
     .await;
-    assert_eq!(response.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        response.status(),
+        StatusCode::UNAUTHORIZED,
+        "the revoked access token no longer authenticates"
+    );
 
     // Revoking the access token also kills the refresh token of its grant.
-    let revoked_refresh = refreshed["refresh_token"].as_str().unwrap().to_string();
+    let revoked_refresh = refreshed["refresh_token"]
+        .as_str()
+        .expect("the refreshed response carries a refresh token")
+        .to_string();
     let body = format!(
         "grant_type=refresh_token&refresh_token={revoked_refresh}&client_id={}&client_secret={}",
         application.uid, application.secret
     );
     let response = request(
-        &app,
+        app,
         "POST",
         "/id/oauth/token",
         &body,
@@ -598,7 +782,11 @@ async fn authorization_code_token_refresh_and_revoke_flow() {
         &[],
     )
     .await;
-    assert_eq!(body_json(response).await["error"], "invalid_grant");
+    let body = body_json(response).await;
+    assert_eq!(
+        body["error"], "invalid_grant",
+        "revoking the access token kills its refresh token, got {body}"
+    );
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 8)]
@@ -608,7 +796,12 @@ async fn authorization_code_is_exchanged_at_most_once_under_concurrency() {
     let application = fixture
         .state
         .sqlite()
-        .create_oauth_application("Concurrent", "https://supermarket.example/cb", "read", true)
+        .create_oauth_application(
+            "Concurrent",
+            "https://supermarket.example/cb",
+            "read",
+            Confidential::Yes,
+        )
         .unwrap();
     let alice = fixture.state.sqlite().find_user("alice").unwrap().unwrap();
     let grant = fixture
@@ -663,7 +856,12 @@ async fn expired_authorization_code_is_burned() {
     let application = fixture
         .state
         .sqlite()
-        .create_oauth_application("Expired", "https://supermarket.example/cb", "read", true)
+        .create_oauth_application(
+            "Expired",
+            "https://supermarket.example/cb",
+            "read",
+            Confidential::Yes,
+        )
         .unwrap();
     let alice = fixture.state.sqlite().find_user("alice").unwrap().unwrap();
     let grant = fixture
@@ -707,12 +905,22 @@ async fn wrong_client_does_not_burn_the_code_or_refresh_token() {
     let owner = fixture
         .state
         .sqlite()
-        .create_oauth_application("Owner", "https://owner.example/cb", "read", true)
+        .create_oauth_application(
+            "Owner",
+            "https://owner.example/cb",
+            "read",
+            Confidential::Yes,
+        )
         .unwrap();
     let other = fixture
         .state
         .sqlite()
-        .create_oauth_application("Other", "https://other.example/cb", "read", true)
+        .create_oauth_application(
+            "Other",
+            "https://other.example/cb",
+            "read",
+            Confidential::Yes,
+        )
         .unwrap();
     let alice = fixture.state.sqlite().find_user("alice").unwrap().unwrap();
     let grant = fixture
@@ -900,8 +1108,8 @@ async fn changes_password_and_regenerates_a_key() {
 
 #[tokio::test]
 async fn regen_key_takes_a_keypair_from_the_cache() {
-    let fixture = fixture_with_keygen(1, 0, true).await;
-    let keygen = fixture.state.keygen.clone();
+    let fixture = fixture_with_keygen(1, 0, WarmUp::Warm).await;
+    let keygen = Arc::clone(&fixture.state.keygen);
     assert_eq!(keygen.status().cached, 1);
     let app = app(&fixture);
     let (_, session) = sign_in(&app, "alice", PASSWORD).await;
@@ -1126,11 +1334,21 @@ async fn pedant_signin_profile_show_update_password_and_key_reset_flow() {
         .unwrap();
     let app = app(&fixture);
 
-    let (pre_session, token, _) = signin_page(&app).await;
+    let cookie = pedant_callback_to_applications(&app).await;
+    let profile_csrf = assert_profile_renders_names(&app, &cookie).await;
+    update_profile_names(&fixture, &app, &cookie, &profile_csrf).await;
+    let cookie = change_password(&app, &cookie, &profile_csrf).await;
+    regen_key_returns_a_fresh_pem(&fixture, &app, &cookie).await;
+}
+
+/// Pedant's sign-in callback lands on the authorized-applications page and
+/// returns the authenticated cookie.
+async fn pedant_callback_to_applications(app: &Router) -> String {
+    let (pre_session, token, _) = signin_page(app).await;
     let body =
         format!("username=alice&password={PASSWORD}&authenticity_token={token}&commit=Sign+In");
     let response = request(
-        &app,
+        app,
         "POST",
         "/id/auth/chef/callback",
         &body,
@@ -1138,37 +1356,69 @@ async fn pedant_signin_profile_show_update_password_and_key_reset_flow() {
         &[(header::COOKIE.as_str(), pre_session)],
     )
     .await;
-    assert_eq!(response.status(), StatusCode::FOUND);
     assert_eq!(
-        response.headers().get(header::LOCATION).unwrap(),
-        "/id/oauth/authorized_applications"
+        response.status(),
+        StatusCode::FOUND,
+        "sign-in should redirect"
     );
-    let cookie = cookie_from(&response);
+    assert_eq!(
+        response
+            .headers()
+            .get(header::LOCATION)
+            .expect("the redirect carries a location"),
+        "/id/oauth/authorized_applications",
+        "sign-in lands on the authorized-applications page"
+    );
+    cookie_from(&response)
+}
 
-    // GET /id/profile: Pedant matches value-before-id inputs and the signed-in
-    // banner.
+/// GET /id/profile: Pedant matches value-before-id inputs and the signed-in
+/// banner. Returns the profile CSRF token.
+async fn assert_profile_renders_names(app: &Router, cookie: &str) -> String {
     let response = request(
-        &app,
+        app,
         "GET",
         "/id/profile",
         "",
         "",
         &[
             ("accept", "text/html".to_string()),
-            (header::COOKIE.as_str(), cookie.clone()),
+            (header::COOKIE.as_str(), cookie.to_string()),
         ],
     )
     .await;
-    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        response.status(),
+        StatusCode::OK,
+        "the profile page must answer 200"
+    );
     let html = body_text(response).await;
-    assert!(html.contains("Signed in as: alice"));
+    assert!(
+        html.contains("Signed in as: alice"),
+        "the profile page names the signed-in user"
+    );
     let profile_csrf = csrf_token_from(&html);
-    assert!(html.contains("value=\"Alice\" id=\"user_first_name\""));
-    assert!(html.contains("value=\"Q\" id=\"user_middle_name\""));
-    assert!(html.contains("value=\"Liddell\" id=\"user_last_name\""));
-    assert!(html.contains("value=\"alice@example.com\" id=\"user_email\""));
+    assert!(
+        html.contains("value=\"Alice\" id=\"user_first_name\""),
+        "the profile page renders the first name before the id"
+    );
+    assert!(
+        html.contains("value=\"Q\" id=\"user_middle_name\""),
+        "the profile page renders the middle name before the id"
+    );
+    assert!(
+        html.contains("value=\"Liddell\" id=\"user_last_name\""),
+        "the profile page renders the last name before the id"
+    );
+    assert!(
+        html.contains("value=\"alice@example.com\" id=\"user_email\""),
+        "the profile page renders the email before the id"
+    );
+    profile_csrf
+}
 
-    // POST /id/profile with _method=PUT: names update, email is left alone.
+/// POST /id/profile with `_method=PUT`: names update, email is left alone.
+async fn update_profile_names(fixture: &Fixture, app: &Router, cookie: &str, profile_csrf: &str) {
     let body = format!(
         "_method=PUT&authenticity_token={profile_csrf}\
                 &user%5Bfirst_name%5D=ALICE-FIRST\
@@ -1177,107 +1427,178 @@ async fn pedant_signin_profile_show_update_password_and_key_reset_flow() {
                 &commit=Save+Changes"
     );
     let response = request(
-        &app,
+        app,
         "POST",
         "/id/profile",
         &body,
         "application/x-www-form-urlencoded",
         &[
             ("accept", "text/html".to_string()),
-            (header::COOKIE.as_str(), cookie.clone()),
+            (header::COOKIE.as_str(), cookie.to_string()),
         ],
     )
     .await;
-    assert_eq!(response.status(), StatusCode::FOUND);
     assert_eq!(
-        response.headers().get(header::LOCATION).unwrap(),
-        "/id/profile"
+        response.status(),
+        StatusCode::FOUND,
+        "saving the profile redirects"
     );
-    let user = fixture.state.sqlite().find_user("alice").unwrap().unwrap();
-    assert_eq!(user.first_name.as_deref(), Some("ALICE-FIRST"));
-    assert_eq!(user.middle_name.as_deref(), Some("ALICE-MIDDLE"));
-    assert_eq!(user.last_name.as_deref(), Some("ALICE-LAST"));
-    assert_eq!(user.email.as_deref(), Some("alice@example.com"));
+    assert_eq!(
+        response
+            .headers()
+            .get(header::LOCATION)
+            .expect("the redirect carries a location"),
+        "/id/profile",
+        "saving the profile lands back on the profile page"
+    );
+    let user = fixture
+        .state
+        .sqlite()
+        .find_user("alice")
+        .expect("the user lookup runs")
+        .expect("alice exists");
+    assert_eq!(
+        user.first_name.as_deref(),
+        Some("ALICE-FIRST"),
+        "the first name is updated"
+    );
+    assert_eq!(
+        user.middle_name.as_deref(),
+        Some("ALICE-MIDDLE"),
+        "the middle name is updated"
+    );
+    assert_eq!(
+        user.last_name.as_deref(),
+        Some("ALICE-LAST"),
+        "the last name is updated"
+    );
+    assert_eq!(
+        user.email.as_deref(),
+        Some("alice@example.com"),
+        "the email is left alone"
+    );
     // Upstream's oc-id profile update round-trips the key with a second
     // trailing newline; Pedant asserts that exact shape.
     let key_after_update = fixture
         .state
         .sqlite()
         .find_actor_key(&user.id, ActorType::User, "default")
-        .unwrap()
-        .unwrap();
-    assert!(key_after_update.public_key.ends_with("\n\n"));
+        .expect("the key lookup runs")
+        .expect("alice has a default key");
+    assert!(
+        key_after_update.public_key.ends_with("\n\n"),
+        "the profile update round-trips the key with a trailing newline"
+    );
     assert_eq!(
         key_after_update.public_key.trim_end(),
-        support::PUBLIC_KEY.trim_end()
+        support::PUBLIC_KEY.trim_end(),
+        "the profile update keeps the public key"
     );
+}
 
-    // POST /id/profile/password with _method=PUT.
+/// POST /id/profile/password with `_method=PUT` rotates the password and
+/// returns the cookie of the session opened with the new password.
+async fn change_password(app: &Router, cookie: &str, profile_csrf: &str) -> String {
     let body = format!(
         "_method=PUT&current_password={PASSWORD}&new_password=barfoo\
          &password_confirmation=barfoo&authenticity_token={profile_csrf}"
     );
     let response = request(
-        &app,
+        app,
         "POST",
         "/id/profile/password",
         &body,
         "application/x-www-form-urlencoded",
         &[
             ("accept", "text/html".to_string()),
-            (header::COOKIE.as_str(), cookie.clone()),
+            (header::COOKIE.as_str(), cookie.to_string()),
         ],
     )
     .await;
-    assert_eq!(response.status(), StatusCode::FOUND);
     assert_eq!(
-        response.headers().get(header::LOCATION).unwrap(),
-        "/id/profile"
+        response.status(),
+        StatusCode::FOUND,
+        "changing the password redirects"
     );
-    let (status, session) = sign_in(&app, "alice", "barfoo").await;
-    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        response
+            .headers()
+            .get(header::LOCATION)
+            .expect("the redirect carries a location"),
+        "/id/profile",
+        "changing the password lands back on the profile page"
+    );
+    let (status, session) = sign_in(app, "alice", "barfoo").await;
+    assert_eq!(status, StatusCode::OK, "the new password authenticates");
     // The password change invalidated the old session.
-    let cookie = cookie_from(&session);
+    cookie_from(&session)
+}
 
+/// POST `/id/profile/regen_key` returns a fresh PEM attachment and stores it.
+async fn regen_key_returns_a_fresh_pem(fixture: &Fixture, app: &Router, cookie: &str) {
     // The new session has its own CSRF token; scrape it before the reset.
     let response = request(
-        &app,
+        app,
         "GET",
         "/id/profile",
         "",
         "",
         &[
             ("accept", "text/html".to_string()),
-            (header::COOKIE.as_str(), cookie.clone()),
+            (header::COOKIE.as_str(), cookie.to_string()),
         ],
     )
     .await;
-    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        response.status(),
+        StatusCode::OK,
+        "the profile page must answer 200"
+    );
     let profile_csrf = csrf_token_from(&body_text(response).await);
 
-    // POST /id/profile/regen_key returns a fresh PEM attachment.
     let response = request(
-        &app,
+        app,
         "POST",
         "/id/profile/regen_key",
         &format!("authenticity_token={profile_csrf}&commit=Get+a+New+Key"),
         "application/x-www-form-urlencoded",
         &[
             ("accept", "text/html".to_string()),
-            (header::COOKIE.as_str(), cookie.clone()),
+            (header::COOKIE.as_str(), cookie.to_string()),
         ],
     )
     .await;
-    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        response.status(),
+        StatusCode::OK,
+        "regenerating the key must succeed"
+    );
     let private_key = body_text(response).await;
-    assert!(private_key.contains("BEGIN PRIVATE KEY"));
+    assert!(
+        private_key.contains("BEGIN PRIVATE KEY"),
+        "the response carries a PEM private key"
+    );
     let stored_key = fixture
         .state
         .sqlite()
-        .find_actor_key(&user.id, ActorType::User, "default")
-        .unwrap()
-        .unwrap();
-    assert_ne!(stored_key.public_key, support::PUBLIC_KEY);
+        .find_actor_key(
+            &fixture
+                .state
+                .sqlite()
+                .find_user("alice")
+                .expect("the user lookup runs")
+                .expect("alice exists")
+                .id,
+            ActorType::User,
+            "default",
+        )
+        .expect("the key lookup runs")
+        .expect("alice has a default key");
+    assert_ne!(
+        stored_key.public_key,
+        support::PUBLIC_KEY,
+        "regenerating the key replaces the stored public key"
+    );
 }
 
 #[tokio::test]
@@ -1334,7 +1655,12 @@ async fn authorization_rejects_a_scope_the_client_did_not_register() {
     let application = fixture
         .state
         .sqlite()
-        .create_oauth_application("ReadOnly", "https://readonly.example/cb", "read", false)
+        .create_oauth_application(
+            "ReadOnly",
+            "https://readonly.example/cb",
+            "read",
+            Confidential::No,
+        )
         .unwrap();
 
     let path = format!(
@@ -1357,7 +1683,7 @@ async fn confidential_client_must_authenticate_to_revoke() {
             "Supermarket",
             "https://supermarket.example/cb",
             "read",
-            true,
+            Confidential::Yes,
         )
         .unwrap();
 

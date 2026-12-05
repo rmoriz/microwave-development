@@ -1,3 +1,6 @@
+//! Request rate limits: global saturation, per-source and per-organization
+//! bucket isolation, and the disabled switch.
+
 mod support;
 
 use axum::body::Body;
@@ -20,7 +23,8 @@ fn config() -> Config {
 }
 
 fn peer(request: &mut Request<Body>, address: &str) {
-    let peer: SocketAddr = SocketAddr::new(address.parse().unwrap(), 0);
+    let peer: SocketAddr =
+        SocketAddr::new(address.parse().expect("the test peer address parses"), 0);
     request.extensions_mut().insert(ConnectInfo(peer));
 }
 
@@ -434,7 +438,7 @@ const BOOKSHELF_SECRET: &str = "test-secret";
 fn bookshelf_path(checksum: &str, method: &str) -> String {
     let expires_at = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
+        .expect("the wall clock is after the Unix epoch")
         .as_secs()
         + 900;
     let token = microwave_objectstore::bookshelf_token(
@@ -461,10 +465,10 @@ async fn bookshelf_send(
                 .method(method)
                 .uri(path)
                 .body(Body::from(body.to_vec()))
-                .unwrap(),
+                .expect("the bookshelf request builder accepts the method and URI"),
         )
         .await
-        .unwrap()
+        .expect("the router handles the bookshelf request")
 }
 
 #[tokio::test]

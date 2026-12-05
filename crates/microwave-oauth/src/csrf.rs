@@ -8,7 +8,7 @@ use std::str::FromStr;
 
 /// Reject cross-site form submissions that could ride an existing session
 /// cookie. JSON/API requests and non-cookie OAuth endpoints are unchanged.
-pub async fn require_same_origin(request: Request, next: Next) -> Response {
+pub(crate) async fn require_same_origin(request: Request, next: Next) -> Response {
     if is_cookie_form_write(
         request.method().as_str(),
         request.uri().path(),

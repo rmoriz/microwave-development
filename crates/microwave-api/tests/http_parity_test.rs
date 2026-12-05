@@ -21,7 +21,9 @@ use microwave_api::AppState;
 use microwave_config::{Config, DatabaseDriver};
 use microwave_crypto::SignVersion;
 use microwave_objectstore::{LocalObjectStore, ObjectStore};
-use microwave_store::{ActorType, MetadataStore, SqliteStore, StoreError};
+use microwave_store::{
+    ActorType, Admin, Confidential, Frozen, MetadataStore, RefreshToken, SqliteStore, StoreError,
+};
 use microwave_store_postgres::PostgresStore;
 use serde_json::{json, Map, Value};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -79,6 +81,10 @@ impl CleanupGuard {
 }
 
 impl Drop for CleanupGuard {
+    #[expect(
+        clippy::print_stderr,
+        reason = "panic-path cleanup diagnostics must reach the test log; no subscriber is guaranteed"
+    )]
     fn drop(&mut self) {
         if !self.armed.load(Ordering::SeqCst) {
             return;
@@ -110,10 +116,17 @@ impl Drop for CleanupGuard {
 }
 
 impl Harness {
-    async fn sqlite(run: String) -> Self {
+    fn sqlite(run: String) -> Self {
         let sqlite = Arc::new(SqliteStore::open_in_memory().expect("open in-memory SQLite store"));
         let pivotal = sqlite
-            .create_user("pivotal", "pivotal@example.com", "bcrypt", "h", "s", true)
+            .create_user(
+                "pivotal",
+                "pivotal@example.com",
+                "bcrypt",
+                "h",
+                "s",
+                Admin::Yes,
+            )
             .expect("create pivotal");
         sqlite
             .add_actor_key(&pivotal.id, ActorType::User, "default", support::PUBLIC_KEY)
@@ -123,7 +136,7 @@ impl Harness {
         config.object_store.secret = Some("http-parity-secret".into());
         let object_dir = tempfile::tempdir().expect("create object-store temp dir");
         let object_store = object_store(&object_dir, &config);
-        let state = AppState::from_sqlite(sqlite.clone(), Arc::new(config), object_store)
+        let state = AppState::from_sqlite(Arc::clone(&sqlite), Arc::new(config), object_store)
             .expect("build SQLite app state");
         let store: Arc<dyn MetadataStore> = sqlite;
 
@@ -170,7 +183,7 @@ impl Harness {
         config.object_store.secret = Some("http-parity-secret".into());
         let object_dir = tempfile::tempdir().expect("create object-store temp dir");
         let object_store = object_store(&object_dir, &config);
-        let state = AppState::new(store.clone(), Arc::new(config), object_store)
+        let state = AppState::new(Arc::clone(&store), Arc::new(config), object_store)
             .expect("build PostgreSQL app state");
 
         let cleanup_guard = CleanupGuard::new(run.clone(), Some(url));
@@ -292,7 +305,11 @@ impl Harness {
         let response = self
             .app
             .clone()
-            .oneshot(builder.body(Body::from(body.to_vec())).unwrap())
+            .oneshot(
+                builder
+                    .body(Body::from(body.to_vec()))
+                    .expect("build anonymous test request"),
+            )
             .await
             .expect("router handles anonymous request");
         Step::from_response(label, response).await
@@ -308,7 +325,7 @@ impl Harness {
                     .method(method)
                     .uri(path)
                     .body(Body::from(body.to_vec()))
-                    .unwrap(),
+                    .expect("build bookshelf test request"),
             )
             .await
             .expect("router handles bookshelf request");
@@ -323,6 +340,10 @@ impl Harness {
     }
 }
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "one linear cleanup pass over every collection whose order must stay visible"
+)]
 async fn cleanup_store(store: &dyn MetadataStore, run: &str) -> Result<(), String> {
     let orgs = store
         .list_orgs()
@@ -496,7 +517,12 @@ fn object_store(object_dir: &TempDir, config: &Config) -> Arc<dyn ObjectStore + 
     ))
 }
 
+#[expect(
+    clippy::print_stderr,
+    reason = "the skip notice is the visible test result when no PostgreSQL URL is configured"
+)]
 fn test_postgres_url() -> Option<String> {
+    static WARN: Once = Once::new();
     let required = std::env::var("MICROWAVE_REQUIRE_POSTGRES")
         .is_ok_and(|value| value == "1" || value.eq_ignore_ascii_case("true"));
     let Some(value) = std::env::var_os("MICROWAVE_TEST_POSTGRES_URL") else {
@@ -505,7 +531,6 @@ fn test_postgres_url() -> Option<String> {
             "MICROWAVE_REQUIRE_POSTGRES is set but MICROWAVE_TEST_POSTGRES_URL is \
              missing; provide a PostgreSQL URL or unset the requirement"
         );
-        static WARN: Once = Once::new();
         WARN.call_once(|| {
             eprintln!(
                 "SKIP: MICROWAVE_TEST_POSTGRES_URL is not set; the SQLite half of \
@@ -562,7 +587,14 @@ async fn prepare_pivotal(store: &dyn MetadataStore) -> microwave_store::User {
     match store.find_user("pivotal").await.expect("find superuser") {
         Some(user) => user,
         None => match store
-            .create_user("pivotal", "pivotal@example.com", "bcrypt", "h", "s", true)
+            .create_user(
+                "pivotal",
+                "pivotal@example.com",
+                "bcrypt",
+                "h",
+                "s",
+                Admin::Yes,
+            )
             .await
         {
             Ok(user) => user,
@@ -711,8 +743,8 @@ fn compare_transcripts(test: &str, sqlite: &[Step], postgres: &[Step]) {
             normalized_right,
             "{test}: HTTP parity mismatch for step '{}'\nSQLite: {}\nPostgreSQL: {}",
             right.label,
-            serde_json::to_string_pretty(&normalized_left).unwrap(),
-            serde_json::to_string_pretty(&normalized_right).unwrap()
+            serde_json::to_string_pretty(&normalized_left).expect("format SQLite transcript"),
+            serde_json::to_string_pretty(&normalized_right).expect("format PostgreSQL transcript")
         );
     }
 }
@@ -741,12 +773,7 @@ fn normalize_value(value: &Value, key: Option<&str>) -> Value {
         ),
         Value::String(text) => Value::String(normalize_scalar(text, key)),
         Value::Number(_) if key == Some("id") => Value::String("<id>".into()),
-        Value::Number(_)
-            if matches!(
-                key,
-                Some("create_time") | Some("created_at") | Some("updated_at")
-            ) =>
-        {
+        Value::Number(_) if matches!(key, Some("create_time" | "created_at" | "updated_at")) => {
             Value::String("<timestamp>".into())
         }
         other => other.clone(),
@@ -759,9 +786,9 @@ fn normalize_scalar(text: &str, key: Option<&str>) -> String {
         Some("public_key") if text.contains("BEGIN") => "<public_key>".into(),
         Some("secret") => "<secret>".into(),
         Some("uid") => "<uid>".into(),
-        Some("access_token") | Some("refresh_token") => "<token>".into(),
-        Some("create_time") | Some("created_at") | Some("updated_at") => "<timestamp>".into(),
-        Some("sandbox_id") | Some("guid") => "<id>".into(),
+        Some("access_token" | "refresh_token") => "<token>".into(),
+        Some("create_time" | "created_at" | "updated_at") => "<timestamp>".into(),
+        Some("sandbox_id" | "guid") => "<id>".into(),
         Some("id") if is_hex_id(text) => "<id>".into(),
         _ => normalize_string(text),
     }
@@ -797,10 +824,7 @@ fn replace_path_id(text: &str, marker: &str) -> String {
         let end = index + marker.len();
         out.push_str(&rest[..end]);
         let after = &rest[end..];
-        let length = after
-            .bytes()
-            .take_while(|byte| byte.is_ascii_hexdigit())
-            .count();
+        let length = after.bytes().take_while(u8::is_ascii_hexdigit).count();
         if length == 32 {
             out.push_str("<id>");
             rest = &after[length..];
@@ -840,10 +864,7 @@ fn normalize_numeric_ids(text: &str) -> String {
         let end = index + "oauth application ".len();
         out.push_str(&rest[..end]);
         let after = &rest[end..];
-        let length = after
-            .bytes()
-            .take_while(|byte| byte.is_ascii_digit())
-            .count();
+        let length = after.bytes().take_while(u8::is_ascii_digit).count();
         if length > 0 {
             out.push_str("<id>");
             rest = &after[length..];
@@ -894,13 +915,21 @@ async fn create_org(h: &Harness, org: &str) -> Step {
             "create organization",
             "POST",
             "/organizations",
-            &serde_json::to_vec(&body).unwrap(),
+            &serde_json::to_vec(&body).expect("serialize test request body"),
             "pivotal",
         )
         .await
         .expect_status(StatusCode::CREATED);
-    assert_eq!(step.json()["name"], org);
-    assert_eq!(step.json()["clientname"], format!("{org}-validator"));
+    assert_eq!(
+        step.json()["name"],
+        org,
+        "created organization does not echo its name"
+    );
+    assert_eq!(
+        step.json()["clientname"],
+        format!("{org}-validator"),
+        "organization creation does not provision the validator client"
+    );
     step
 }
 
@@ -919,12 +948,16 @@ async fn create_user(h: &Harness, username: &str) -> Step {
             "create user",
             "POST",
             "/users",
-            &serde_json::to_vec(&body).unwrap(),
+            &serde_json::to_vec(&body).expect("serialize test request body"),
             "pivotal",
         )
         .await
         .expect_status(StatusCode::CREATED);
-    assert_eq!(step.json()["uri"], format!("{BASE_URL}/users/{username}"));
+    assert_eq!(
+        step.json()["uri"],
+        format!("{BASE_URL}/users/{username}"),
+        "created user URI"
+    );
     step
 }
 
@@ -934,7 +967,7 @@ async fn add_user_to_org(h: &Harness, org: &str, username: &str) -> Step {
         "add organization member",
         "POST",
         &format!("/organizations/{org}/users"),
-        &serde_json::to_vec(&body).unwrap(),
+        &serde_json::to_vec(&body).expect("serialize test request body"),
         "pivotal",
     )
     .await
@@ -954,14 +987,15 @@ async fn create_node(h: &Harness, org: &str, name: &str, environment: &str) -> S
             "create node",
             "POST",
             &format!("/organizations/{org}/nodes"),
-            &serde_json::to_vec(&body).unwrap(),
+            &serde_json::to_vec(&body).expect("serialize test request body"),
             "pivotal",
         )
         .await
         .expect_status(StatusCode::CREATED);
     assert_eq!(
         step.json()["uri"],
-        format!("{BASE_URL}/organizations/{org}/nodes/{name}")
+        format!("{BASE_URL}/organizations/{org}/nodes/{name}"),
+        "created node URI"
     );
     step
 }
@@ -971,14 +1005,14 @@ async fn put_cookbook(h: &Harness, org: &str, name: &str, version: &str, manifes
         "put cookbook",
         "PUT",
         &format!("/organizations/{org}/cookbooks/{name}/{version}"),
-        &serde_json::to_vec(&manifest).unwrap(),
+        &serde_json::to_vec(&manifest).expect("serialize cookbook manifest"),
         "pivotal",
         "2",
     )
     .await
 }
 
-fn cookbook_manifest(name: &str, version: &str, dependencies: Value, files: Value) -> Value {
+fn cookbook_manifest(name: &str, version: &str, dependencies: &Value, files: &Value) -> Value {
     json!({
         "name": format!("{name}-{version}"),
         "cookbook_name": name,
@@ -1000,6 +1034,10 @@ fn cookbook_manifest(name: &str, version: &str, dependencies: Value, files: Valu
 // Scenario: users, organizations, clients and keys
 // ---------------------------------------------------------------------------
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "one ordered HTTP transcript; the recorded step order is what the parity check compares"
+)]
 async fn scenario_identity(h: &Harness) -> Vec<Step> {
     let org = h.org();
     let alice = h.name("alice");
@@ -1010,9 +1048,10 @@ async fn scenario_identity(h: &Harness) -> Vec<Step> {
     assert_eq!(
         step.json()["chef_key"]["public_key"]
             .as_str()
-            .unwrap()
+            .expect("created user public key is a string")
             .trim(),
-        support::PUBLIC_KEY.trim()
+        support::PUBLIC_KEY.trim(),
+        "created user does not carry the submitted public key"
     );
     steps.push(step);
 
@@ -1029,7 +1068,8 @@ async fn scenario_identity(h: &Harness) -> Vec<Step> {
         .expect_ok();
     assert_eq!(
         step.json(),
-        &json!({ alice.clone(): format!("{BASE_URL}/users/{alice}") })
+        &json!({ alice.clone(): format!("{BASE_URL}/users/{alice}") }),
+        "filtered user list does not contain exactly this run's user"
     );
     steps.push(step);
 
@@ -1043,8 +1083,16 @@ async fn scenario_identity(h: &Harness) -> Vec<Step> {
         )
         .await
         .expect_ok();
-    assert_eq!(step.json()["username"], alice);
-    assert_eq!(step.json()["first_name"], "Parity");
+    assert_eq!(
+        step.json()["username"],
+        alice,
+        "read user does not return the created username"
+    );
+    assert_eq!(
+        step.json()["first_name"],
+        "Parity",
+        "read user does not return the created first name"
+    );
     steps.push(step);
 
     let body = json!({
@@ -1059,18 +1107,20 @@ async fn scenario_identity(h: &Harness) -> Vec<Step> {
             "rename user",
             "PUT",
             &format!("/users/{alice}"),
-            &serde_json::to_vec(&body).unwrap(),
+            &serde_json::to_vec(&body).expect("serialize test request body"),
             "pivotal",
         )
         .await
         .expect_status(StatusCode::CREATED);
     assert_eq!(
         step.location.as_deref(),
-        Some(format!("{BASE_URL}/users/{alice_renamed}").as_str())
+        Some(format!("{BASE_URL}/users/{alice_renamed}").as_str()),
+        "rename does not return a Location header for the new name"
     );
     assert_eq!(
         step.json()["uri"],
-        format!("{BASE_URL}/users/{alice_renamed}")
+        format!("{BASE_URL}/users/{alice_renamed}"),
+        "rename does not return the new user URI"
     );
     steps.push(step);
 
@@ -1096,8 +1146,16 @@ async fn scenario_identity(h: &Harness) -> Vec<Step> {
         )
         .await
         .expect_ok();
-    assert_eq!(step.json()["username"], alice_renamed);
-    assert_eq!(step.json()["display_name"], "Alice Renamed");
+    assert_eq!(
+        step.json()["username"],
+        alice_renamed,
+        "renamed user is still readable under the old username"
+    );
+    assert_eq!(
+        step.json()["display_name"],
+        "Alice Renamed",
+        "rename did not persist the display name"
+    );
     steps.push(step);
 
     let body = json!({
@@ -1110,18 +1168,20 @@ async fn scenario_identity(h: &Harness) -> Vec<Step> {
             "create user key",
             "POST",
             &format!("/users/{alice_renamed}/keys"),
-            &serde_json::to_vec(&body).unwrap(),
+            &serde_json::to_vec(&body).expect("serialize test request body"),
             "pivotal",
         )
         .await
         .expect_status(StatusCode::CREATED);
     assert_eq!(
         step.location.as_deref(),
-        Some(format!("{BASE_URL}/users/{alice_renamed}/keys/alt").as_str())
+        Some(format!("{BASE_URL}/users/{alice_renamed}/keys/alt").as_str()),
+        "key creation does not return the new key location"
     );
     assert_eq!(
         step.json(),
-        &json!({ "uri": format!("{BASE_URL}/users/{alice_renamed}/keys/alt") })
+        &json!({ "uri": format!("{BASE_URL}/users/{alice_renamed}/keys/alt") }),
+        "key creation does not return the new key URI"
     );
     steps.push(step);
 
@@ -1135,10 +1195,18 @@ async fn scenario_identity(h: &Harness) -> Vec<Step> {
         )
         .await
         .expect_ok();
-    assert_eq!(step.json()["name"], "alt");
     assert_eq!(
-        step.json()["public_key"].as_str().unwrap().trim(),
-        support::PUBLIC_KEY.trim()
+        step.json()["name"],
+        "alt",
+        "read key does not return the key name"
+    );
+    assert_eq!(
+        step.json()["public_key"]
+            .as_str()
+            .expect("stored public key is a string")
+            .trim(),
+        support::PUBLIC_KEY.trim(),
+        "read key does not return the submitted public key"
     );
     steps.push(step);
 
@@ -1155,12 +1223,16 @@ async fn scenario_identity(h: &Harness) -> Vec<Step> {
     let mut names: Vec<&str> = step
         .json()
         .as_array()
-        .unwrap()
+        .expect("key list is an array")
         .iter()
-        .map(|key| key["name"].as_str().unwrap())
+        .map(|key| key["name"].as_str().expect("key name is a string"))
         .collect();
     names.sort_unstable();
-    assert_eq!(names, ["alt", "default"]);
+    assert_eq!(
+        names,
+        ["alt", "default"],
+        "key list does not contain both configured keys"
+    );
     steps.push(step);
 
     let step = h
@@ -1175,11 +1247,13 @@ async fn scenario_identity(h: &Harness) -> Vec<Step> {
         .expect_status(StatusCode::CREATED);
     assert_eq!(
         step.location.as_deref(),
-        Some(format!("{BASE_URL}/users/{alice_renamed}/keys/renamed").as_str())
+        Some(format!("{BASE_URL}/users/{alice_renamed}/keys/renamed").as_str()),
+        "key rename does not return the renamed key location"
     );
     assert_eq!(
         step.json(),
-        &json!({ "name": "renamed", "expiration_date": "2050-12-24T21:00:00Z" })
+        &json!({ "name": "renamed", "expiration_date": "2050-12-24T21:00:00Z" }),
+        "key rename response"
     );
     steps.push(step);
 
@@ -1193,7 +1267,11 @@ async fn scenario_identity(h: &Harness) -> Vec<Step> {
         )
         .await
         .expect_ok();
-    assert_eq!(step.json(), &json!({ "expiration_date": "infinity" }));
+    assert_eq!(
+        step.json(),
+        &json!({ "expiration_date": "infinity" }),
+        "key expiration update response"
+    );
     steps.push(step);
 
     let step = h
@@ -1206,7 +1284,11 @@ async fn scenario_identity(h: &Harness) -> Vec<Step> {
         )
         .await
         .expect_ok();
-    assert_eq!(step.json()["name"], "renamed");
+    assert_eq!(
+        step.json()["name"],
+        "renamed",
+        "key delete does not return the deleted key name"
+    );
     steps.push(step);
 
     let alice_id = h
@@ -1222,7 +1304,8 @@ async fn scenario_identity(h: &Harness) -> Vec<Step> {
             .await
             .expect("list user keys before delete")
             .len(),
-        1
+        1,
+        "user had more than the one remaining key before delete"
     );
 
     let step = h
@@ -1235,7 +1318,11 @@ async fn scenario_identity(h: &Harness) -> Vec<Step> {
         )
         .await
         .expect_ok();
-    assert_eq!(step.json(), &json!({}));
+    assert_eq!(
+        step.json(),
+        &json!({}),
+        "user delete does not return an empty object"
+    );
     assert!(
         h.store
             .find_actor_keys(&alice_id, ActorType::User)
@@ -1271,8 +1358,16 @@ async fn scenario_identity(h: &Harness) -> Vec<Step> {
         )
         .await
         .expect_ok();
-    assert_eq!(step.json()["name"], org);
-    assert_eq!(step.json()["full_name"], format!("Parity {org}"));
+    assert_eq!(
+        step.json()["name"],
+        org,
+        "read organization does not return its name"
+    );
+    assert_eq!(
+        step.json()["full_name"],
+        format!("Parity {org}"),
+        "read organization does not return its full name"
+    );
     steps.push(step);
 
     let body = json!({ "name": org, "full_name": "Parity Organization Updated" });
@@ -1281,12 +1376,16 @@ async fn scenario_identity(h: &Harness) -> Vec<Step> {
             "update organization",
             "PUT",
             &format!("/organizations/{org}"),
-            &serde_json::to_vec(&body).unwrap(),
+            &serde_json::to_vec(&body).expect("serialize test request body"),
             "pivotal",
         )
         .await
         .expect_ok();
-    assert_eq!(step.json(), &body);
+    assert_eq!(
+        step.json(),
+        &body,
+        "organization update response does not echo the submitted document"
+    );
     steps.push(step);
 
     let body = json!({
@@ -1299,21 +1398,23 @@ async fn scenario_identity(h: &Harness) -> Vec<Step> {
             "create client",
             "POST",
             &format!("/organizations/{org}/clients"),
-            &serde_json::to_vec(&body).unwrap(),
+            &serde_json::to_vec(&body).expect("serialize test request body"),
             "pivotal",
         )
         .await
         .expect_status(StatusCode::CREATED);
     assert_eq!(
         step.json()["uri"],
-        format!("{BASE_URL}/organizations/{org}/clients/web1")
+        format!("{BASE_URL}/organizations/{org}/clients/web1"),
+        "created client URI"
     );
     assert_eq!(
         step.json()["chef_key"]["public_key"]
             .as_str()
-            .unwrap()
+            .expect("created client public key is a string")
             .trim(),
-        support::PUBLIC_KEY.trim()
+        support::PUBLIC_KEY.trim(),
+        "created client does not carry the submitted public key"
     );
     steps.push(step);
 
@@ -1327,9 +1428,15 @@ async fn scenario_identity(h: &Harness) -> Vec<Step> {
         )
         .await
         .expect_ok();
-    let clients = step.json().as_object().unwrap();
-    assert!(clients.contains_key("web1"));
-    assert!(clients.contains_key(&format!("{org}-validator")));
+    let clients = step.json().as_object().expect("client list is an object");
+    assert!(
+        clients.contains_key("web1"),
+        "client list is missing the created client: {clients:?}"
+    );
+    assert!(
+        clients.contains_key(&format!("{org}-validator")),
+        "client list is missing the provisioned validator: {clients:?}"
+    );
     steps.push(step);
 
     let step = h
@@ -1342,8 +1449,16 @@ async fn scenario_identity(h: &Harness) -> Vec<Step> {
         )
         .await
         .expect_ok();
-    assert_eq!(step.json()["name"], "web1");
-    assert_eq!(step.json()["orgname"], org);
+    assert_eq!(
+        step.json()["name"],
+        "web1",
+        "read client does not return its name"
+    );
+    assert_eq!(
+        step.json()["orgname"],
+        org,
+        "read client does not return its organization"
+    );
     steps.push(step);
 
     let body = json!({
@@ -1356,14 +1471,15 @@ async fn scenario_identity(h: &Harness) -> Vec<Step> {
             "create client key",
             "POST",
             &format!("/organizations/{org}/clients/web1/keys"),
-            &serde_json::to_vec(&body).unwrap(),
+            &serde_json::to_vec(&body).expect("serialize test request body"),
             "pivotal",
         )
         .await
         .expect_status(StatusCode::CREATED);
     assert_eq!(
         step.location.as_deref(),
-        Some(format!("{BASE_URL}/organizations/{org}/clients/web1/keys/alt").as_str())
+        Some(format!("{BASE_URL}/organizations/{org}/clients/web1/keys/alt").as_str()),
+        "client key creation does not return the new key location"
     );
     steps.push(step);
 
@@ -1377,7 +1493,14 @@ async fn scenario_identity(h: &Harness) -> Vec<Step> {
         )
         .await
         .expect_ok();
-    assert_eq!(step.json().as_array().unwrap().len(), 2);
+    assert_eq!(
+        step.json()
+            .as_array()
+            .expect("client key list is an array")
+            .len(),
+        2,
+        "client key list does not contain the default and added key"
+    );
     steps.push(step);
 
     let step = h
@@ -1390,7 +1513,11 @@ async fn scenario_identity(h: &Harness) -> Vec<Step> {
         )
         .await
         .expect_ok();
-    assert_eq!(step.json()["name"], "alt");
+    assert_eq!(
+        step.json()["name"],
+        "alt",
+        "client key delete does not return the deleted key name"
+    );
     steps.push(step);
 
     let step = h
@@ -1403,8 +1530,16 @@ async fn scenario_identity(h: &Harness) -> Vec<Step> {
         )
         .await
         .expect_status(StatusCode::CREATED);
-    assert_eq!(step.json()["name"], "web2");
-    assert_eq!(step.json()["private_key"], false);
+    assert_eq!(
+        step.json()["name"],
+        "web2",
+        "client rename does not return the new name"
+    );
+    assert_eq!(
+        step.json()["private_key"],
+        false,
+        "client rename must not hand out the private key"
+    );
     steps.push(step);
 
     let step = h
@@ -1429,7 +1564,11 @@ async fn scenario_identity(h: &Harness) -> Vec<Step> {
         )
         .await
         .expect_ok();
-    assert_eq!(step.json()["name"], "web2");
+    assert_eq!(
+        step.json()["name"],
+        "web2",
+        "client delete does not return the deleted client name"
+    );
     steps.push(step);
 
     // Credential verification and system recovery run through the same
@@ -1447,14 +1586,15 @@ async fn scenario_identity(h: &Harness) -> Vec<Step> {
             "create recovery user",
             "POST",
             "/users",
-            &serde_json::to_vec(&body).unwrap(),
+            &serde_json::to_vec(&body).expect("serialize test request body"),
             "pivotal",
         )
         .await
         .expect_status(StatusCode::CREATED);
     assert_eq!(
         step.json(),
-        &json!({ "uri": format!("{BASE_URL}/users/{recover}") })
+        &json!({ "uri": format!("{BASE_URL}/users/{recover}") }),
+        "recovery user creation response"
     );
     steps.push(step);
 
@@ -1464,13 +1604,21 @@ async fn scenario_identity(h: &Harness) -> Vec<Step> {
             "authenticate user",
             "POST",
             "/authenticate_user",
-            &serde_json::to_vec(&body).unwrap(),
+            &serde_json::to_vec(&body).expect("serialize test request body"),
             "pivotal",
         )
         .await
         .expect_ok();
-    assert_eq!(step.json()["status"], "linked");
-    assert_eq!(step.json()["user"]["username"], recover);
+    assert_eq!(
+        step.json()["status"],
+        "linked",
+        "authentication did not link the user"
+    );
+    assert_eq!(
+        step.json()["user"]["username"],
+        recover,
+        "authentication response does not name the user"
+    );
     steps.push(step);
 
     let body = json!({ "username": recover, "password": "wrong-password" });
@@ -1479,7 +1627,7 @@ async fn scenario_identity(h: &Harness) -> Vec<Step> {
             "authenticate user with bad password",
             "POST",
             "/authenticate_user",
-            &serde_json::to_vec(&body).unwrap(),
+            &serde_json::to_vec(&body).expect("serialize test request body"),
             "pivotal",
         )
         .await
@@ -1492,13 +1640,21 @@ async fn scenario_identity(h: &Harness) -> Vec<Step> {
             "system recovery",
             "POST",
             "/system_recovery",
-            &serde_json::to_vec(&body).unwrap(),
+            &serde_json::to_vec(&body).expect("serialize test request body"),
             "pivotal",
         )
         .await
         .expect_ok();
-    assert_eq!(step.json()["username"], recover);
-    assert!(step.json().get("public_key").is_none());
+    assert_eq!(
+        step.json()["username"],
+        recover,
+        "system recovery does not return the recovered user"
+    );
+    assert!(
+        step.json().get("public_key").is_none(),
+        "system recovery must not expose the public key: {}",
+        step.json()
+    );
     steps.push(step);
 
     let body = json!({ "username": recover, "password": "wrong-password" });
@@ -1507,7 +1663,7 @@ async fn scenario_identity(h: &Harness) -> Vec<Step> {
             "system recovery with bad password",
             "POST",
             "/system_recovery",
-            &serde_json::to_vec(&body).unwrap(),
+            &serde_json::to_vec(&body).expect("serialize test request body"),
             "pivotal",
         )
         .await
@@ -1521,6 +1677,10 @@ async fn scenario_identity(h: &Harness) -> Vec<Step> {
 // Scenario: nodes, roles, environments, data bags and search
 // ---------------------------------------------------------------------------
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "one ordered HTTP transcript; the recorded step order is what the parity check compares"
+)]
 async fn scenario_objects(h: &Harness) -> Vec<Step> {
     let org = h.org();
     let mut steps = vec![create_org(h, &org).await];
@@ -1541,11 +1701,13 @@ async fn scenario_objects(h: &Harness) -> Vec<Step> {
         .expect_ok();
     assert_eq!(
         step.json()["web1"],
-        format!("{BASE_URL}/organizations/{org}/nodes/web1")
+        format!("{BASE_URL}/organizations/{org}/nodes/web1"),
+        "node list is missing web1"
     );
     assert_eq!(
         step.json()["web2"],
-        format!("{BASE_URL}/organizations/{org}/nodes/web2")
+        format!("{BASE_URL}/organizations/{org}/nodes/web2"),
+        "node list is missing web2"
     );
     steps.push(step);
 
@@ -1559,8 +1721,16 @@ async fn scenario_objects(h: &Harness) -> Vec<Step> {
         )
         .await
         .expect_ok();
-    assert_eq!(step.json()["chef_environment"], "production");
-    assert_eq!(step.json()["normal"]["role"], "web");
+    assert_eq!(
+        step.json()["chef_environment"],
+        "production",
+        "read node does not return its environment"
+    );
+    assert_eq!(
+        step.json()["normal"]["role"],
+        "web",
+        "read node does not return its normal attributes"
+    );
     steps.push(step);
 
     // Roles.
@@ -1574,14 +1744,15 @@ async fn scenario_objects(h: &Harness) -> Vec<Step> {
             "create role",
             "POST",
             &format!("/organizations/{org}/roles"),
-            &serde_json::to_vec(&body).unwrap(),
+            &serde_json::to_vec(&body).expect("serialize test request body"),
             "pivotal",
         )
         .await
         .expect_status(StatusCode::CREATED);
     assert_eq!(
         step.json()["uri"],
-        format!("{BASE_URL}/organizations/{org}/roles/web")
+        format!("{BASE_URL}/organizations/{org}/roles/web"),
+        "created role URI"
     );
     steps.push(step);
 
@@ -1595,8 +1766,16 @@ async fn scenario_objects(h: &Harness) -> Vec<Step> {
         )
         .await
         .expect_ok();
-    assert_eq!(step.json()["json_class"], "Chef::Role");
-    assert_eq!(step.json()["run_list"], json!(["recipe[apache]"]));
+    assert_eq!(
+        step.json()["json_class"],
+        "Chef::Role",
+        "read role does not return the Chef role class"
+    );
+    assert_eq!(
+        step.json()["run_list"],
+        json!(["recipe[apache]"]),
+        "read role does not return its run list"
+    );
     steps.push(step);
 
     let step = h
@@ -1609,7 +1788,11 @@ async fn scenario_objects(h: &Harness) -> Vec<Step> {
         )
         .await
         .expect_ok();
-    assert!(step.json()["web"].is_string());
+    assert!(
+        step.json()["web"].is_string(),
+        "role list does not link the created role: {}",
+        step.json()
+    );
     steps.push(step);
 
     let step = h
@@ -1622,7 +1805,11 @@ async fn scenario_objects(h: &Harness) -> Vec<Step> {
         )
         .await
         .expect_ok();
-    assert_eq!(step.json()["run_list"], json!(["recipe[base]"]));
+    assert_eq!(
+        step.json()["run_list"],
+        json!(["recipe[base]"]),
+        "role update did not persist the new run list"
+    );
     steps.push(step);
 
     // Environments.
@@ -1660,8 +1847,16 @@ async fn scenario_objects(h: &Harness) -> Vec<Step> {
         )
         .await
         .expect_ok();
-    assert!(step.json()["_default"].is_string());
-    assert!(step.json()["production"].is_string());
+    assert!(
+        step.json()["_default"].is_string(),
+        "environment list is missing _default: {}",
+        step.json()
+    );
+    assert!(
+        step.json()["production"].is_string(),
+        "environment list is missing production: {}",
+        step.json()
+    );
     steps.push(step);
 
     let step = h
@@ -1674,7 +1869,11 @@ async fn scenario_objects(h: &Harness) -> Vec<Step> {
         )
         .await
         .expect_ok();
-    assert_eq!(step.json()["description"], "prod");
+    assert_eq!(
+        step.json()["description"],
+        "prod",
+        "read environment does not return its description"
+    );
     steps.push(step);
 
     let step = h
@@ -1687,7 +1886,11 @@ async fn scenario_objects(h: &Harness) -> Vec<Step> {
         )
         .await
         .expect_ok();
-    assert_eq!(step.json()["description"], "updated");
+    assert_eq!(
+        step.json()["description"],
+        "updated",
+        "environment update did not persist the description"
+    );
     steps.push(step);
 
     let step = h
@@ -1712,8 +1915,16 @@ async fn scenario_objects(h: &Harness) -> Vec<Step> {
         )
         .await
         .expect_ok();
-    assert!(step.json()["web1"].is_string());
-    assert!(step.json().get("web2").is_none());
+    assert!(
+        step.json()["web1"].is_string(),
+        "production environment node list is missing web1: {}",
+        step.json()
+    );
+    assert!(
+        step.json().get("web2").is_none(),
+        "production environment node list must not contain the staging node: {}",
+        step.json()
+    );
     steps.push(step);
 
     // Data bags and items.
@@ -1729,7 +1940,8 @@ async fn scenario_objects(h: &Harness) -> Vec<Step> {
         .expect_status(StatusCode::CREATED);
     assert_eq!(
         step.json()["uri"],
-        format!("{BASE_URL}/organizations/{org}/data/secrets")
+        format!("{BASE_URL}/organizations/{org}/data/secrets"),
+        "created data bag URI"
     );
     steps.push(step);
 
@@ -1743,8 +1955,16 @@ async fn scenario_objects(h: &Harness) -> Vec<Step> {
         )
         .await
         .expect_status(StatusCode::CREATED);
-    assert_eq!(step.json()["id"], "database");
-    assert_eq!(step.json()["password"], "one");
+    assert_eq!(
+        step.json()["id"],
+        "database",
+        "created data bag item does not return its id"
+    );
+    assert_eq!(
+        step.json()["password"],
+        "one",
+        "created data bag item does not return its data"
+    );
     steps.push(step);
 
     let step = h
@@ -1759,7 +1979,8 @@ async fn scenario_objects(h: &Harness) -> Vec<Step> {
         .expect_ok();
     assert_eq!(
         step.json()["database"],
-        format!("{BASE_URL}/organizations/{org}/data/secrets/database")
+        format!("{BASE_URL}/organizations/{org}/data/secrets/database"),
+        "data bag item list is missing the created item"
     );
     steps.push(step);
 
@@ -1773,7 +1994,11 @@ async fn scenario_objects(h: &Harness) -> Vec<Step> {
         )
         .await
         .expect_ok();
-    assert_eq!(step.json()["password"], "one");
+    assert_eq!(
+        step.json()["password"],
+        "one",
+        "read data bag item does not return its data"
+    );
     steps.push(step);
 
     let step = h
@@ -1786,7 +2011,11 @@ async fn scenario_objects(h: &Harness) -> Vec<Step> {
         )
         .await
         .expect_ok();
-    assert_eq!(step.json()["password"], "two");
+    assert_eq!(
+        step.json()["password"],
+        "two",
+        "data bag item update did not persist the new data"
+    );
     steps.push(step);
 
     // Search indexes and queries, while all objects exist.
@@ -1818,7 +2047,11 @@ async fn scenario_objects(h: &Harness) -> Vec<Step> {
         )
         .await
         .expect_ok();
-    assert_eq!(step.json()["total"], 2);
+    assert_eq!(
+        step.json()["total"],
+        2,
+        "searching all nodes does not return both nodes"
+    );
     steps.push(step);
 
     let step = h
@@ -1831,8 +2064,16 @@ async fn scenario_objects(h: &Harness) -> Vec<Step> {
         )
         .await
         .expect_ok();
-    assert_eq!(step.json()["total"], 1);
-    assert_eq!(step.json()["rows"][0]["name"], "web1");
+    assert_eq!(
+        step.json()["total"],
+        1,
+        "environment search does not return exactly the production node"
+    );
+    assert_eq!(
+        step.json()["rows"][0]["name"],
+        "web1",
+        "environment search returns the wrong node"
+    );
     steps.push(step);
 
     let step = h
@@ -1845,7 +2086,11 @@ async fn scenario_objects(h: &Harness) -> Vec<Step> {
         )
         .await
         .expect_ok();
-    assert_eq!(step.json()["total"], 2);
+    assert_eq!(
+        step.json()["total"],
+        2,
+        "attribute search does not return both nodes"
+    );
     steps.push(step);
 
     let step = h
@@ -1858,8 +2103,16 @@ async fn scenario_objects(h: &Harness) -> Vec<Step> {
         )
         .await
         .expect_ok();
-    assert_eq!(step.json()["total"], 1);
-    assert_eq!(step.json()["rows"][0]["raw_data"]["password"], "two");
+    assert_eq!(
+        step.json()["total"],
+        1,
+        "data bag item search does not return exactly the one item"
+    );
+    assert_eq!(
+        step.json()["rows"][0]["raw_data"]["password"],
+        "two",
+        "data bag item search returns stale item data"
+    );
     steps.push(step);
 
     let step = h
@@ -1872,7 +2125,11 @@ async fn scenario_objects(h: &Harness) -> Vec<Step> {
         )
         .await
         .expect_ok();
-    assert_eq!(step.json()["total"], 2);
+    assert_eq!(
+        step.json()["total"],
+        2,
+        "partial search does not return both nodes"
+    );
     steps.push(step);
 
     // Updates and deletes.
@@ -1886,7 +2143,11 @@ async fn scenario_objects(h: &Harness) -> Vec<Step> {
         )
         .await
         .expect_ok();
-    assert_eq!(step.json()["chef_environment"], "staging");
+    assert_eq!(
+        step.json()["chef_environment"],
+        "staging",
+        "node update did not persist the environment"
+    );
     steps.push(step);
 
     let step = h
@@ -1899,7 +2160,14 @@ async fn scenario_objects(h: &Harness) -> Vec<Step> {
         )
         .await
         .expect_ok();
-    assert_eq!(step.json().as_object().unwrap().len(), 2);
+    assert_eq!(
+        step.json()
+            .as_object()
+            .expect("environment node list is an object")
+            .len(),
+        2,
+        "staging environment does not contain the updated and staged nodes"
+    );
     steps.push(step);
 
     let step = h
@@ -1912,7 +2180,11 @@ async fn scenario_objects(h: &Harness) -> Vec<Step> {
         )
         .await
         .expect_ok();
-    assert_eq!(step.json()["name"], "web2");
+    assert_eq!(
+        step.json()["name"],
+        "web2",
+        "node delete does not return the deleted node name"
+    );
     steps.push(step);
 
     let step = h
@@ -1947,7 +2219,8 @@ async fn scenario_objects(h: &Harness) -> Vec<Step> {
             "override_attributes": {},
             "run_list": ["recipe[base]"],
             "env_run_lists": {}
-        })
+        }),
+        "role delete does not return the full role document"
     );
     steps.push(step);
 
@@ -1971,7 +2244,8 @@ async fn scenario_objects(h: &Harness) -> Vec<Step> {
             "cookbook_versions": {},
             "default_attributes": {},
             "override_attributes": {}
-        })
+        }),
+        "environment delete does not return the full environment document"
     );
     steps.push(step);
 
@@ -1985,8 +2259,16 @@ async fn scenario_objects(h: &Harness) -> Vec<Step> {
         )
         .await
         .expect_ok();
-    assert_eq!(step.json()["name"], "data_bag_item_secrets_database");
-    assert_eq!(step.json()["raw_data"]["password"], "two");
+    assert_eq!(
+        step.json()["name"],
+        "data_bag_item_secrets_database",
+        "data bag item delete does not return the item name"
+    );
+    assert_eq!(
+        step.json()["raw_data"]["password"],
+        "two",
+        "data bag item delete does not return the item data"
+    );
     steps.push(step);
 
     let step = h
@@ -1999,7 +2281,11 @@ async fn scenario_objects(h: &Harness) -> Vec<Step> {
         )
         .await
         .expect_ok();
-    assert_eq!(step.json()["name"], "secrets");
+    assert_eq!(
+        step.json()["name"],
+        "secrets",
+        "data bag delete does not return the data bag name"
+    );
     steps.push(step);
 
     let step = h
@@ -2021,6 +2307,10 @@ async fn scenario_objects(h: &Harness) -> Vec<Step> {
 // Scenario: groups and containers
 // ---------------------------------------------------------------------------
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "one ordered HTTP transcript; the recorded step order is what the parity check compares"
+)]
 async fn scenario_groups_containers(h: &Harness) -> Vec<Step> {
     let org = h.org();
     let member = h.name("member");
@@ -2039,7 +2329,7 @@ async fn scenario_groups_containers(h: &Harness) -> Vec<Step> {
             "create group member client",
             "POST",
             &format!("/organizations/{org}/clients"),
-            &serde_json::to_vec(&body).unwrap(),
+            &serde_json::to_vec(&body).expect("serialize test request body"),
             "pivotal",
         )
         .await
@@ -2059,9 +2349,14 @@ async fn scenario_groups_containers(h: &Harness) -> Vec<Step> {
         .expect_ok();
     assert_eq!(
         step.json()["admins"],
-        format!("{BASE_URL}/organizations/{org}/groups/admins")
+        format!("{BASE_URL}/organizations/{org}/groups/admins"),
+        "group list is missing the admins group"
     );
-    assert!(step.json()["users"].is_string());
+    assert!(
+        step.json()["users"].is_string(),
+        "group list is missing the users group: {}",
+        step.json()
+    );
     steps.push(step);
 
     let step = h
@@ -2076,7 +2371,8 @@ async fn scenario_groups_containers(h: &Harness) -> Vec<Step> {
         .expect_status(StatusCode::CREATED);
     assert_eq!(
         step.json()["uri"],
-        format!("{BASE_URL}/organizations/{org}/groups/parity-group")
+        format!("{BASE_URL}/organizations/{org}/groups/parity-group"),
+        "created group URI"
     );
     steps.push(step);
 
@@ -2090,7 +2386,11 @@ async fn scenario_groups_containers(h: &Harness) -> Vec<Step> {
         )
         .await
         .expect_ok();
-    assert_eq!(step.json()["users"], json!([]));
+    assert_eq!(
+        step.json()["users"],
+        json!([]),
+        "new group should start without users"
+    );
     steps.push(step);
 
     let body = json!({
@@ -2106,14 +2406,26 @@ async fn scenario_groups_containers(h: &Harness) -> Vec<Step> {
             "replace group members",
             "PUT",
             &format!("/organizations/{org}/groups/parity-group"),
-            &serde_json::to_vec(&body).unwrap(),
+            &serde_json::to_vec(&body).expect("serialize test request body"),
             "pivotal",
         )
         .await
         .expect_ok();
-    assert_eq!(step.json()["users"], json!([member]));
-    assert_eq!(step.json()["clients"], json!(["worker"]));
-    assert_eq!(step.json()["groups"], json!(["users"]));
+    assert_eq!(
+        step.json()["users"],
+        json!([member]),
+        "group replacement did not persist the user"
+    );
+    assert_eq!(
+        step.json()["clients"],
+        json!(["worker"]),
+        "group replacement did not persist the client"
+    );
+    assert_eq!(
+        step.json()["groups"],
+        json!(["users"]),
+        "group replacement did not persist the nested group"
+    );
     steps.push(step);
 
     let step = h
@@ -2126,7 +2438,11 @@ async fn scenario_groups_containers(h: &Harness) -> Vec<Step> {
         )
         .await
         .expect_ok();
-    assert_eq!(step.json()["actors"], json!(["worker", member]));
+    assert_eq!(
+        step.json()["actors"],
+        json!(["worker", member]),
+        "group read does not flatten nested actors"
+    );
     steps.push(step);
 
     let step = h
@@ -2139,7 +2455,11 @@ async fn scenario_groups_containers(h: &Harness) -> Vec<Step> {
         )
         .await
         .expect_status(StatusCode::CREATED);
-    assert_eq!(step.json()["name"], "renamed-group");
+    assert_eq!(
+        step.json()["name"],
+        "renamed-group",
+        "group rename does not return the new name"
+    );
     steps.push(step);
 
     let step = h
@@ -2176,7 +2496,11 @@ async fn scenario_groups_containers(h: &Harness) -> Vec<Step> {
         )
         .await
         .expect_ok();
-    assert_eq!(step.json()["name"], "renamed-group");
+    assert_eq!(
+        step.json()["name"],
+        "renamed-group",
+        "group delete does not return the deleted group name"
+    );
     steps.push(step);
 
     let step = h
@@ -2202,10 +2526,18 @@ async fn scenario_groups_containers(h: &Harness) -> Vec<Step> {
         )
         .await
         .expect_ok();
-    assert_eq!(step.json().as_object().unwrap().len(), 12);
+    assert_eq!(
+        step.json()
+            .as_object()
+            .expect("container list is an object")
+            .len(),
+        12,
+        "container list does not contain the twelve default containers"
+    );
     assert_eq!(
         step.json()["clients"],
-        format!("{BASE_URL}/organizations/{org}/containers/clients")
+        format!("{BASE_URL}/organizations/{org}/containers/clients"),
+        "container list is missing the clients container"
     );
     steps.push(step);
 
@@ -2221,7 +2553,8 @@ async fn scenario_groups_containers(h: &Harness) -> Vec<Step> {
         .expect_status(StatusCode::CREATED);
     assert_eq!(
         step.json()["uri"],
-        format!("{BASE_URL}/organizations/{org}/containers/parity-container")
+        format!("{BASE_URL}/organizations/{org}/containers/parity-container"),
+        "created container URI"
     );
     steps.push(step);
 
@@ -2240,7 +2573,8 @@ async fn scenario_groups_containers(h: &Harness) -> Vec<Step> {
         &json!({
             "containername": "parity-container",
             "containerpath": "parity-container",
-        })
+        }),
+        "read container does not return the path derived at creation"
     );
     steps.push(step);
 
@@ -2266,7 +2600,11 @@ async fn scenario_groups_containers(h: &Harness) -> Vec<Step> {
         )
         .await
         .expect_ok();
-    assert_eq!(step.json()["containername"], "parity-container");
+    assert_eq!(
+        step.json()["containername"],
+        "parity-container",
+        "container delete does not return the deleted container name"
+    );
     steps.push(step);
 
     let step = h
@@ -2288,6 +2626,10 @@ async fn scenario_groups_containers(h: &Harness) -> Vec<Step> {
 // Scenario: sandboxes, cookbooks, artifacts and depsolver
 // ---------------------------------------------------------------------------
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "one ordered HTTP transcript; the recorded step order is what the parity check compares"
+)]
 async fn scenario_content(h: &Harness) -> Vec<Step> {
     let org = h.org();
     let mut steps = vec![create_org(h, &org).await];
@@ -2298,14 +2640,15 @@ async fn scenario_content(h: &Harness) -> Vec<Step> {
             "create empty sandbox",
             "POST",
             &format!("/organizations/{org}/sandboxes"),
-            br#"{}"#,
+            br"{}",
             "pivotal",
         )
         .await
         .expect_status(StatusCode::BAD_REQUEST);
     assert_eq!(
         step.json(),
-        &json!({"error": ["Field 'checksums' missing"]})
+        &json!({"error": ["Field 'checksums' missing"]}),
+        "empty sandbox is not rejected with the missing-checksums error"
     );
     steps.push(step);
 
@@ -2319,7 +2662,11 @@ async fn scenario_content(h: &Harness) -> Vec<Step> {
         )
         .await
         .expect_status(StatusCode::BAD_REQUEST);
-    assert_eq!(step.json(), &json!({"error": ["Bad checksums!"]}));
+    assert_eq!(
+        step.json(),
+        &json!({"error": ["Bad checksums!"]}),
+        "malformed sandbox is not rejected with the bad-checksums error"
+    );
     steps.push(step);
 
     let body = json!({
@@ -2330,32 +2677,42 @@ async fn scenario_content(h: &Harness) -> Vec<Step> {
             "create sandbox",
             "POST",
             &format!("/organizations/{org}/sandboxes"),
-            &serde_json::to_vec(&body).unwrap(),
+            &serde_json::to_vec(&body).expect("serialize test request body"),
             "pivotal",
         )
         .await
         .expect_status(StatusCode::CREATED);
     assert_eq!(
         created.json()["checksums"][HELLO_CHECKSUM]["needs_upload"],
-        true
+        true,
+        "new sandbox does not ask for the hello blob upload"
     );
     assert_eq!(
         created.json()["checksums"][WORLD_CHECKSUM]["needs_upload"],
-        true
+        true,
+        "new sandbox does not ask for the world blob upload"
     );
-    assert!(created.json()["checksums"][HELLO_CHECKSUM]["url"].is_string());
-    let sandbox_id = created.json()["sandbox_id"].as_str().unwrap().to_string();
+    assert!(
+        created.json()["checksums"][HELLO_CHECKSUM]["url"].is_string(),
+        "new sandbox does not hand out an upload URL: {}",
+        created.json()
+    );
+    let sandbox_id = created.json()["sandbox_id"]
+        .as_str()
+        .expect("sandbox id is a string")
+        .to_string();
     assert_eq!(
         created.json()["uri"],
-        format!("{BASE_URL}/organizations/{org}/sandboxes/{sandbox_id}")
+        format!("{BASE_URL}/organizations/{org}/sandboxes/{sandbox_id}"),
+        "created sandbox URI does not embed its id"
     );
     let hello_url = created.json()["checksums"][HELLO_CHECKSUM]["url"]
         .as_str()
-        .unwrap()
+        .expect("hello upload URL is a string")
         .to_string();
     let world_url = created.json()["checksums"][WORLD_CHECKSUM]["url"]
         .as_str()
-        .unwrap()
+        .expect("world upload URL is a string")
         .to_string();
     steps.push(created);
 
@@ -2381,16 +2738,26 @@ async fn scenario_content(h: &Harness) -> Vec<Step> {
         )
         .await
         .expect_status(StatusCode::SERVICE_UNAVAILABLE);
-    let message = step.json()["error"][0].as_str().unwrap();
-    assert!(message.contains(HELLO_CHECKSUM));
-    assert!(message.contains(WORLD_CHECKSUM));
+    let message = step.json()["error"][0]
+        .as_str()
+        .expect("commit error is a string");
+    assert!(
+        message.contains(HELLO_CHECKSUM),
+        "commit error does not name the missing hello checksum: {message}"
+    );
+    assert!(
+        message.contains(WORLD_CHECKSUM),
+        "commit error does not name the missing world checksum: {message}"
+    );
     steps.push(step);
 
     for (label, url, contents) in [
         ("upload hello blob", &hello_url, "hello"),
         ("upload world blob", &world_url, "world"),
     ] {
-        let path = url.strip_prefix(BASE_URL).unwrap();
+        let path = url
+            .strip_prefix(BASE_URL)
+            .expect("upload URL is absolute for BASE_URL");
         let step = h
             .transfer(label, "PUT", path, contents.as_bytes())
             .await
@@ -2408,10 +2775,29 @@ async fn scenario_content(h: &Harness) -> Vec<Step> {
         )
         .await
         .expect_ok();
-    assert_eq!(step.json()["guid"], sandbox_id);
-    assert_eq!(step.json()["name"], sandbox_id);
-    assert_eq!(step.json()["is_completed"], true);
-    assert_eq!(step.json()["checksums"].as_array().unwrap().len(), 2);
+    assert_eq!(
+        step.json()["guid"],
+        sandbox_id,
+        "committed sandbox does not return its id as guid"
+    );
+    assert_eq!(
+        step.json()["name"],
+        sandbox_id,
+        "committed sandbox does not return its id as name"
+    );
+    assert_eq!(
+        step.json()["is_completed"],
+        true,
+        "committed sandbox is not marked complete"
+    );
+    assert_eq!(
+        step.json()["checksums"]
+            .as_array()
+            .expect("sandbox checksums are an array")
+            .len(),
+        2,
+        "committed sandbox does not list both checksums"
+    );
     let step = step.map_json(|value| {
         let mut value = value.clone();
         // The sandbox document repeats its generated id under `name`; mask
@@ -2426,18 +2812,20 @@ async fn scenario_content(h: &Harness) -> Vec<Step> {
             "reuse committed checksums",
             "POST",
             &format!("/organizations/{org}/sandboxes"),
-            &serde_json::to_vec(&body).unwrap(),
+            &serde_json::to_vec(&body).expect("serialize test request body"),
             "pivotal",
         )
         .await
         .expect_status(StatusCode::CREATED);
     assert_eq!(
         step.json()["checksums"][HELLO_CHECKSUM],
-        json!({"needs_upload": false})
+        json!({"needs_upload": false}),
+        "committed sandbox does not reuse the hello checksum"
     );
     assert_eq!(
         step.json()["checksums"][WORLD_CHECKSUM],
-        json!({"needs_upload": false})
+        json!({"needs_upload": false}),
+        "committed sandbox does not reuse the world checksum"
     );
     steps.push(step);
 
@@ -2448,7 +2836,7 @@ async fn scenario_content(h: &Harness) -> Vec<Step> {
         "checksum": HELLO_CHECKSUM,
         "specificity": "default",
     }]);
-    let mut apache = cookbook_manifest("apache", "1.0.0", json!({ "dep": "~> 1.0" }), files);
+    let mut apache = cookbook_manifest("apache", "1.0.0", &json!({ "dep": "~> 1.0" }), &files);
     apache["metadata"]["description"] = json!("A fabulous new cookbook");
 
     let step = put_cookbook(h, &org, "apache", "1.0.0", apache)
@@ -2457,7 +2845,7 @@ async fn scenario_content(h: &Harness) -> Vec<Step> {
     steps.push(step);
 
     for version in ["1.0.0", "2.0.0"] {
-        let manifest = cookbook_manifest("dep", version, json!({}), json!([]));
+        let manifest = cookbook_manifest("dep", version, &json!({}), &json!([]));
         let step = put_cookbook(h, &org, "dep", version, manifest)
             .await
             .expect_status(StatusCode::CREATED);
@@ -2474,9 +2862,24 @@ async fn scenario_content(h: &Harness) -> Vec<Step> {
         )
         .await
         .expect_ok();
-    assert_eq!(step.json()["apache"]["versions"][0]["version"], "1.0.0");
-    assert_eq!(step.json()["dep"]["versions"].as_array().unwrap().len(), 1);
-    assert_eq!(step.json()["dep"]["versions"][0]["version"], "2.0.0");
+    assert_eq!(
+        step.json()["apache"]["versions"][0]["version"],
+        "1.0.0",
+        "cookbook list is missing the uploaded apache version"
+    );
+    assert_eq!(
+        step.json()["dep"]["versions"]
+            .as_array()
+            .expect("cookbook versions are an array")
+            .len(),
+        1,
+        "cookbook list collapses the dep versions"
+    );
+    assert_eq!(
+        step.json()["dep"]["versions"][0]["version"],
+        "2.0.0",
+        "cookbook list returns the wrong dep version"
+    );
     steps.push(step);
 
     let step = h
@@ -2492,9 +2895,13 @@ async fn scenario_content(h: &Harness) -> Vec<Step> {
         .expect_ok();
     let blob_url = step.json()["all_files"][0]["url"]
         .as_str()
-        .unwrap()
+        .expect("cookbook file URL is a string")
         .to_string();
-    assert_eq!(step.json()["all_files"][0]["checksum"], HELLO_CHECKSUM);
+    assert_eq!(
+        step.json()["all_files"][0]["checksum"],
+        HELLO_CHECKSUM,
+        "read cookbook does not return the uploaded file checksum"
+    );
     steps.push(step);
 
     let step = h
@@ -2508,19 +2915,33 @@ async fn scenario_content(h: &Harness) -> Vec<Step> {
         )
         .await
         .expect_ok();
-    assert!(step.json().get("all_files").is_none());
-    assert!(step.json()["recipes"][0]["url"]
-        .as_str()
-        .unwrap()
-        .contains("/bookshelf/organizations/"));
+    assert!(
+        step.json().get("all_files").is_none(),
+        "v0 cookbook response must not expose all_files: {}",
+        step.json()
+    );
+    assert!(
+        step.json()["recipes"][0]["url"]
+            .as_str()
+            .expect("v0 recipe URL is a string")
+            .contains("/bookshelf/organizations/"),
+        "v0 cookbook recipe URL is not a bookshelf URL: {}",
+        step.json()
+    );
     steps.push(step);
 
-    let path = blob_url.strip_prefix(BASE_URL).unwrap();
+    let path = blob_url
+        .strip_prefix(BASE_URL)
+        .expect("blob URL is absolute for BASE_URL");
     let step = h
         .transfer("download cookbook blob", "GET", path, b"")
         .await
         .expect_ok();
-    assert_eq!(step.body_text(), "hello");
+    assert_eq!(
+        step.body_text(),
+        "hello",
+        "downloaded cookbook blob does not match the upload"
+    );
     steps.push(step);
 
     let step = h
@@ -2535,7 +2956,8 @@ async fn scenario_content(h: &Harness) -> Vec<Step> {
         .expect_ok();
     assert_eq!(
         step.json()["apache"]["1.0.0"]["dependencies"]["dep"],
-        "~> 1.0"
+        "~> 1.0",
+        "universe does not expose the cookbook dependency"
     );
     steps.push(step);
 
@@ -2551,8 +2973,16 @@ async fn scenario_content(h: &Harness) -> Vec<Step> {
         )
         .await
         .expect_ok();
-    assert_eq!(step.json()["apache"]["version"], "1.0.0");
-    assert_eq!(step.json()["dep"]["version"], "1.0.0");
+    assert_eq!(
+        step.json()["apache"]["version"],
+        "1.0.0",
+        "depsolver did not pick the constrained apache version"
+    );
+    assert_eq!(
+        step.json()["dep"]["version"],
+        "1.0.0",
+        "depsolver did not pick the apache dependency version"
+    );
     steps.push(step);
 
     let step = h
@@ -2568,7 +2998,8 @@ async fn scenario_content(h: &Harness) -> Vec<Step> {
         .expect_status(StatusCode::PRECONDITION_FAILED);
     assert_eq!(
         step.json()["error"][0]["non_existent_cookbooks"],
-        json!(["missing"])
+        json!(["missing"]),
+        "depsolver does not name the missing cookbook"
     );
     steps.push(step);
 
@@ -2589,7 +3020,7 @@ async fn scenario_content(h: &Harness) -> Vec<Step> {
             "create cookbook artifact",
             "PUT",
             &artifact_path,
-            &serde_json::to_vec(&artifact).unwrap(),
+            &serde_json::to_vec(&artifact).expect("serialize cookbook artifact"),
             "pivotal",
             "2",
         )
@@ -2610,7 +3041,8 @@ async fn scenario_content(h: &Harness) -> Vec<Step> {
         .expect_ok();
     assert_eq!(
         step.json()["parity_book"]["versions"][0]["identifier"],
-        ARTIFACT_ID
+        ARTIFACT_ID,
+        "artifact list is missing the created artifact"
     );
     steps.push(step);
 
@@ -2625,7 +3057,11 @@ async fn scenario_content(h: &Harness) -> Vec<Step> {
         )
         .await
         .expect_ok();
-    assert_eq!(step.json()["identifier"], ARTIFACT_ID);
+    assert_eq!(
+        step.json()["identifier"],
+        ARTIFACT_ID,
+        "read artifact does not return its identifier"
+    );
     steps.push(step);
 
     let step = h
@@ -2639,7 +3075,11 @@ async fn scenario_content(h: &Harness) -> Vec<Step> {
         )
         .await
         .expect_ok();
-    assert_eq!(step.json()["identifier"], ARTIFACT_ID);
+    assert_eq!(
+        step.json()["identifier"],
+        ARTIFACT_ID,
+        "artifact delete does not return the deleted identifier"
+    );
     steps.push(step);
 
     let step = h
@@ -2677,7 +3117,7 @@ async fn scenario_content(h: &Harness) -> Vec<Step> {
             "create checksum-backed cookbook artifact",
             "PUT",
             &format!("/organizations/{org}/cookbook_artifacts/parity_keep/{ARTIFACT_ID}"),
-            &serde_json::to_vec(&kept_artifact).unwrap(),
+            &serde_json::to_vec(&kept_artifact).expect("serialize kept cookbook artifact"),
             "pivotal",
             "2",
         )
@@ -2728,23 +3168,31 @@ async fn scenario_content(h: &Harness) -> Vec<Step> {
         )
         .await
         .expect_ok();
-    assert_eq!(step.json(), &json!({}));
+    assert_eq!(
+        step.json(),
+        &json!({}),
+        "organization delete does not return an empty object"
+    );
     steps.push(step);
 
     // Production delete_org must remove the org's global read-access group
     // and every dependent row, not just the org row itself.
-    assert!(h
-        .store
-        .find_org(&org)
-        .await
-        .expect("find deleted org")
-        .is_none());
-    assert!(h
-        .store
-        .find_global_group(&read_group_name)
-        .await
-        .expect("find deleted read access group")
-        .is_none());
+    assert!(
+        h.store
+            .find_org(&org)
+            .await
+            .expect("find deleted org")
+            .is_none(),
+        "organization row survived deletion"
+    );
+    assert!(
+        h.store
+            .find_global_group(&read_group_name)
+            .await
+            .expect("find deleted read access group")
+            .is_none(),
+        "global read-access group survived organization deletion"
+    );
     match h.store.get_acl_entries(&read_group_authz_id).await {
         Ok(entries) => assert!(
             entries.is_empty(),
@@ -2755,35 +3203,45 @@ async fn scenario_content(h: &Harness) -> Vec<Step> {
         }
         Err(error) => panic!("read access group ACL rows: {error}"),
     }
-    assert!(h
-        .store
-        .list_cookbook_versions(&org_id)
-        .await
-        .expect("list cookbook versions after delete")
-        .is_empty());
-    assert!(h
-        .store
-        .list_cookbook_artifacts(&org_id)
-        .await
-        .expect("list cookbook artifacts after delete")
-        .is_empty());
-    assert!(!h
-        .store
-        .checksum_exists(&org_id, HELLO_CHECKSUM)
-        .await
-        .expect("checksum after delete"));
-    assert!(h
-        .store
-        .list_org_users(&org_id)
-        .await
-        .expect("org members after delete")
-        .is_empty());
-    assert!(h
-        .store
-        .list_nodes(&org_id)
-        .await
-        .expect("nodes after delete")
-        .is_empty());
+    assert_eq!(
+        h.store
+            .list_cookbook_versions(&org_id)
+            .await
+            .expect("list cookbook versions after delete"),
+        Vec::<microwave_store::StoredCookbookVersion>::new(),
+        "cookbook versions survived organization deletion"
+    );
+    assert_eq!(
+        h.store
+            .list_cookbook_artifacts(&org_id)
+            .await
+            .expect("list cookbook artifacts after delete"),
+        Vec::<microwave_store::StoredCookbookArtifact>::new(),
+        "cookbook artifacts survived organization deletion"
+    );
+    assert!(
+        !h.store
+            .checksum_exists(&org_id, HELLO_CHECKSUM)
+            .await
+            .expect("checksum after delete"),
+        "sandbox checksum survived organization deletion"
+    );
+    assert_eq!(
+        h.store
+            .list_org_users(&org_id)
+            .await
+            .expect("org members after delete"),
+        Vec::<microwave_store::User>::new(),
+        "organization members survived organization deletion"
+    );
+    assert_eq!(
+        h.store
+            .list_nodes(&org_id)
+            .await
+            .expect("nodes after delete"),
+        Vec::<microwave_store::StoredNode>::new(),
+        "nodes survived organization deletion"
+    );
     for (actor_id, _) in &client_keys {
         assert!(
             h.store
@@ -2794,17 +3252,21 @@ async fn scenario_content(h: &Harness) -> Vec<Step> {
             "deleted org still has client keys for {actor_id}"
         );
     }
-    assert!(!h
-        .store
-        .sandbox_exists(&org_id, &sandbox_id)
-        .await
-        .expect("sandbox after delete"));
-    assert!(h
-        .store
-        .sandbox_checksums(&org_id, &sandbox_id)
-        .await
-        .expect("sandbox checksums after delete")
-        .is_empty());
+    assert!(
+        !h.store
+            .sandbox_exists(&org_id, &sandbox_id)
+            .await
+            .expect("sandbox after delete"),
+        "sandbox row survived organization deletion"
+    );
+    assert_eq!(
+        h.store
+            .sandbox_checksums(&org_id, &sandbox_id)
+            .await
+            .expect("sandbox checksums after delete"),
+        Vec::<String>::new(),
+        "sandbox checksums survived organization deletion"
+    );
     assert!(
         h.store
             .find_global_group("server-admins")
@@ -2842,6 +3304,10 @@ impl Step {
 // Scenario: policies, policy groups and ACLs
 // ---------------------------------------------------------------------------
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "one ordered HTTP transcript; the recorded step order is what the parity check compares"
+)]
 async fn scenario_policies_acls(h: &Harness) -> Vec<Step> {
     let org = h.org();
     let other = h.name("other");
@@ -2875,7 +3341,7 @@ async fn scenario_policies_acls(h: &Harness) -> Vec<Step> {
                 "validator": false,
                 "public_key": support::PUBLIC_KEY,
             }))
-            .unwrap(),
+            .expect("serialize acl client body"),
             "pivotal",
         )
         .await
@@ -2887,7 +3353,7 @@ async fn scenario_policies_acls(h: &Harness) -> Vec<Step> {
         &org,
         "aclbook",
         "1.0.0",
-        cookbook_manifest("aclbook", "1.0.0", json!({}), json!([])),
+        cookbook_manifest("aclbook", "1.0.0", &json!({}), &json!([])),
     )
     .await
     .expect_status(StatusCode::CREATED);
@@ -2919,7 +3385,7 @@ async fn scenario_policies_acls(h: &Harness) -> Vec<Step> {
             "create acl cookbook artifact",
             "PUT",
             &format!("/organizations/{org}/cookbook_artifacts/aclartifact/{ARTIFACT_ID}"),
-            &serde_json::to_vec(&artifact).unwrap(),
+            &serde_json::to_vec(&artifact).expect("serialize cookbook artifact"),
             "pivotal",
             "2",
         )
@@ -2940,7 +3406,8 @@ async fn scenario_policies_acls(h: &Harness) -> Vec<Step> {
         .expect_status(StatusCode::CREATED);
     assert_eq!(
         step.json(),
-        &serde_json::from_slice::<Value>(revision).unwrap()
+        &serde_json::from_slice::<Value>(revision).expect("parse policy revision literal"),
+        "create policy revision does not echo the submitted document"
     );
     steps.push(step);
 
@@ -2968,9 +3435,14 @@ async fn scenario_policies_acls(h: &Harness) -> Vec<Step> {
         .expect_ok();
     assert_eq!(
         step.json()["app"]["uri"],
-        format!("{BASE_URL}/organizations/{org}/policies/app")
+        format!("{BASE_URL}/organizations/{org}/policies/app"),
+        "policy list is missing the created policy"
     );
-    assert_eq!(step.json()["app"]["revisions"]["rev1"], json!({}));
+    assert_eq!(
+        step.json()["app"]["revisions"]["rev1"],
+        json!({}),
+        "policy list is missing the created revision"
+    );
     steps.push(step);
 
     let step = h
@@ -2983,7 +3455,11 @@ async fn scenario_policies_acls(h: &Harness) -> Vec<Step> {
         )
         .await
         .expect_ok();
-    assert_eq!(step.json()["revisions"]["rev1"], json!({}));
+    assert_eq!(
+        step.json()["revisions"]["rev1"],
+        json!({}),
+        "read policy does not list the created revision"
+    );
     steps.push(step);
 
     let step = h
@@ -2996,7 +3472,11 @@ async fn scenario_policies_acls(h: &Harness) -> Vec<Step> {
         )
         .await
         .expect_ok();
-    assert_eq!(step.json()["policy_group_list"], json!([]));
+    assert_eq!(
+        step.json()["policy_group_list"],
+        json!([]),
+        "new revision should not belong to a policy group yet"
+    );
     steps.push(step);
 
     let step = h
@@ -3011,7 +3491,8 @@ async fn scenario_policies_acls(h: &Harness) -> Vec<Step> {
         .expect_status(StatusCode::CREATED);
     assert_eq!(
         step.json()["uri"],
-        format!("{BASE_URL}/organizations/{org}/policy_groups/prod")
+        format!("{BASE_URL}/organizations/{org}/policy_groups/prod"),
+        "created policy group URI"
     );
     steps.push(step);
 
@@ -3027,7 +3508,8 @@ async fn scenario_policies_acls(h: &Harness) -> Vec<Step> {
         .expect_ok();
     assert_eq!(
         step.json(),
-        &serde_json::from_slice::<Value>(revision).unwrap()
+        &serde_json::from_slice::<Value>(revision).expect("parse policy revision literal"),
+        "policy group association does not echo the revision"
     );
     steps.push(step);
 
@@ -3043,7 +3525,8 @@ async fn scenario_policies_acls(h: &Harness) -> Vec<Step> {
         .expect_ok();
     assert_eq!(
         step.json()["prod"]["policies"]["app"]["revision_id"],
-        "rev1"
+        "rev1",
+        "policy group list does not link the associated revision"
     );
     steps.push(step);
 
@@ -3057,7 +3540,11 @@ async fn scenario_policies_acls(h: &Harness) -> Vec<Step> {
         )
         .await
         .expect_ok();
-    assert_eq!(step.json()["policies"]["app"]["revision_id"], "rev1");
+    assert_eq!(
+        step.json()["policies"]["app"]["revision_id"],
+        "rev1",
+        "read policy group does not link the associated revision"
+    );
     steps.push(step);
 
     let step = h
@@ -3070,7 +3557,11 @@ async fn scenario_policies_acls(h: &Harness) -> Vec<Step> {
         )
         .await
         .expect_ok();
-    assert_eq!(step.json()["policy_group_list"], json!(["prod"]));
+    assert_eq!(
+        step.json()["policy_group_list"],
+        json!(["prod"]),
+        "revision does not list its policy group after association"
+    );
     steps.push(step);
 
     // One ACL target per object type. The reader must gain read access.
@@ -3117,12 +3608,16 @@ async fn scenario_policies_acls(h: &Harness) -> Vec<Step> {
                 "write acl",
                 "PUT",
                 &format!("{acl_path}/read"),
-                &serde_json::to_vec(&body).unwrap(),
+                &serde_json::to_vec(&body).expect("serialize test request body"),
                 "pivotal",
             )
             .await
             .expect_ok();
-        assert_eq!(step.json(), &json!({}));
+        assert_eq!(
+            step.json(),
+            &json!({}),
+            "acl write for {acl_path} does not return an empty object"
+        );
         steps.push(step);
 
         let step = h
@@ -3132,7 +3627,7 @@ async fn scenario_policies_acls(h: &Harness) -> Vec<Step> {
         assert!(
             step.json()["read"]["actors"]
                 .as_array()
-                .unwrap()
+                .expect("acl actors are an array")
                 .contains(&json!(reader)),
             "{} does not contain reader: {}",
             acl_path,
@@ -3163,11 +3658,19 @@ async fn scenario_policies_acls(h: &Harness) -> Vec<Step> {
         )
         .await
         .expect_ok();
-    assert_eq!(step.json()["read"]["actors"], json!([]));
-    assert!(step.json()["read"]["users"]
-        .as_array()
-        .unwrap()
-        .contains(&json!(reader)));
+    assert_eq!(
+        step.json()["read"]["actors"],
+        json!([]),
+        "granular acl read still lists the direct actors"
+    );
+    assert!(
+        step.json()["read"]["users"]
+            .as_array()
+            .expect("granular acl users are an array")
+            .contains(&json!(reader)),
+        "granular acl read does not expand the reader user: {}",
+        step.json()
+    );
     steps.push(step);
 
     // Non-local group ACEs survive the round trip through either backend.
@@ -3180,7 +3683,7 @@ async fn scenario_policies_acls(h: &Harness) -> Vec<Step> {
             "write group acl",
             "PUT",
             &format!("/organizations/{org}/nodes/web1/_acl/read"),
-            &serde_json::to_vec(&body).unwrap(),
+            &serde_json::to_vec(&body).expect("serialize test request body"),
             "pivotal",
         )
         .await
@@ -3197,9 +3700,17 @@ async fn scenario_policies_acls(h: &Harness) -> Vec<Step> {
         )
         .await
         .expect_ok();
-    let groups = step.json()["read"]["groups"].as_array().unwrap();
-    assert!(groups.contains(&json!("::server-admins")));
-    assert!(groups.contains(&json!(format!("{other}::admins"))));
+    let groups = step.json()["read"]["groups"]
+        .as_array()
+        .expect("acl groups are an array");
+    assert!(
+        groups.contains(&json!("::server-admins")),
+        "non-local server-admins group did not survive the round trip: {groups:?}"
+    );
+    assert!(
+        groups.contains(&json!(format!("{other}::admins"))),
+        "non-local organization group did not survive the round trip: {groups:?}"
+    );
     steps.push(step);
 
     // Policy group teardown.
@@ -3215,7 +3726,8 @@ async fn scenario_policies_acls(h: &Harness) -> Vec<Step> {
         .expect_ok();
     assert_eq!(
         step.json(),
-        &serde_json::from_slice::<Value>(revision).unwrap()
+        &serde_json::from_slice::<Value>(revision).expect("parse policy revision literal"),
+        "removing the association does not echo the revision"
     );
     steps.push(step);
 
@@ -3234,7 +3746,8 @@ async fn scenario_policies_acls(h: &Harness) -> Vec<Step> {
         &json!({
             "uri": format!("{BASE_URL}/organizations/{org}/policy_groups/prod"),
             "policies": {}
-        })
+        }),
+        "policy group delete does not return the emptied group"
     );
     steps.push(step);
 
@@ -3260,7 +3773,11 @@ async fn scenario_policies_acls(h: &Harness) -> Vec<Step> {
         )
         .await
         .expect_ok();
-    assert_eq!(step.json(), &json!({ "revisions": { "rev1": {} } }));
+    assert_eq!(
+        step.json(),
+        &json!({ "revisions": { "rev1": {} } }),
+        "policy delete does not return the deleted revisions"
+    );
     steps.push(step);
 
     let step = h
@@ -3282,6 +3799,10 @@ async fn scenario_policies_acls(h: &Harness) -> Vec<Step> {
 // Scenario: membership and invitations
 // ---------------------------------------------------------------------------
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "one ordered HTTP transcript; the recorded step order is what the parity check compares"
+)]
 async fn scenario_membership(h: &Harness) -> Vec<Step> {
     let org = h.org();
     let bob = h.name("bob");
@@ -3295,21 +3816,37 @@ async fn scenario_membership(h: &Harness) -> Vec<Step> {
             "create invitation",
             "POST",
             &format!("/organizations/{org}/association_requests"),
-            &serde_json::to_vec(&body).unwrap(),
+            &serde_json::to_vec(&body).expect("serialize test request body"),
             "pivotal",
         )
         .await
         .expect_status(StatusCode::CREATED);
-    assert_eq!(step.json()["organization"]["name"], org);
-    assert_eq!(step.json()["organization_user"]["username"], "pivotal");
-    assert_eq!(step.json()["user"]["email"], format!("{bob}@example.test"));
-    assert_eq!(step.json()["user"]["first_name"], "Parity");
+    assert_eq!(
+        step.json()["organization"]["name"],
+        org,
+        "invitation does not name the organization"
+    );
+    assert_eq!(
+        step.json()["organization_user"]["username"],
+        "pivotal",
+        "invitation does not name the inviting user"
+    );
+    assert_eq!(
+        step.json()["user"]["email"],
+        format!("{bob}@example.test"),
+        "invitation does not carry the invited user's email"
+    );
+    assert_eq!(
+        step.json()["user"]["first_name"],
+        "Parity",
+        "invitation does not carry the invited user's first name"
+    );
     let invitation_id = step.json()["uri"]
         .as_str()
-        .unwrap()
+        .expect("invitation URI is a string")
         .rsplit('/')
         .next()
-        .unwrap()
+        .expect("invitation URI has a last segment")
         .to_string();
     steps.push(step);
 
@@ -3325,7 +3862,8 @@ async fn scenario_membership(h: &Harness) -> Vec<Step> {
         .expect_ok();
     assert_eq!(
         step.json(),
-        &json!([{ "id": invitation_id, "username": bob }])
+        &json!([{ "id": invitation_id, "username": bob }]),
+        "organization invitation list does not match the created invitation"
     );
     steps.push(step);
 
@@ -3341,7 +3879,8 @@ async fn scenario_membership(h: &Harness) -> Vec<Step> {
         .expect_ok();
     assert_eq!(
         step.json(),
-        &json!([{ "id": invitation_id, "orgname": org }])
+        &json!([{ "id": invitation_id, "orgname": org }]),
+        "user invitation list does not match the created invitation"
     );
     steps.push(step);
 
@@ -3355,7 +3894,11 @@ async fn scenario_membership(h: &Harness) -> Vec<Step> {
         )
         .await
         .expect_ok();
-    assert_eq!(step.json(), &json!({ "value": 1 }));
+    assert_eq!(
+        step.json(),
+        &json!({ "value": 1 }),
+        "invitation count does not report the pending invitation"
+    );
     steps.push(step);
 
     let step = h
@@ -3368,8 +3911,16 @@ async fn scenario_membership(h: &Harness) -> Vec<Step> {
         )
         .await
         .expect_ok();
-    assert_eq!(step.json()["organization"]["name"], org);
-    assert_eq!(step.json()["orgname"], org);
+    assert_eq!(
+        step.json()["organization"]["name"],
+        org,
+        "accepted invitation does not return the organization"
+    );
+    assert_eq!(
+        step.json()["orgname"],
+        org,
+        "accepted invitation does not return the organization name"
+    );
     steps.push(step);
 
     let step = h
@@ -3382,7 +3933,11 @@ async fn scenario_membership(h: &Harness) -> Vec<Step> {
         )
         .await
         .expect_ok();
-    assert_eq!(step.json(), &json!({ "value": 0 }));
+    assert_eq!(
+        step.json(),
+        &json!({ "value": 0 }),
+        "invitation count does not drop after accepting"
+    );
     steps.push(step);
 
     // OAuth v1 identity reads use the same membership data through a bearer
@@ -3399,13 +3954,19 @@ async fn scenario_membership(h: &Harness) -> Vec<Step> {
             &format!("{}-member", h.run),
             "https://parity.example/member",
             "read",
-            true,
+            Confidential::Yes,
         )
         .await
         .expect("create member oauth application");
     let token = h
         .store
-        .create_oauth_access_token(&bob_user.id, application.id, "read", Some(3600), false)
+        .create_oauth_access_token(
+            &bob_user.id,
+            application.id,
+            "read",
+            Some(3600),
+            RefreshToken::Omit,
+        )
         .await
         .expect("create member token");
     let bearer = format!("Bearer {}", token.token);
@@ -3421,7 +3982,11 @@ async fn scenario_membership(h: &Harness) -> Vec<Step> {
         )
         .await
         .expect_ok();
-    assert_eq!(step.json()["username"], bob);
+    assert_eq!(
+        step.json()["username"],
+        bob,
+        "oauth /id/v1/me does not return the bearer user"
+    );
     steps.push(step);
 
     let step = h
@@ -3435,8 +4000,19 @@ async fn scenario_membership(h: &Harness) -> Vec<Step> {
         )
         .await
         .expect_ok();
-    assert_eq!(step.json().as_array().unwrap().len(), 1);
-    assert_eq!(step.json()[0]["name"], org);
+    assert_eq!(
+        step.json()
+            .as_array()
+            .expect("oauth organization list is an array")
+            .len(),
+        1,
+        "oauth me organizations does not return the accepted membership"
+    );
+    assert_eq!(
+        step.json()[0]["name"],
+        org,
+        "oauth me organizations returns the wrong organization"
+    );
     steps.push(step);
 
     let step = h
@@ -3450,8 +4026,16 @@ async fn scenario_membership(h: &Harness) -> Vec<Step> {
         )
         .await
         .expect_ok();
-    assert_eq!(step.json()["id"], bob);
-    assert_eq!(step.json()["username"], bob);
+    assert_eq!(
+        step.json()["id"],
+        bob,
+        "oauth user lookup by name does not return the user id"
+    );
+    assert_eq!(
+        step.json()["username"],
+        bob,
+        "oauth user lookup by name does not return the username"
+    );
     steps.push(step);
 
     let step = h
@@ -3465,8 +4049,16 @@ async fn scenario_membership(h: &Harness) -> Vec<Step> {
         )
         .await
         .expect_ok();
-    assert_eq!(step.json()["id"], bob);
-    assert_eq!(step.json()["username"], bob);
+    assert_eq!(
+        step.json()["id"],
+        bob,
+        "oauth user lookup by id does not return the user id"
+    );
+    assert_eq!(
+        step.json()["username"],
+        bob,
+        "oauth user lookup by id does not return the username"
+    );
     steps.push(step);
 
     let step = h
@@ -3479,13 +4071,22 @@ async fn scenario_membership(h: &Harness) -> Vec<Step> {
         )
         .await
         .expect_ok();
-    let members = step.json().as_array().unwrap();
-    assert!(members
-        .iter()
-        .any(|entry| entry["user"]["username"] == "pivotal"));
-    assert!(members
-        .iter()
-        .any(|entry| entry["user"]["username"] == bob.as_str()));
+    let members = step
+        .json()
+        .as_array()
+        .expect("organization member list is an array");
+    assert!(
+        members
+            .iter()
+            .any(|entry| entry["user"]["username"] == "pivotal"),
+        "organization member list is missing the creator: {members:?}"
+    );
+    assert!(
+        members
+            .iter()
+            .any(|entry| entry["user"]["username"] == bob.as_str()),
+        "organization member list is missing the accepted member: {members:?}"
+    );
     steps.push(step);
 
     let step = h
@@ -3498,7 +4099,11 @@ async fn scenario_membership(h: &Harness) -> Vec<Step> {
         )
         .await
         .expect_ok();
-    assert_eq!(step.json()["username"], bob);
+    assert_eq!(
+        step.json()["username"],
+        bob,
+        "read member does not return the member"
+    );
     steps.push(step);
 
     let step = h
@@ -3511,10 +4116,15 @@ async fn scenario_membership(h: &Harness) -> Vec<Step> {
         )
         .await
         .expect_ok();
-    assert_eq!(step.json()[0]["organization"]["name"], org);
+    assert_eq!(
+        step.json()[0]["organization"]["name"],
+        org,
+        "member organization list is missing the joined organization"
+    );
     assert_eq!(
         step.json()[0]["organization"]["full_name"],
-        format!("Parity {org}")
+        format!("Parity {org}"),
+        "member organization list does not return the full name"
     );
     steps.push(step);
 
@@ -3528,7 +4138,11 @@ async fn scenario_membership(h: &Harness) -> Vec<Step> {
         )
         .await
         .expect_ok();
-    assert_eq!(step.json()["username"], bob);
+    assert_eq!(
+        step.json()["username"],
+        bob,
+        "member removal does not return the removed member"
+    );
     steps.push(step);
 
     let step = h
@@ -3541,7 +4155,11 @@ async fn scenario_membership(h: &Harness) -> Vec<Step> {
         )
         .await
         .expect_ok();
-    assert_eq!(step.json(), &json!([]));
+    assert_eq!(
+        step.json(),
+        &json!([]),
+        "removed member still sees the organization"
+    );
     steps.push(step);
 
     // Re-invite, then delete the invitation instead of accepting it.
@@ -3550,17 +4168,17 @@ async fn scenario_membership(h: &Harness) -> Vec<Step> {
             "create second invitation",
             "POST",
             &format!("/organizations/{org}/association_requests"),
-            &serde_json::to_vec(&body).unwrap(),
+            &serde_json::to_vec(&body).expect("serialize test request body"),
             "pivotal",
         )
         .await
         .expect_status(StatusCode::CREATED);
     let second_id = step.json()["uri"]
         .as_str()
-        .unwrap()
+        .expect("invitation URI is a string")
         .rsplit('/')
         .next()
-        .unwrap()
+        .expect("invitation URI has a last segment")
         .to_string();
     steps.push(step);
 
@@ -3574,8 +4192,16 @@ async fn scenario_membership(h: &Harness) -> Vec<Step> {
         )
         .await
         .expect_ok();
-    assert_eq!(step.json()["id"], second_id);
-    assert_eq!(step.json()["orgname"], org);
+    assert_eq!(
+        step.json()["id"],
+        second_id,
+        "invitation delete does not return the deleted invitation id"
+    );
+    assert_eq!(
+        step.json()["orgname"],
+        org,
+        "invitation delete does not return the organization name"
+    );
     steps.push(step);
 
     let step = h
@@ -3588,7 +4214,11 @@ async fn scenario_membership(h: &Harness) -> Vec<Step> {
         )
         .await
         .expect_ok();
-    assert_eq!(step.json(), &json!({ "value": 0 }));
+    assert_eq!(
+        step.json(),
+        &json!({ "value": 0 }),
+        "invitation count does not drop after deleting the invitation"
+    );
     steps.push(step);
 
     // Direct membership add, duplicate conflict and removal.
@@ -3598,7 +4228,7 @@ async fn scenario_membership(h: &Harness) -> Vec<Step> {
             "add member directly",
             "POST",
             &format!("/organizations/{org}/users"),
-            &serde_json::to_vec(&body).unwrap(),
+            &serde_json::to_vec(&body).expect("serialize test request body"),
             "pivotal",
         )
         .await
@@ -3610,14 +4240,15 @@ async fn scenario_membership(h: &Harness) -> Vec<Step> {
             "add duplicate member",
             "POST",
             &format!("/organizations/{org}/users"),
-            &serde_json::to_vec(&body).unwrap(),
+            &serde_json::to_vec(&body).expect("serialize test request body"),
             "pivotal",
         )
         .await
         .expect_status(StatusCode::CONFLICT);
     assert_eq!(
         step.json(),
-        &json!({"error": "The association already exists."})
+        &json!({"error": "The association already exists."}),
+        "duplicate membership does not return the conflict error"
     );
     steps.push(step);
 
@@ -3640,6 +4271,10 @@ async fn scenario_membership(h: &Harness) -> Vec<Step> {
 // Scenario: OAuth identity surface
 // ---------------------------------------------------------------------------
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "one ordered HTTP transcript; the recorded step order is what the parity check compares"
+)]
 async fn scenario_oauth(h: &Harness) -> Vec<Step> {
     let mut steps = Vec::new();
     let redirect = "https://parity.example/callback";
@@ -3654,7 +4289,8 @@ async fn scenario_oauth(h: &Harness) -> Vec<Step> {
             "status": "ok",
             "erchef": { "status": "reachable" },
             "postgres": { "status": "reachable" }
-        })
+        }),
+        "oauth status does not report both backends as reachable"
     );
     steps.push(step);
 
@@ -3688,7 +4324,11 @@ async fn scenario_oauth(h: &Harness) -> Vec<Step> {
         )
         .await
         .expect_status(StatusCode::UNAUTHORIZED);
-    assert_eq!(step.json()["error"], "invalid_client");
+    assert_eq!(
+        step.json()["error"],
+        "invalid_client",
+        "authorize with an unknown client does not return invalid_client"
+    );
     steps.push(step);
 
     let step = h
@@ -3708,7 +4348,12 @@ async fn scenario_oauth(h: &Harness) -> Vec<Step> {
     // requests below still exercise the real OAuth HTTP surface.
     let application = h
         .store
-        .create_oauth_application(&format!("{}-bootstrap", h.run), redirect, "read", true)
+        .create_oauth_application(
+            &format!("{}-bootstrap", h.run),
+            redirect,
+            "read",
+            Confidential::Yes,
+        )
         .await
         .expect("create bootstrap oauth application");
     let pivotal = h
@@ -3719,7 +4364,13 @@ async fn scenario_oauth(h: &Harness) -> Vec<Step> {
         .expect("pivotal exists");
     let admin_token = h
         .store
-        .create_oauth_access_token(&pivotal.id, application.id, "read", Some(3600), false)
+        .create_oauth_access_token(
+            &pivotal.id,
+            application.id,
+            "read",
+            Some(3600),
+            RefreshToken::Omit,
+        )
         .await
         .expect("create admin token");
     let bearer = format!("Bearer {}", admin_token.token);
@@ -3735,7 +4386,11 @@ async fn scenario_oauth(h: &Harness) -> Vec<Step> {
         )
         .await
         .expect_status(StatusCode::UNAUTHORIZED);
-    assert_eq!(step.json()["error"], "invalid_client");
+    assert_eq!(
+        step.json()["error"],
+        "invalid_client",
+        "token exchange with an unknown client does not return invalid_client"
+    );
     steps.push(step);
 
     let step = h
@@ -3753,7 +4408,11 @@ async fn scenario_oauth(h: &Harness) -> Vec<Step> {
         )
         .await
         .expect_status(StatusCode::UNAUTHORIZED);
-    assert_eq!(step.json()["error"], "invalid_client");
+    assert_eq!(
+        step.json()["error"],
+        "invalid_client",
+        "token exchange with a bad secret does not return invalid_client"
+    );
     steps.push(step);
 
     let step = h
@@ -3771,7 +4430,11 @@ async fn scenario_oauth(h: &Harness) -> Vec<Step> {
         )
         .await
         .expect_status(StatusCode::BAD_REQUEST);
-    assert_eq!(step.json()["error"], "unsupported_grant_type");
+    assert_eq!(
+        step.json()["error"],
+        "unsupported_grant_type",
+        "the password grant does not report itself as unsupported"
+    );
     steps.push(step);
 
     // Application CRUD through the admin bearer token.
@@ -3785,7 +4448,7 @@ async fn scenario_oauth(h: &Harness) -> Vec<Step> {
             "create oauth application",
             "POST",
             "/id/oauth/applications",
-            &serde_json::to_vec(&body).unwrap(),
+            &serde_json::to_vec(&body).expect("serialize test request body"),
             "application/json",
             &[
                 (header::AUTHORIZATION.as_str(), bearer.clone()),
@@ -3794,9 +4457,19 @@ async fn scenario_oauth(h: &Harness) -> Vec<Step> {
         )
         .await
         .expect_status(StatusCode::CREATED);
-    assert_eq!(step.json()["name"], body["name"]);
-    assert_eq!(step.json()["confidential"], true);
-    let application_id = step.json()["id"].as_i64().unwrap();
+    assert_eq!(
+        step.json()["name"],
+        body["name"],
+        "created oauth application does not echo the requested name"
+    );
+    assert_eq!(
+        step.json()["confidential"],
+        true,
+        "created oauth application is not confidential"
+    );
+    let application_id = step.json()["id"]
+        .as_i64()
+        .expect("oauth application id is an integer");
     steps.push(step);
 
     let step = h
@@ -3814,7 +4487,14 @@ async fn scenario_oauth(h: &Harness) -> Vec<Step> {
         .await
         .expect_ok();
     let filtered = filter_oauth_applications(step.json(), &h.run);
-    assert_eq!(filtered.as_array().unwrap().len(), 2);
+    assert_eq!(
+        filtered
+            .as_array()
+            .expect("filtered oauth application list is an array")
+            .len(),
+        2,
+        "oauth application list does not contain both run applications"
+    );
     steps.push(step.map_json(|_| filtered));
 
     let step = h
@@ -3831,7 +4511,11 @@ async fn scenario_oauth(h: &Harness) -> Vec<Step> {
         )
         .await
         .expect_ok();
-    assert_eq!(step.json()["id"], application_id);
+    assert_eq!(
+        step.json()["id"],
+        application_id,
+        "read oauth application does not return the created application"
+    );
     steps.push(step);
 
     let step = h
@@ -3839,7 +4523,8 @@ async fn scenario_oauth(h: &Harness) -> Vec<Step> {
             "update oauth application",
             "PUT",
             &format!("/id/oauth/applications/{application_id}"),
-            &serde_json::to_vec(&json!({ "name": format!("{}-renamed", h.run) })).unwrap(),
+            &serde_json::to_vec(&json!({ "name": format!("{}-renamed", h.run) }))
+                .expect("serialize oauth application update"),
             "application/json",
             &[
                 (header::AUTHORIZATION.as_str(), bearer.clone()),
@@ -3848,7 +4533,11 @@ async fn scenario_oauth(h: &Harness) -> Vec<Step> {
         )
         .await
         .expect_ok();
-    assert_eq!(step.json()["name"], format!("{}-renamed", h.run));
+    assert_eq!(
+        step.json()["name"],
+        format!("{}-renamed", h.run),
+        "oauth application update did not persist the new name"
+    );
     steps.push(step);
 
     let step = h
@@ -3865,7 +4554,11 @@ async fn scenario_oauth(h: &Harness) -> Vec<Step> {
         )
         .await
         .expect_ok();
-    assert_eq!(step.json(), &json!({}));
+    assert_eq!(
+        step.json(),
+        &json!({}),
+        "oauth application delete does not return an empty object"
+    );
     steps.push(step);
 
     let step = h
@@ -3905,9 +4598,20 @@ async fn scenario_oauth(h: &Harness) -> Vec<Step> {
         )
         .await
         .expect_ok();
-    assert_eq!(step.json()["token_type"], "bearer");
-    assert_eq!(step.json()["scope"], "read");
-    let refresh_token = step.json()["refresh_token"].as_str().unwrap().to_string();
+    assert_eq!(
+        step.json()["token_type"],
+        "bearer",
+        "authorization-code exchange does not return a bearer token"
+    );
+    assert_eq!(
+        step.json()["scope"],
+        "read",
+        "authorization-code exchange does not return the granted scope"
+    );
+    let refresh_token = step.json()["refresh_token"]
+        .as_str()
+        .expect("refresh token is a string")
+        .to_string();
     steps.push(step);
 
     let step = h
@@ -3925,7 +4629,11 @@ async fn scenario_oauth(h: &Harness) -> Vec<Step> {
         )
         .await
         .expect_ok();
-    assert_eq!(step.json()["token_type"], "bearer");
+    assert_eq!(
+        step.json()["token_type"],
+        "bearer",
+        "refresh exchange does not return a bearer token"
+    );
     steps.push(step);
 
     let step = h
@@ -3960,7 +4668,11 @@ async fn scenario_oauth(h: &Harness) -> Vec<Step> {
         )
         .await
         .expect_status(StatusCode::BAD_REQUEST);
-    assert_eq!(step.json()["error"], "invalid_grant");
+    assert_eq!(
+        step.json()["error"],
+        "invalid_grant",
+        "reusing a revoked refresh token does not return invalid_grant"
+    );
     steps.push(step);
 
     steps
@@ -3988,6 +4700,10 @@ fn filter_oauth_applications(value: &Value, prefix: &str) -> Value {
 // Scenario: license, status and stats
 // ---------------------------------------------------------------------------
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "one ordered HTTP transcript; the recorded step order is what the parity check compares"
+)]
 async fn scenario_ops(h: &Harness) -> Vec<Step> {
     let org = h.org();
     let mut steps = Vec::new();
@@ -3996,12 +4712,19 @@ async fn scenario_ops(h: &Harness) -> Vec<Step> {
         .send("license baseline", "GET", "/license", b"", "pivotal")
         .await
         .expect_ok();
-    let before_license_nodes = before_license.json()["node_count"].as_u64().unwrap();
-    let before_license_limit = before_license.json()["limit_exceeded"].as_bool().unwrap();
-    let before_license_node_license = before_license.json()["node_license"].as_u64().unwrap();
+    let before_license_nodes = before_license.json()["node_count"]
+        .as_u64()
+        .expect("license node_count is an integer");
+    let before_license_limit = before_license.json()["limit_exceeded"]
+        .as_bool()
+        .expect("license limit_exceeded is a bool");
+    let before_license_node_license = before_license.json()["node_license"]
+        .as_u64()
+        .expect("license node_license is an integer");
     assert_eq!(
         before_license_limit,
-        before_license_nodes > before_license_node_license
+        before_license_nodes > before_license_node_license,
+        "license limit_exceeded does not follow from node_count and node_license"
     );
     steps.push(before_license.map_json(|value| {
         json!({
@@ -4022,9 +4745,19 @@ async fn scenario_ops(h: &Harness) -> Vec<Step> {
         )
         .await
         .expect_ok();
-    let before_stats_nodes = before_stats.json()["nodes"].as_u64().unwrap();
-    assert!(before_stats.json()["uptime_seconds"].is_u64());
-    assert!(before_stats.json()["requests"]["total"].is_u64());
+    let before_stats_nodes = before_stats.json()["nodes"]
+        .as_u64()
+        .expect("stats nodes is an integer");
+    assert!(
+        before_stats.json()["uptime_seconds"].is_u64(),
+        "stats do not report integer uptime_seconds: {}",
+        before_stats.json()
+    );
+    assert!(
+        before_stats.json()["requests"]["total"].is_u64(),
+        "stats do not report an integer request total: {}",
+        before_stats.json()
+    );
     steps.push(before_stats.map_json(|value| {
         json!({
             "uptime_seconds": "<seconds>",
@@ -4051,11 +4784,23 @@ async fn scenario_ops(h: &Harness) -> Vec<Step> {
         .send("license after nodes", "GET", "/license", b"", "pivotal")
         .await
         .expect_ok();
-    let after_license_nodes = step.json()["node_count"].as_u64().unwrap();
-    assert_eq!(after_license_nodes, before_license_nodes + 3);
-    let node_license = step.json()["node_license"].as_u64().unwrap();
+    let after_license_nodes = step.json()["node_count"]
+        .as_u64()
+        .expect("license node_count is an integer");
+    assert_eq!(
+        after_license_nodes,
+        before_license_nodes + 3,
+        "license node_count does not grow with the three created nodes"
+    );
+    let node_license = step.json()["node_license"]
+        .as_u64()
+        .expect("license node_license is an integer");
     let limit_exceeded = after_license_nodes > node_license;
-    assert_eq!(step.json()["limit_exceeded"], limit_exceeded);
+    assert_eq!(
+        step.json()["limit_exceeded"],
+        limit_exceeded,
+        "license limit_exceeded does not follow from node_count and node_license"
+    );
     let after_license_nodes_u64 = after_license_nodes;
     steps.push(step.map_json(|value| {
         json!({
@@ -4076,10 +4821,24 @@ async fn scenario_ops(h: &Harness) -> Vec<Step> {
         )
         .await
         .expect_ok();
-    let after_stats_nodes = step.json()["nodes"].as_u64().unwrap();
-    assert_eq!(after_stats_nodes, before_stats_nodes + 3);
-    assert!(step.json()["uptime_seconds"].is_u64());
-    assert!(step.json()["requests"]["total"].is_u64());
+    let after_stats_nodes = step.json()["nodes"]
+        .as_u64()
+        .expect("stats nodes is an integer");
+    assert_eq!(
+        after_stats_nodes,
+        before_stats_nodes + 3,
+        "stats node count does not grow with the three created nodes"
+    );
+    assert!(
+        step.json()["uptime_seconds"].is_u64(),
+        "stats do not report integer uptime_seconds: {}",
+        step.json()
+    );
+    assert!(
+        step.json()["requests"]["total"].is_u64(),
+        "stats do not report an integer request total: {}",
+        step.json()
+    );
     steps.push(step.map_json(|value| {
         json!({
             "uptime_seconds": "<seconds>",
@@ -4110,18 +4869,38 @@ async fn scenario_ops(h: &Harness) -> Vec<Step> {
     let pool_gauges = step
         .body_text()
         .contains("microwave_server_db_pool_connections{state=\"idle\"}");
-    assert_eq!(pool_gauges, h.cleanup_guard.postgres_url.is_some());
+    assert_eq!(
+        pool_gauges,
+        h.cleanup_guard.postgres_url.is_some(),
+        "prometheus pool gauges do not match the backend (only PostgreSQL has a pool)"
+    );
     let step = step.map_text(prometheus_metrics);
-    assert!(step.json()["microwave_server_nodes"].is_string());
-    assert!(step.json()["microwave_server_requests_total"].is_string());
+    assert!(
+        step.json()["microwave_server_nodes"].is_string(),
+        "prometheus output is missing the node gauge: {}",
+        step.json()
+    );
+    assert!(
+        step.json()["microwave_server_requests_total"].is_string(),
+        "prometheus output is missing the request counter: {}",
+        step.json()
+    );
     steps.push(step);
 
     let step = h
         .send("server status", "GET", "/_status", b"", "pivotal")
         .await
         .expect_ok();
-    assert_eq!(step.json()["status"], "pong");
-    assert_eq!(step.json()["indexing"]["mode"], "embedded");
+    assert_eq!(
+        step.json()["status"],
+        "pong",
+        "server status does not report pong"
+    );
+    assert_eq!(
+        step.json()["indexing"]["mode"],
+        "embedded",
+        "server status does not report the embedded indexer"
+    );
     steps.push(step);
 
     let step = h
@@ -4143,6 +4922,10 @@ async fn scenario_ops(h: &Harness) -> Vec<Step> {
 // Scenario: internal identifiers, validation, controls and env/role reads
 // ---------------------------------------------------------------------------
 
+#[expect(
+    clippy::too_many_lines,
+    reason = "one ordered HTTP transcript; the recorded step order is what the parity check compares"
+)]
 async fn scenario_internal_compat(h: &Harness) -> Vec<Step> {
     let org = h.org();
     let mut steps = vec![create_org(h, &org).await];
@@ -4163,7 +4946,10 @@ async fn scenario_internal_compat(h: &Harness) -> Vec<Step> {
     for key in ["id", "authz_id", "org_id"] {
         let value = json[key].as_str().expect("identifier is a string");
         assert_eq!(value.len(), 32, "{key} is a 32-character id");
-        assert!(value.bytes().all(|byte| byte.is_ascii_hexdigit()));
+        assert!(
+            value.bytes().all(|byte| byte.is_ascii_hexdigit()),
+            "{key} is not hexadecimal: {value}"
+        );
     }
     steps.push(step.map_json(|_| json!({ "id": "<id>", "authz_id": "<id>", "org_id": "<id>" })));
 
@@ -4179,7 +4965,8 @@ async fn scenario_internal_compat(h: &Harness) -> Vec<Step> {
         .expect_status(StatusCode::NOT_FOUND);
     assert_eq!(
         step.json(),
-        &json!({ "error": ["No such 'nodes': 'missing'."] })
+        &json!({ "error": ["No such 'nodes': 'missing'."] }),
+        "missing node identifiers do not return the not-found error"
     );
     steps.push(step);
 
@@ -4195,7 +4982,8 @@ async fn scenario_internal_compat(h: &Harness) -> Vec<Step> {
         .expect_status(StatusCode::NOT_FOUND);
     assert_eq!(
         step.json(),
-        &json!({ "error": ["Unsupported object type: 'search'."] })
+        &json!({ "error": ["Unsupported object type: 'search'."] }),
+        "identifiers on a search path do not return the unsupported-type error"
     );
     steps.push(step);
 
@@ -4207,7 +4995,7 @@ async fn scenario_internal_compat(h: &Harness) -> Vec<Step> {
                 "create environment for roles",
                 "POST",
                 &format!("/organizations/{org}/environments"),
-                &serde_json::to_vec(&body).unwrap(),
+                &serde_json::to_vec(&body).expect("serialize test request body"),
                 "pivotal",
             )
             .await
@@ -4224,7 +5012,7 @@ async fn scenario_internal_compat(h: &Harness) -> Vec<Step> {
             "create role with env run lists",
             "POST",
             &format!("/organizations/{org}/roles"),
-            &serde_json::to_vec(&role).unwrap(),
+            &serde_json::to_vec(&role).expect("serialize role document"),
             "pivotal",
         )
         .await
@@ -4241,7 +5029,11 @@ async fn scenario_internal_compat(h: &Harness) -> Vec<Step> {
         )
         .await
         .expect_ok();
-    assert_eq!(step.json(), &json!(["_default", "ghost", "prod"]));
+    assert_eq!(
+        step.json(),
+        &json!(["_default", "ghost", "prod"]),
+        "role environment list does not merge the declared and default environments"
+    );
     steps.push(step);
 
     for (label, path, expected) in [
@@ -4331,7 +5123,8 @@ async fn scenario_internal_compat(h: &Harness) -> Vec<Step> {
             .expect_ok();
         assert_eq!(
             step.json(),
-            &json!({ "requestor_name": "pivotal", "requestor_type": "user" })
+            &json!({ "requestor_name": "pivotal", "requestor_type": "user" }),
+            "validation of the signed {method} request does not return the signer"
         );
         steps.push(step);
     }
@@ -4376,7 +5169,8 @@ async fn scenario_internal_compat(h: &Harness) -> Vec<Step> {
             .expect_status(StatusCode::GONE);
         assert_eq!(
             step.json(),
-            &json!({ "error": "Resource gone, analytics is no longer supported by Chef Server" })
+            &json!({ "error": "Resource gone, analytics is no longer supported by Chef Server" }),
+            "controls are not reported as gone for {method}"
         );
         steps.push(step);
     }
@@ -4391,7 +5185,7 @@ async fn scenario_internal_compat(h: &Harness) -> Vec<Step> {
             "create recipes environment",
             "POST",
             &format!("/organizations/{org}/environments"),
-            &serde_json::to_vec(&constraint).unwrap(),
+            &serde_json::to_vec(&constraint).expect("serialize environment document"),
             "pivotal",
         )
         .await
@@ -4436,9 +5230,9 @@ async fn scenario_internal_compat(h: &Harness) -> Vec<Step> {
                 &org_id,
                 name,
                 version,
-                &serde_json::to_string(&manifest).unwrap(),
+                &serde_json::to_string(&manifest).expect("serialize seeded cookbook manifest"),
                 &[],
-                false,
+                Frozen::No,
                 &creator,
             )
             .await
@@ -4455,7 +5249,11 @@ async fn scenario_internal_compat(h: &Harness) -> Vec<Step> {
         )
         .await
         .expect_ok();
-    assert_eq!(step.json(), &json!(["apache", "apache::one", "nginx"]));
+    assert_eq!(
+        step.json(),
+        &json!(["apache", "apache::one", "nginx"]),
+        "recipes environment does not honour the cookbook version constraint"
+    );
     steps.push(step);
 
     let step = h
@@ -4468,7 +5266,11 @@ async fn scenario_internal_compat(h: &Harness) -> Vec<Step> {
         )
         .await
         .expect_ok();
-    assert_eq!(step.json(), &json!(["apache", "apache::two", "nginx"]));
+    assert_eq!(
+        step.json(),
+        &json!(["apache", "apache::two", "nginx"]),
+        "default environment recipes do not use the newest cookbook version"
+    );
     steps.push(step);
 
     let step = h
@@ -4483,7 +5285,8 @@ async fn scenario_internal_compat(h: &Harness) -> Vec<Step> {
         .expect_status(StatusCode::NOT_FOUND);
     assert_eq!(
         step.json(),
-        &json!({ "error": ["Cannot load environment missing"] })
+        &json!({ "error": ["Cannot load environment missing"] }),
+        "recipes for a missing environment do not return the load error"
     );
     steps.push(step);
 
@@ -4504,7 +5307,7 @@ macro_rules! parity_test {
         async fn $test() {
             let _guard = PARITY_LOCK.lock().await;
             let run = unique_run();
-            let sqlite = Harness::sqlite(run.clone()).await;
+            let sqlite = Harness::sqlite(run.clone());
             let sqlite_steps = $scenario(&sqlite).await;
 
             let Some(postgres) = Harness::postgres(run).await else {

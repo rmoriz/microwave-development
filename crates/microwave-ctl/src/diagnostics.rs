@@ -15,14 +15,18 @@ const MAX_REQUIRED_RECIPE_BYTES: u64 = 1_048_576;
 
 /// Load the resolved configuration and validate the values required to serve
 /// requests. External backends are checked for the credentials they need.
-pub fn check_config(context: &Context) -> Result<(), CtlError> {
+pub(crate) fn check_config(context: &Context) -> Result<(), CtlError> {
     let (mut problems, checks, warnings, _) = collect_config(context);
     problems.extend(warnings);
-    finish(problems, checks)
+    finish(&problems, &checks)
 }
 
 /// Print the passing checks and turn the problems into one aggregate error.
-fn finish(problems: Vec<String>, checks: Vec<String>) -> Result<(), CtlError> {
+#[expect(
+    clippy::print_stdout,
+    reason = "the passing checks are the command's output"
+)]
+fn finish(problems: &[String], checks: &[String]) -> Result<(), CtlError> {
     if problems.is_empty() {
         for check in checks {
             println!("ok: {check}");
@@ -54,9 +58,26 @@ fn collect_config(context: &Context) -> Collected {
     let mut problems = Vec::new();
     let mut checks = Vec::new();
     let mut warnings = Vec::new();
-    let mut tenant = None;
 
-    if config.paths.data_dir.trim().is_empty() {
+    collect_data_dir_check(context, &mut problems, &mut checks);
+    collect_database_checks(context, &mut problems, &mut checks);
+    collect_server_checks(config, &mut problems, &mut checks);
+    collect_search_checks(config, &mut problems, &mut checks);
+    collect_object_store_checks(context, &mut problems, &mut checks);
+    let tenant = collect_tenant_checks(context, config, &mut problems, &mut checks, &mut warnings);
+    collect_auth_checks(config, &mut problems, &mut checks);
+    collect_keygen_checks(config, &mut problems, &mut checks);
+    collect_data_collector_checks(config, &mut problems, &mut checks);
+    collect_compliance_proxy_checks(config, &mut problems, &mut checks);
+    collect_required_recipe_checks(config, &mut problems, &mut checks);
+    collect_mail_checks(config, &mut problems, &mut checks);
+
+    (problems, checks, warnings, tenant)
+}
+
+/// Check that the configured data directory exists and is a directory.
+fn collect_data_dir_check(context: &Context, problems: &mut Vec<String>, checks: &mut Vec<String>) {
+    if context.config.paths.data_dir.trim().is_empty() {
         problems.push("paths.data_dir must not be empty".to_string());
     } else if context.data_dir.exists() && !context.data_dir.is_dir() {
         problems.push(format!(
@@ -66,7 +87,15 @@ fn collect_config(context: &Context) -> Collected {
     } else {
         checks.push(format!("data_dir {}", context.data_dir.display()));
     }
+}
 
+/// Check the pool size, the database URL shape and the SQLite file.
+fn collect_database_checks(
+    context: &Context,
+    problems: &mut Vec<String>,
+    checks: &mut Vec<String>,
+) {
+    let config = &context.config;
     // Defensive: `Context::load` already runs `Config::validate`, which rejects
     // a zero value. This only fires for configs built without validation; keep
     // it when the load path changes.
@@ -99,7 +128,10 @@ fn collect_config(context: &Context) -> Collected {
             }
         }
     }
+}
 
+/// Check the bind address and, when enabled, the TLS material.
+fn collect_server_checks(config: &Config, problems: &mut Vec<String>, checks: &mut Vec<String>) {
     match resolve_bind(&config.server.bind) {
         Some(bind) => checks.push(format!("server.bind {bind}")),
         None => problems.push(format!(
@@ -120,7 +152,10 @@ fn collect_config(context: &Context) -> Collected {
     } else {
         checks.push("tls disabled".to_string());
     }
+}
 
+/// Check the search backend and the URL it needs.
+fn collect_search_checks(config: &Config, problems: &mut Vec<String>, checks: &mut Vec<String>) {
     match config.search.backend {
         SearchBackend::Embedded => checks.push("search embedded".to_string()),
         backend => match non_empty(config.search.url.as_deref()) {
@@ -135,7 +170,15 @@ fn collect_config(context: &Context) -> Collected {
             )),
         },
     }
+}
 
+/// Check the object-store backend settings shared by every organization.
+fn collect_object_store_checks(
+    context: &Context,
+    problems: &mut Vec<String>,
+    checks: &mut Vec<String>,
+) {
+    let config = &context.config;
     match config.object_store.backend {
         ObjectStoreBackend::Local => checks.push("object_store local".to_string()),
         backend => {
@@ -178,81 +221,108 @@ fn collect_config(context: &Context) -> Collected {
             }
         }
     }
+}
 
-    if config.object_store.backend != ObjectStoreBackend::Local
-        || !config.quotas.organizations.is_empty()
+/// Check the object-store tenant map and the quota organization names.
+///
+/// Returns `None` for the local backend without quotas; the organization table
+/// is then never read.
+fn collect_tenant_checks(
+    context: &Context,
+    config: &Config,
+    problems: &mut Vec<String>,
+    checks: &mut Vec<String>,
+    warnings: &mut Vec<String>,
+) -> Option<Result<TenantState, String>> {
+    if config.object_store.backend == ObjectStoreBackend::Local
+        && config.quotas.organizations.is_empty()
     {
-        match tenant_state(context, config) {
-            Ok(TenantState::Known { orgs, credentials }) => {
-                if config.object_store.backend != ObjectStoreBackend::Local {
-                    // Defensive: `Config::validate` already rejects both, so
-                    // this only fires for configs built without validation.
-                    if !config.object_store.require_org_bucket {
-                        if let Some(bucket) = non_empty(config.object_store.bucket.as_deref()) {
-                            if !valid_bucket_name(bucket.trim()) {
-                                problems.push(format!(
-                                    "object_store.bucket {bucket:?} is not a valid bucket name"
-                                ));
-                            }
-                        }
-                    }
-                    for (organization, entry) in &config.object_store.organizations {
-                        if !valid_bucket_name(entry.bucket.trim()) {
-                            problems.push(format!(
-                                "object_store.organizations.{organization}.bucket {:?} is not a valid bucket name",
-                                entry.bucket
-                            ));
-                        }
-                    }
-                    let issues = tenant_issues(&config.object_store, &orgs, &credentials);
-                    if issues.is_empty() {
-                        checks.push(format!(
-                            "object_store tenant map {} organization(s)",
-                            orgs.len()
-                        ));
-                    } else {
-                        for issue in issues {
-                            problems.push(issue.to_string());
-                        }
-                    }
-                }
-                if !config.quotas.organizations.is_empty() {
-                    for organization in config.quotas.organizations.keys() {
-                        if !orgs.contains(organization) {
-                            warnings.push(format!(
-                                "quotas.organizations.{organization} names an unknown organization"
-                            ));
-                        }
-                    }
-                    checks.push(format!(
-                        "quotas: {} organization(s)",
-                        config.quotas.organizations.len()
+        return None;
+    }
+    match tenant_state(context, config) {
+        Ok(TenantState::Known { orgs, credentials }) => {
+            check_known_tenant(config, &orgs, &credentials, problems, checks, warnings);
+            Some(Ok(TenantState::Known { orgs, credentials }))
+        }
+        Ok(TenantState::Unknown) => {
+            // A fresh install has no organization table yet; the mapped
+            // entries cannot be cross-checked, but the config is not wrong.
+            if config.object_store.backend != ObjectStoreBackend::Local {
+                checks.push("object_store tenant map (organization table not readable yet)".into());
+            }
+            if !config.quotas.organizations.is_empty() {
+                checks.push("quotas: (organization table not readable yet)".into());
+            }
+            Some(Ok(TenantState::Unknown))
+        }
+        Err(error) => {
+            problems.push(format!(
+                "cannot read organizations and object-store credentials: {error}"
+            ));
+            Some(Err(error))
+        }
+    }
+}
+
+/// Cross-check the mapped buckets and quotas against the organization table
+/// that was actually read.
+fn check_known_tenant(
+    config: &Config,
+    orgs: &BTreeSet<String>,
+    credentials: &BTreeMap<String, OrgCredentials>,
+    problems: &mut Vec<String>,
+    checks: &mut Vec<String>,
+    warnings: &mut Vec<String>,
+) {
+    if config.object_store.backend != ObjectStoreBackend::Local {
+        // Defensive: `Config::validate` already rejects both, so
+        // this only fires for configs built without validation.
+        if !config.object_store.require_org_bucket {
+            if let Some(bucket) = non_empty(config.object_store.bucket.as_deref()) {
+                if !valid_bucket_name(bucket.trim()) {
+                    problems.push(format!(
+                        "object_store.bucket {bucket:?} is not a valid bucket name"
                     ));
                 }
-                tenant = Some(Ok(TenantState::Known { orgs, credentials }));
             }
-            Ok(TenantState::Unknown) => {
-                // A fresh install has no organization table yet; the mapped
-                // entries cannot be cross-checked, but the config is not wrong.
-                if config.object_store.backend != ObjectStoreBackend::Local {
-                    checks.push(
-                        "object_store tenant map (organization table not readable yet)".into(),
-                    );
-                }
-                if !config.quotas.organizations.is_empty() {
-                    checks.push("quotas: (organization table not readable yet)".into());
-                }
-                tenant = Some(Ok(TenantState::Unknown));
-            }
-            Err(error) => {
+        }
+        for (organization, entry) in &config.object_store.organizations {
+            if !valid_bucket_name(entry.bucket.trim()) {
                 problems.push(format!(
-                    "cannot read organizations and object-store credentials: {error}"
+                    "object_store.organizations.{organization}.bucket {:?} is not a valid bucket name",
+                    entry.bucket
                 ));
-                tenant = Some(Err(error));
+            }
+        }
+        let issues = tenant_issues(&config.object_store, orgs, credentials);
+        if issues.is_empty() {
+            checks.push(format!(
+                "object_store tenant map {} organization(s)",
+                orgs.len()
+            ));
+        } else {
+            for issue in issues {
+                problems.push(issue.to_string());
             }
         }
     }
+    if !config.quotas.organizations.is_empty() {
+        for organization in config.quotas.organizations.keys() {
+            if !orgs.contains(organization) {
+                warnings.push(format!(
+                    "quotas.organizations.{organization} names an unknown organization"
+                ));
+            }
+        }
+        checks.push(format!(
+            "quotas: {} organization(s)",
+            config.quotas.organizations.len()
+        ));
+    }
+}
 
+/// Check the superuser name and the `WebUI` key path.
+fn collect_auth_checks(config: &Config, problems: &mut Vec<String>, checks: &mut Vec<String>) {
     if config.auth.superuser_name.trim().is_empty() {
         problems.push("auth.superuser_name must not be empty".to_string());
     } else {
@@ -273,7 +343,10 @@ fn collect_config(context: &Context) -> Collected {
             None => checks.push("auth.webui_key_path default".to_string()),
         }
     }
+}
 
+/// Check the key-generation pool settings.
+fn collect_keygen_checks(config: &Config, problems: &mut Vec<String>, checks: &mut Vec<String>) {
     match config.keygen.validate() {
         Ok(()) => checks.push(format!(
             "keygen size {} workers {} warm_up {}",
@@ -281,7 +354,14 @@ fn collect_config(context: &Context) -> Collected {
         )),
         Err(reason) => problems.push(reason),
     }
+}
 
+/// Check the data-collector URL, timeout and action toggle.
+fn collect_data_collector_checks(
+    config: &Config,
+    problems: &mut Vec<String>,
+    checks: &mut Vec<String>,
+) {
     if let Some(root_url) = non_empty(config.data_collector.root_url.as_deref()) {
         match parse_http_url(root_url) {
             Some(url) => checks.push(format!("data_collector.root_url {}", redacted_url(&url))),
@@ -303,6 +383,14 @@ fn collect_config(context: &Context) -> Collected {
     if config.data_collector.actions_enabled() {
         checks.push("data_collector.actions enabled".to_string());
     }
+}
+
+/// Check the compliance-proxy URL, timeout and TLS verification switch.
+fn collect_compliance_proxy_checks(
+    config: &Config,
+    problems: &mut Vec<String>,
+    checks: &mut Vec<String>,
+) {
     if let Some(url) = non_empty(config.compliance_proxy.url.as_deref()) {
         match parse_http_url(url) {
             Some(url) => checks.push(format!("compliance_proxy.url {}", redacted_url(&url))),
@@ -323,6 +411,14 @@ fn collect_config(context: &Context) -> Collected {
     if config.compliance_proxy.insecure_skip_tls_verify && config.compliance_proxy.is_configured() {
         checks.push("compliance_proxy TLS verification disabled".to_string());
     }
+}
+
+/// Check the required-recipe path when the feature is enabled.
+fn collect_required_recipe_checks(
+    config: &Config,
+    problems: &mut Vec<String>,
+    checks: &mut Vec<String>,
+) {
     if config.required_recipe.enabled {
         match non_empty(config.required_recipe.path.as_deref()) {
             Some(path) => match validate_required_recipe_path(Path::new(path)) {
@@ -336,15 +432,16 @@ fn collect_config(context: &Context) -> Collected {
             ),
         }
     }
+}
 
+/// Check the SMTP settings when mail delivery is enabled.
+fn collect_mail_checks(config: &Config, problems: &mut Vec<String>, checks: &mut Vec<String>) {
     if config.mail.is_enabled() {
         match SmtpMailer::validate_mail_config(&config.mail) {
             Ok(_) => checks.push("mail smtp".to_string()),
             Err(error) => problems.push(format!("mail configuration: {error}")),
         }
     }
-
-    (problems, checks, warnings, tenant)
 }
 
 /// What the tenant checks can know about the organization table.
@@ -449,25 +546,50 @@ fn table_missing(error: &StoreError) -> bool {
     message.contains("no such table: orgs") || message.contains("relation \"orgs\" does not exist")
 }
 
+/// Whether the diagnostics also probe the configured services.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Probe {
+    /// Run the local checks only.
+    Skip,
+    /// Also probe the configured services.
+    Run,
+}
+
+impl From<bool> for Probe {
+    fn from(probe: bool) -> Self {
+        if probe {
+            Self::Run
+        } else {
+            Self::Skip
+        }
+    }
+}
+
 /// Report the object-store tenant state and the last reload result.
 ///
-/// Offline unless `probe` is set, in which case every configured bucket gets
-/// one signed `HEAD`.
-pub fn diagnostics(context: &Context, probe: bool) -> Result<(), CtlError> {
+/// Offline unless [`Probe::Run`] is passed, in which case every configured
+/// bucket gets one signed `HEAD`.
+#[expect(
+    clippy::print_stdout,
+    reason = "the tenant, quota and reload report is the command's output"
+)]
+pub(crate) fn diagnostics(context: &Context, probe: Probe) -> Result<(), CtlError> {
     let config = &context.config;
     let (mut problems, checks, warnings, tenant) = collect_config(context);
 
-    println!(
-        "{}",
-        summary(config.object_store.require_org_bucket, &tenant)
-    );
+    let mode = if config.object_store.require_org_bucket {
+        BucketMode::PerOrg
+    } else {
+        BucketMode::Shared
+    };
+    println!("{}", summary(mode, tenant.as_ref()));
     println!("{}", quotas_summary(config));
     println!("{}", reload_summary(&context.data_dir));
     for warning in &warnings {
         println!("warn: {warning}");
     }
 
-    if probe {
+    if probe == Probe::Run {
         println!("probing every configured bucket");
         let credentials = match &tenant {
             Some(Ok(TenantState::Known { credentials, .. })) => Some(credentials),
@@ -475,32 +597,42 @@ pub fn diagnostics(context: &Context, probe: bool) -> Result<(), CtlError> {
         };
         probe_buckets(context, credentials, &mut problems)?;
     }
-    finish(problems, checks)
+    finish(&problems, &checks)
+}
+
+/// Whether the object store keeps one bucket per organization or a shared one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BucketMode {
+    /// One bucket per organization; no shared bucket is configured.
+    PerOrg,
+    /// A single shared bucket serves every organization.
+    Shared,
 }
 
 /// The strict and organization summary lines. `None` is the local backend
 /// without quotas (the organization table is never read), `Some(Err(..))` an
 /// unreadable store and `Unknown` an unreadable table.
-fn summary(strict: bool, tenant: &Option<Result<TenantState, String>>) -> String {
+fn summary(mode: BucketMode, tenant: Option<&Result<TenantState, String>>) -> String {
     let organizations = match tenant {
         None => "0".to_string(),
         Some(Ok(TenantState::Known { orgs, .. })) => orgs.len().to_string(),
-        Some(Ok(TenantState::Unknown)) | Some(Err(_)) => "?".to_string(),
+        Some(Ok(TenantState::Unknown) | Err(_)) => "?".to_string(),
     };
-    format!(
-        "strict: {}\norganizations: {organizations}",
-        if strict { "enabled" } else { "disabled" }
-    )
+    let strict = match mode {
+        BucketMode::PerOrg => "enabled",
+        BucketMode::Shared => "disabled",
+    };
+    format!("strict: {strict}\norganizations: {organizations}")
 }
 
 fn quotas_summary(config: &Config) -> String {
-    if !config.quotas.enabled {
-        "quotas: disabled".to_string()
-    } else {
+    if config.quotas.enabled {
         format!(
             "quotas: {} organization(s)",
             config.quotas.organizations.len()
         )
+    } else {
+        "quotas: disabled".to_string()
     }
 }
 
@@ -528,6 +660,10 @@ fn status_field<'a>(status: &'a serde_json::Value, field: &str) -> &'a str {
 
 /// Send one `HEAD` per configured bucket, sequentially, and record each
 /// failure. The token never appears here.
+#[expect(
+    clippy::print_stdout,
+    reason = "each successful probe line is part of the command's report"
+)]
 fn probe_buckets(
     context: &Context,
     credentials: Option<&BTreeMap<String, OrgCredentials>>,
@@ -651,13 +787,11 @@ fn probe_config(
     let access_key = credentials
         .map(|credentials| credentials.access_key.trim())
         .filter(|value| !value.is_empty())
-        .map(str::to_string)
-        .unwrap_or_else(|| shared_access_key.to_string());
+        .map_or_else(|| shared_access_key.to_string(), str::to_string);
     let secret_key = credentials
         .map(|credentials| credentials.secret_key.trim())
         .filter(|value| !value.is_empty())
-        .map(str::to_string)
-        .unwrap_or_else(|| shared_secret_key.to_string());
+        .map_or_else(|| shared_secret_key.to_string(), str::to_string);
     let mut config = S3Config::new(endpoint, bucket, region, access_key, secret_key);
     config.path_style = entry
         .and_then(|entry| entry.path_style)
@@ -683,7 +817,15 @@ fn resolve_bind(bind: &str) -> Option<SocketAddr> {
 /// Report the high-availability state. Chef Server's DRBD/keepalived HA was
 /// removed upstream; Microwave is single-node, so this is an honest report
 /// rather than an attempt to query services that do not exist.
-pub fn ha_status(context: &Context) -> Result<(), CtlError> {
+#[expect(
+    clippy::unnecessary_wraps,
+    reason = "every subcommand handler returns `Result`, so the dispatcher can forward it unchanged"
+)]
+#[expect(
+    clippy::print_stdout,
+    reason = "the availability report is the command's output"
+)]
+pub(crate) fn ha_status(context: &Context) -> Result<(), CtlError> {
     let config = &context.config;
     println!("mode: standalone");
     println!("nodes: 1");
@@ -741,8 +883,7 @@ pub(crate) fn parse_psql_args(raw: &[String]) -> Result<PsqlInvocation, CtlError
 
     let service = if passthrough
         .first()
-        .map(|value| is_psql_service_name(value, passthrough.len() > 1))
-        .unwrap_or(false)
+        .is_some_and(|value| is_psql_service_name(value, passthrough.len()))
     {
         Some(passthrough.remove(0))
     } else {
@@ -785,7 +926,9 @@ const KNOWN_PSQL_SERVICES: &[&str] = &[
     "stats",
 ];
 
-fn is_psql_service_name(value: &str, has_trailing_arguments: bool) -> bool {
+/// Whether `value` looks like a service name. A bare name is only accepted
+/// when it is a known service; `argument_count` includes the name itself.
+fn is_psql_service_name(value: &str, argument_count: usize) -> bool {
     let plausible = !value.is_empty()
         && value.len() <= 255
         && !value.starts_with('-')
@@ -793,7 +936,7 @@ fn is_psql_service_name(value: &str, has_trailing_arguments: bool) -> bool {
             .chars()
             .all(|character| character.is_ascii_alphanumeric() || "_-:".contains(character));
     plausible
-        && (has_trailing_arguments
+        && (argument_count > 1
             || KNOWN_PSQL_SERVICES
                 .iter()
                 .any(|service| service.eq_ignore_ascii_case(value)))
@@ -805,7 +948,11 @@ fn is_psql_service_name(value: &str, has_trailing_arguments: bool) -> bool {
 /// The optional upstream service name is accepted but maps to the single
 /// configured database. `--write` disables the default read-only session;
 /// `--options` tokens are prepended to the trailing client arguments.
-pub fn psql(context: &Context, invocation: &PsqlInvocation) -> Result<(), CtlError> {
+#[expect(
+    clippy::print_stderr,
+    reason = "the service-name note is a warning the operator must see"
+)]
+pub(crate) fn psql(context: &Context, invocation: &PsqlInvocation) -> Result<(), CtlError> {
     if let Some(service) = &invocation.service {
         eprintln!("note: psql service {service} maps to the configured database.");
     }
@@ -874,7 +1021,7 @@ fn redacted_url(url: &Url) -> String {
     }
 }
 
-/// Validate a custom WebUI key path the way startup materialization needs it:
+/// Validate a custom `WebUI` key path the way startup materialization needs it:
 /// the basename must be usable, the path must not already be a directory, and
 /// the nearest existing ancestor directory must accept a write from the
 /// service account (startup creates missing directories itself). A
@@ -1040,9 +1187,9 @@ pub(crate) fn object_store_backend_name(backend: ObjectStoreBackend) -> &'static
 mod tests {
     use super::{
         check_config, diagnostics, parse_psql_args, quotas_summary, reload_summary, resolve_bind,
-        summary, table_missing, Context, PsqlInvocation, TenantState,
+        summary, table_missing, BucketMode, Context, Probe, PsqlInvocation, TenantState,
     };
-    use microwave_config::{ObjectStoreBackend, ObjectStoreOrgConfig};
+    use microwave_config::{ObjectStoreBackend, ObjectStoreOrgConfig, OrgQuotas};
     use microwave_store::{SqliteStore, StoreError, OBJECT_STORE_SECRET_GROUP};
     use std::collections::{BTreeMap, BTreeSet};
     use std::io::{BufRead, BufReader, Write};
@@ -1050,7 +1197,7 @@ mod tests {
     use std::path::{Path, PathBuf};
 
     fn parse(arguments: &[&str]) -> PsqlInvocation {
-        let raw: Vec<String> = arguments.iter().map(|value| value.to_string()).collect();
+        let raw: Vec<String> = arguments.iter().map(ToString::to_string).collect();
         parse_psql_args(&raw).unwrap()
     }
 
@@ -1336,7 +1483,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let mut context = tenant_context(dir.path());
 
-        let error = diagnostics(&context, false).unwrap_err();
+        let error = diagnostics(&context, Probe::Skip).unwrap_err();
         assert!(
             error.to_string().contains("acme"),
             "unexpected error: {error}"
@@ -1349,7 +1496,7 @@ mod tests {
 
         map_acme(&mut context);
         assert!(check_config(&context).is_ok());
-        assert!(diagnostics(&context, false).is_ok());
+        assert!(diagnostics(&context, Probe::Skip).is_ok());
     }
 
     #[test]
@@ -1358,7 +1505,7 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let context = unmapped_context(dir.path());
         assert!(check_config(&context).is_ok());
-        assert!(diagnostics(&context, false).is_ok());
+        assert!(diagnostics(&context, Probe::Skip).is_ok());
 
         // A file that exists but was never migrated is the same state.
         std::fs::write(context.database_path.as_deref().unwrap(), b"").unwrap();
@@ -1381,8 +1528,8 @@ mod tests {
         context.config.object_store.organizations.clear();
 
         // Nothing listens on port 1, so the offline run must not connect.
-        assert!(diagnostics(&context, false).is_ok());
-        let error = diagnostics(&context, true).unwrap_err();
+        assert!(diagnostics(&context, Probe::Skip).is_ok());
+        let error = diagnostics(&context, Probe::Run).unwrap_err();
         assert!(
             error.to_string().contains("mw-bucket"),
             "unexpected error: {error}"
@@ -1397,7 +1544,7 @@ mod tests {
         let (endpoint, server) = mock_bucket_server(&[404, 404]);
         context.config.object_store.endpoint = Some(endpoint);
 
-        let error = diagnostics(&context, true).unwrap_err();
+        let error = diagnostics(&context, Probe::Run).unwrap_err();
         server.join().unwrap();
         assert!(
             error.to_string().contains("mw-acme"),
@@ -1413,7 +1560,7 @@ mod tests {
         let (endpoint, server) = mock_bucket_server(&[200, 200]);
         context.config.object_store.endpoint = Some(endpoint);
 
-        diagnostics(&context, true).unwrap();
+        diagnostics(&context, Probe::Run).unwrap();
         server.join().unwrap();
     }
 
@@ -1439,7 +1586,7 @@ mod tests {
         let (endpoint, server) = mock_bucket_server(&[200, 200, 200]);
         context.config.object_store.endpoint = Some(endpoint);
 
-        diagnostics(&context, true).unwrap();
+        diagnostics(&context, Probe::Run).unwrap();
         server.join().unwrap();
     }
 
@@ -1475,17 +1622,20 @@ mod tests {
 
     #[test]
     fn summary_reports_the_strict_and_organization_state() {
-        assert_eq!(summary(false, &None), "strict: disabled\norganizations: 0");
         assert_eq!(
-            summary(true, &Some(Ok(state_with(2)))),
+            summary(BucketMode::Shared, None),
+            "strict: disabled\norganizations: 0"
+        );
+        assert_eq!(
+            summary(BucketMode::PerOrg, Some(&Ok(state_with(2)))),
             "strict: enabled\norganizations: 2"
         );
         assert_eq!(
-            summary(true, &Some(Err("boom".to_string()))),
+            summary(BucketMode::PerOrg, Some(&Err("boom".to_string()))),
             "strict: enabled\norganizations: ?"
         );
         assert_eq!(
-            summary(true, &Some(Ok(TenantState::Unknown))),
+            summary(BucketMode::PerOrg, Some(&Ok(TenantState::Unknown))),
             "strict: enabled\norganizations: ?"
         );
     }
@@ -1501,7 +1651,7 @@ mod tests {
             .config
             .quotas
             .organizations
-            .insert("ghost".into(), Default::default());
+            .insert("ghost".into(), OrgQuotas::default());
         context
     }
 
@@ -1520,7 +1670,7 @@ mod tests {
     #[test]
     fn diagnostics_warns_about_an_unknown_quota_organization() {
         let dir = tempfile::tempdir().unwrap();
-        assert!(diagnostics(&context_with_org(&dir, "acme"), false).is_ok());
+        assert!(diagnostics(&context_with_org(&dir, "acme"), Probe::Skip).is_ok());
     }
 
     #[test]
@@ -1532,7 +1682,7 @@ mod tests {
             .config
             .quotas
             .organizations
-            .insert("acme".into(), Default::default());
+            .insert("acme".into(), OrgQuotas::default());
         assert!(check_config(&context).is_ok());
     }
 
@@ -1543,7 +1693,7 @@ mod tests {
             .config
             .quotas
             .organizations
-            .insert("acme".into(), Default::default());
+            .insert("acme".into(), OrgQuotas::default());
         assert_eq!(quotas_summary(&context.config), "quotas: 1 organization(s)");
 
         context.config.quotas.enabled = false;

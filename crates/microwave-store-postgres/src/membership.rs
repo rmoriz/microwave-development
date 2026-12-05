@@ -310,7 +310,7 @@ impl MembershipRepository for PostgresStore {
                 .fetch_one(self.pool())
                 .await
                 .map_err(db)?;
-        Ok(count as usize)
+        usize::try_from(count).map_err(|_| StoreError::Invalid("negative invitation count".into()))
     }
 
     async fn delete_invitation(&self, id: &str) -> Result<(), StoreError> {
@@ -423,35 +423,34 @@ async fn ensure_user_specific_group(
             .fetch_optional(&mut **transaction)
             .await
             .map_err(db)?;
-    let usag_authz_id = match existing {
-        Some(authz_id) => authz_id,
-        None => {
-            let id = new_id();
-            let authz_id = new_id();
-            sqlx::query(
-                "INSERT INTO authz_entities (authz_id, entity_type, org_id, created_at)
-                 VALUES ($1, 'group', $2, $3)",
-            )
-            .bind(&authz_id)
-            .bind(org_id)
-            .bind(now())
-            .execute(&mut **transaction)
-            .await
-            .map_err(db)?;
-            sqlx::query(
-                "INSERT INTO groups (id, org_id, authz_id, name, created_at, updated_at)
-                 VALUES ($1, $2, $3, $4, $5, $5)",
-            )
-            .bind(&id)
-            .bind(org_id)
-            .bind(&authz_id)
-            .bind(user_id)
-            .bind(now())
-            .execute(&mut **transaction)
-            .await
-            .map_err(db)?;
-            authz_id
-        }
+    let usag_authz_id = if let Some(authz_id) = existing {
+        authz_id
+    } else {
+        let id = new_id();
+        let authz_id = new_id();
+        sqlx::query(
+            "INSERT INTO authz_entities (authz_id, entity_type, org_id, created_at)
+             VALUES ($1, 'group', $2, $3)",
+        )
+        .bind(&authz_id)
+        .bind(org_id)
+        .bind(now())
+        .execute(&mut **transaction)
+        .await
+        .map_err(db)?;
+        sqlx::query(
+            "INSERT INTO groups (id, org_id, authz_id, name, created_at, updated_at)
+             VALUES ($1, $2, $3, $4, $5, $5)",
+        )
+        .bind(&id)
+        .bind(org_id)
+        .bind(&authz_id)
+        .bind(user_id)
+        .bind(now())
+        .execute(&mut **transaction)
+        .await
+        .map_err(db)?;
+        authz_id
     };
 
     sqlx::query(

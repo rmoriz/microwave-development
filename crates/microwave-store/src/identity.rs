@@ -1,11 +1,21 @@
 use crate::sqlite::{in_placeholders, SqliteStore, StoreError};
 use chrono::{DateTime, SecondsFormat, Utc};
-use rusqlite::{params, params_from_iter, OptionalExtension, Row};
+use rusqlite::{params, params_from_iter, OptionalExtension, Row, Transaction};
 use uuid::Uuid;
 
+/// The kind of authenticated actor a key belongs to.
+///
+/// The two kinds share the `actor_keys` table but never share names: a user and
+/// a client may carry the same name in the same organization.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "the Chef actor kinds (user, client) are a closed set; every store query switches on them exhaustively"
+)]
 pub enum ActorType {
+    /// A human account (`users` table).
     User,
+    /// A Chef client (`clients` table), scoped to one organization.
     Client,
 }
 
@@ -18,60 +28,211 @@ impl ActorType {
     }
 }
 
+/// Whether an account or client carries the server or organization admin flag.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "the Chef admin flag is a closed yes/no set; the store and the JSON views switch on it exhaustively"
+)]
+pub enum Admin {
+    /// The account or client is an admin.
+    Yes,
+    /// The account or client is a regular user or client.
+    No,
+}
+
+impl Admin {
+    /// The flag as the `bool` the stored row and the Chef JSON document use.
+    pub fn as_bool(self) -> bool {
+        matches!(self, Self::Yes)
+    }
+}
+
+impl From<bool> for Admin {
+    fn from(value: bool) -> Self {
+        if value {
+            Self::Yes
+        } else {
+            Self::No
+        }
+    }
+}
+
+/// Whether a client is a validator, which registers nodes and holds no data.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "a Chef client is either a validator or not; every store query switches on it exhaustively"
+)]
+pub enum Validator {
+    /// The client is a validator.
+    Yes,
+    /// The client is a normal API client.
+    No,
+}
+
+impl Validator {
+    /// The flag as the `bool` the stored row and the Chef JSON document use.
+    pub fn as_bool(self) -> bool {
+        matches!(self, Self::Yes)
+    }
+}
+
+impl From<bool> for Validator {
+    fn from(value: bool) -> Self {
+        if value {
+            Self::Yes
+        } else {
+            Self::No
+        }
+    }
+}
+
+/// Whether password-based system recovery is allowed for an account.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "the recovery flag is a closed on/off set; the store switches on it exhaustively"
+)]
+pub enum RecoveryAuthentication {
+    /// Recovery authentication is allowed.
+    Enabled,
+    /// Recovery authentication is refused.
+    Disabled,
+}
+
+impl RecoveryAuthentication {
+    /// The flag as the `bool` the stored row uses.
+    pub fn as_bool(self) -> bool {
+        matches!(self, Self::Enabled)
+    }
+}
+
+impl From<bool> for RecoveryAuthentication {
+    fn from(value: bool) -> Self {
+        if value {
+            Self::Enabled
+        } else {
+            Self::Disabled
+        }
+    }
+}
+
+/// An organization: the tenant that owns nodes, roles, environments, data bags,
+/// cookbooks and clients.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Org {
+    /// Generated primary key.
     pub id: String,
+    /// Authz entity that holds the organization's ACL.
     pub authz_id: String,
+    /// Short, unique name used in every `/organizations/{name}` URL path.
     pub name: String,
+    /// Human-readable name shown in the UI.
     pub full_name: String,
+    /// Creation time as an RFC 3339 UTC timestamp with second precision.
     pub created_at: String,
+    /// Last write time, same format as `created_at`.
     pub updated_at: String,
 }
 
+/// A user account with its password material and optional profile.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct User {
+    /// Generated primary key.
     pub id: String,
+    /// Authz entity that ACL grants point at.
     pub authz_id: String,
+    /// Unique login name.
     pub username: String,
+    /// Lower-cased email address; `None` when the account has none.
     pub email: Option<String>,
+    /// Password hash exactly as stored; never log this.
     pub password_hash: String,
+    /// Salt that belongs to `password_hash`; never log this.
     pub password_salt: String,
+    /// Algorithm that produced `password_hash`, e.g. `bcrypt` or `sha1`.
     pub hash_type: String,
+    /// Whether the account is a server (super) admin.
     pub admin: bool,
+    /// Whether password-based system recovery is allowed for this account.
     pub recovery_authentication_enabled: bool,
+    /// External identity-provider subject, used for header-based sign-in.
     pub external_authentication_uid: Option<String>,
+    /// Free-form display name; falls back to the username in responses.
     pub display_name: Option<String>,
+    /// Given name.
     pub first_name: Option<String>,
+    /// Middle name.
     pub middle_name: Option<String>,
+    /// Family name.
     pub last_name: Option<String>,
+    /// Creation time as an RFC 3339 UTC timestamp with second precision.
     pub created_at: String,
+    /// Last write time, same format as `created_at`.
     pub updated_at: String,
 }
 
 /// Everything needed to create a user in one transaction.
+///
+/// The hash and salt are passed through verbatim: hashing happens in the API
+/// layer so the store never sees a plaintext password.
 pub struct NewUserProvision<'a> {
+    /// Unique login name.
     pub username: &'a str,
+    /// Email address, stored lower-cased; `None` leaves it unset.
     pub email: Option<&'a str>,
+    /// Algorithm that produced `password_hash`.
     pub hash_type: &'a str,
+    /// Password hash to store.
     pub password_hash: &'a str,
+    /// Salt that belongs to `password_hash`.
     pub password_salt: &'a str,
+    /// Whether the account is a server (super) admin.
     pub admin: bool,
+    /// Optional profile fields to persist with the account.
     pub profile: &'a UserProfile,
     /// Actor that receives every permission on the new account (the creator).
     pub creator_authz_id: Option<&'a str>,
     /// PEM of the default key to install, when the request asks for one.
     pub public_key: Option<&'a str>,
+    /// Whether password-based system recovery is allowed for the account.
     pub recovery_authentication_enabled: bool,
+}
+
+impl std::fmt::Debug for NewUserProvision<'_> {
+    /// Renders the request without the password hash or salt.
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter
+            .debug_struct("NewUserProvision")
+            .field("username", &self.username)
+            .field("email", &self.email)
+            .field("hash_type", &self.hash_type)
+            .field("admin", &self.admin)
+            .field("profile", &self.profile)
+            .field("creator_authz_id", &self.creator_authz_id)
+            .field("has_public_key", &self.public_key.is_some())
+            .field(
+                "recovery_authentication_enabled",
+                &self.recovery_authentication_enabled,
+            )
+            .finish_non_exhaustive()
+    }
 }
 
 /// Profile fields stored alongside a user. Missing values are omitted from
 /// the serialized user document.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct UserProfile {
+    /// External identity-provider subject, used for header-based sign-in.
     pub external_authentication_uid: Option<String>,
+    /// Free-form display name.
     pub display_name: Option<String>,
+    /// Given name.
     pub first_name: Option<String>,
+    /// Middle name.
     pub middle_name: Option<String>,
+    /// Family name.
     pub last_name: Option<String>,
 }
 
@@ -80,50 +241,89 @@ pub struct UserProfile {
 /// (`None` clears it).
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct UserPatch {
+    /// Rename the account when set.
     pub new_username: Option<String>,
+    /// Set the email address.
     pub email: Option<String>,
+    /// Replace the password as `(hash, salt, hash_type)`.
     pub password: Option<(String, String, String)>,
+    /// Promote or demote the server-admin flag.
     pub admin: Option<bool>,
+    /// Allow or forbid password-based system recovery.
     pub recovery_authentication_enabled: Option<bool>,
+    /// Replace or clear the external authentication uid.
     pub external_authentication_uid: Option<Option<String>>,
+    /// Replace or clear the display name.
     pub display_name: Option<Option<String>>,
+    /// Replace or clear the given name.
     pub first_name: Option<Option<String>>,
+    /// Replace or clear the middle name.
     pub middle_name: Option<Option<String>>,
+    /// Replace or clear the family name.
     pub last_name: Option<Option<String>>,
 }
 
+/// A Chef client: an API identity scoped to one organization.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Client {
+    /// Generated primary key.
     pub id: String,
+    /// Organization that owns the client.
     pub org_id: String,
+    /// Authz entity that ACL grants point at.
     pub authz_id: String,
+    /// Unique name inside the organization.
     pub name: String,
+    /// Whether the client is a validator (registers nodes, holds no data).
     pub validator: bool,
+    /// Whether the client is an organization admin.
     pub admin: bool,
+    /// Creation time as an RFC 3339 UTC timestamp with second precision.
     pub created_at: String,
+    /// Last write time, same format as `created_at`.
     pub updated_at: String,
 }
 
+/// One public key of a user or client.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ActorKey {
+    /// Id of the owning user or client.
     pub actor_id: String,
+    /// Whether `actor_id` names a user or a client.
     pub actor_type: ActorType,
+    /// Unique name of the key within the actor, e.g. `default`.
     pub key_name: String,
+    /// PEM-encoded public key used to verify request signatures.
     pub public_key: String,
+    /// `"infinity"` or an RFC 3339 timestamp.
     pub expires_at: String,
+    /// Whether `expires_at` lies in the past, computed at read time.
     pub expired: bool,
 }
 
+/// A user or client that answers to one name, used during authentication to
+/// decide which actor a signed request belongs to.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Principal {
+    /// Id of the user or client.
     pub actor_id: String,
+    /// Authz entity of the actor, needed for the ACL checks after auth.
     pub authz_id: String,
+    /// Username or client name as it appeared in the request.
     pub name: String,
+    /// Whether this principal is a user or a client.
     pub actor_type: ActorType,
+    /// Organization the name was resolved in, if any.
     pub org_id: Option<String>,
 }
 
 impl SqliteStore {
+    /// Create an organization together with its authz actor.
+    ///
+    /// # Errors
+    /// Returns [`StoreError::Conflict`] when the name is already taken and
+    /// [`StoreError::Sqlite`] when either insert fails; nothing is written in
+    /// that case.
     pub fn create_org(&self, name: &str, full_name: &str) -> Result<Org, StoreError> {
         let id = new_id();
         let authz_id = new_id();
@@ -158,6 +358,11 @@ impl SqliteStore {
         })
     }
 
+    /// Replace the full name of an existing organization.
+    ///
+    /// # Errors
+    /// Returns [`StoreError::NotFound`] when the organization does not exist and
+    /// [`StoreError::Sqlite`] when the write or the read-back fails.
     pub fn update_org(&self, name: &str, full_name: &str) -> Result<Org, StoreError> {
         let now = now();
         let connection = self.connection();
@@ -173,6 +378,11 @@ impl SqliteStore {
             .ok_or_else(|| StoreError::NotFound(format!("organization {name}")))
     }
 
+    /// Look an organization up by its URL name. Returns `None` when it does not
+    /// exist; a missing organization is not an error for the read path.
+    ///
+    /// # Errors
+    /// Returns [`StoreError::Sqlite`] when the query fails.
     pub fn find_org(&self, name: &str) -> Result<Option<Org>, StoreError> {
         let connection = self.connection();
         Ok(connection
@@ -194,6 +404,10 @@ impl SqliteStore {
             .optional()?)
     }
 
+    /// Look an organization up by its generated id, or `None` when unknown.
+    ///
+    /// # Errors
+    /// Returns [`StoreError::Sqlite`] when the query fails.
     pub fn find_org_by_id(&self, id: &str) -> Result<Option<Org>, StoreError> {
         let connection = self.connection();
         Ok(connection
@@ -215,6 +429,10 @@ impl SqliteStore {
             .optional()?)
     }
 
+    /// List every organization ordered by name.
+    ///
+    /// # Errors
+    /// Returns [`StoreError::Sqlite`] when the query fails.
     pub fn list_orgs(&self) -> Result<Vec<Org>, StoreError> {
         let connection = self.connection();
         let mut statement = connection.prepare(
@@ -241,6 +459,10 @@ impl SqliteStore {
     /// Create a user with the legacy signature. The profile defaults to the
     /// username so callers that only know a name still produce a complete
     /// user document.
+    ///
+    /// # Errors
+    /// Returns [`StoreError::Conflict`] when the username or email is already in
+    /// use and [`StoreError::Sqlite`] when the transaction fails.
     pub fn create_user(
         &self,
         username: &str,
@@ -248,7 +470,7 @@ impl SqliteStore {
         hash_type: &str,
         password_hash: &str,
         password_salt: &str,
-        admin: bool,
+        admin: Admin,
     ) -> Result<User, StoreError> {
         self.create_user_with_profile(
             username,
@@ -267,7 +489,15 @@ impl SqliteStore {
     }
 
     /// Create a user and persist the optional profile fields.
-    #[allow(clippy::too_many_arguments)]
+    ///
+    /// # Errors
+    /// Returns [`StoreError::Conflict`] when the username or email is already in
+    /// use and [`StoreError::Sqlite`] when the transaction fails.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "the Chef user PUT carries these fields separately and the \
+                  trait signature mirrors them"
+    )]
     pub fn create_user_with_profile(
         &self,
         username: &str,
@@ -275,7 +505,7 @@ impl SqliteStore {
         hash_type: &str,
         password_hash: &str,
         password_salt: &str,
-        admin: bool,
+        admin: Admin,
         profile: &UserProfile,
     ) -> Result<User, StoreError> {
         self.create_user_provisioned(&NewUserProvision {
@@ -284,7 +514,7 @@ impl SqliteStore {
             hash_type,
             password_hash,
             password_salt,
-            admin,
+            admin: admin.as_bool(),
             profile,
             creator_authz_id: None,
             public_key: None,
@@ -297,26 +527,17 @@ impl SqliteStore {
     ///
     /// The API must not leave a half-created account behind when a follow-up
     /// step (grant, flag, key) fails.
+    ///
+    /// # Errors
+    /// Returns [`StoreError::Conflict`] when the username or email is already in
+    /// use and [`StoreError::Sqlite`] when any insert fails. A failed call
+    /// leaves no account behind.
     pub fn create_user_provisioned(&self, spec: &NewUserProvision<'_>) -> Result<User, StoreError> {
-        let NewUserProvision {
-            username,
-            email,
-            hash_type,
-            password_hash,
-            password_salt,
-            admin,
-            profile,
-            creator_authz_id,
-            public_key,
-            recovery_authentication_enabled,
-        } = spec;
-        let (username, hash_type, password_hash, password_salt) =
-            (*username, *hash_type, *password_hash, *password_salt);
-        let (admin, recovery) = (*admin, *recovery_authentication_enabled);
+        let email = spec.email.map(str::to_lowercase);
+        let (admin, recovery) = (spec.admin, spec.recovery_authentication_enabled);
         let id = new_id();
         let authz_id = new_id();
         let now = now();
-        let email = email.map(str::to_lowercase);
         // A new account inherits the ACL of the global `users` container and
         // gets every permission on itself, matching erchef's
         // `create_entity_with_container_acl`. The `server-admins` grants come
@@ -326,113 +547,43 @@ impl SqliteStore {
         let mut connection = self.connection();
         let transaction = connection.transaction()?;
 
-        if let Some(email) = email.as_deref() {
-            let taken: i64 = transaction.query_row(
-                "SELECT EXISTS (SELECT 1 FROM users WHERE lower(email) = lower(?1))",
-                [email],
-                |row| row.get(0),
-            )?;
-            if taken != 0 {
-                return Err(StoreError::Conflict(
-                    "Username or email address already in use.".into(),
-                ));
-            }
-        }
-
-        transaction
-            .execute(
-                "INSERT INTO users
-                 (id, authz_id, username, email, password_hash, password_salt, hash_type,
-                  admin, recovery_authentication_enabled, external_authentication_uid,
-                  display_name, first_name, middle_name, last_name, created_at, updated_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?15)",
-                params![
-                    id,
-                    authz_id,
-                    username,
-                    email,
-                    password_hash,
-                    password_salt,
-                    hash_type,
-                    admin as i64,
-                    recovery as i64,
-                    profile.external_authentication_uid,
-                    profile.display_name,
-                    profile.first_name,
-                    profile.middle_name,
-                    profile.last_name,
-                    now
-                ],
-            )
-            .map_err(|error| {
-                conflict(
-                    error,
-                    "Username or email address already in use.".to_string(),
-                )
-            })?;
-        transaction
-            .execute(
-                "INSERT INTO authz_entities (authz_id, entity_type, org_id, created_at)
-                 VALUES (?1, 'actor', NULL, ?2)",
-                params![authz_id, now],
-            )
-            .map_err(StoreError::Sqlite)?;
-        crate::objects::grant_actor_all(&transaction, &authz_id, &authz_id)?;
-        transaction.execute(
-            "INSERT OR IGNORE INTO authz_acl_actor
-             (target_authz_id, permission, actor_authz_id)
-             SELECT ?1, permission, actor_authz_id
-             FROM authz_acl_actor WHERE target_authz_id = ?2",
-            params![authz_id, users_container.authz_id],
+        reject_taken_email(&transaction, email.as_deref())?;
+        insert_user_row(&transaction, &id, &authz_id, spec, email.as_deref(), &now)?;
+        grant_provisioned_user(
+            &transaction,
+            &authz_id,
+            spec,
+            &users_container.authz_id,
+            &server_admins.authz_id,
+            &now,
         )?;
-        transaction.execute(
-            "INSERT OR IGNORE INTO authz_acl_group
-             (target_authz_id, permission, group_authz_id)
-             SELECT ?1, permission, group_authz_id
-             FROM authz_acl_group WHERE target_authz_id = ?2",
-            params![authz_id, users_container.authz_id],
-        )?;
-        if admin {
-            transaction.execute(
-                "INSERT OR IGNORE INTO authz_group_actors (group_authz_id, actor_authz_id)
-                 VALUES (?1, ?2)",
-                params![server_admins.authz_id, authz_id],
-            )?;
-        }
-        if let Some(creator) = creator_authz_id {
-            crate::objects::grant_actor_all(&transaction, &authz_id, creator)?;
-        }
-        if let Some(public_key) = public_key {
-            transaction.execute(
-                "INSERT INTO actor_keys
-                 (actor_id, actor_type, key_name, public_key, key_version, expires_at,
-                  last_updated_by, created_at, updated_at)
-                 VALUES (?1, 'user', 'default', ?2, 1, 'infinity', '', ?3, ?3)",
-                params![id, public_key, now],
-            )?;
-        }
+        insert_default_key(&transaction, &id, ActorType::User, spec.public_key, &now)?;
         transaction.commit()?;
 
         Ok(User {
             id,
             authz_id,
-            username: username.into(),
+            username: spec.username.into(),
             email,
-            password_hash: password_hash.into(),
-            password_salt: password_salt.into(),
-            hash_type: hash_type.into(),
+            password_hash: spec.password_hash.into(),
+            password_salt: spec.password_salt.into(),
+            hash_type: spec.hash_type.into(),
             admin,
             recovery_authentication_enabled: recovery,
-            external_authentication_uid: profile.external_authentication_uid.clone(),
-            display_name: profile.display_name.clone(),
-            first_name: profile.first_name.clone(),
-            middle_name: profile.middle_name.clone(),
-            last_name: profile.last_name.clone(),
+            external_authentication_uid: spec.profile.external_authentication_uid.clone(),
+            display_name: spec.profile.display_name.clone(),
+            first_name: spec.profile.first_name.clone(),
+            middle_name: spec.profile.middle_name.clone(),
+            last_name: spec.profile.last_name.clone(),
             created_at: now.clone(),
             updated_at: now,
         })
     }
 
+    /// Look a user up by username, or `None` when unknown.
+    ///
+    /// # Errors
+    /// Returns [`StoreError::Sqlite`] when the query fails.
     pub fn find_user(&self, username: &str) -> Result<Option<User>, StoreError> {
         let connection = self.connection();
         Ok(connection
@@ -448,6 +599,10 @@ impl SqliteStore {
             .optional()?)
     }
 
+    /// Look a user up by its generated id, or `None` when unknown.
+    ///
+    /// # Errors
+    /// Returns [`StoreError::Sqlite`] when the query fails.
     pub fn find_user_by_id(&self, id: &str) -> Result<Option<User>, StoreError> {
         let connection = self.connection();
         Ok(connection
@@ -463,12 +618,17 @@ impl SqliteStore {
             .optional()?)
     }
 
+    /// Create a client, its authz actor and nothing else.
+    ///
+    /// # Errors
+    /// Returns [`StoreError::Conflict`] when the name is already used in that
+    /// organization and [`StoreError::Sqlite`] when either insert fails.
     pub fn create_client(
         &self,
         org_id: &str,
         name: &str,
-        validator: bool,
-        admin: bool,
+        validator: Validator,
+        admin: Admin,
     ) -> Result<Client, StoreError> {
         let id = new_id();
         let authz_id = new_id();
@@ -486,8 +646,8 @@ impl SqliteStore {
                     org_id,
                     authz_id,
                     name,
-                    validator as i64,
-                    admin as i64,
+                    i64::from(validator.as_bool()),
+                    i64::from(admin.as_bool()),
                     now
                 ],
             )
@@ -506,8 +666,8 @@ impl SqliteStore {
             org_id: org_id.into(),
             authz_id,
             name: name.into(),
-            validator,
-            admin,
+            validator: validator.as_bool(),
+            admin: admin.as_bool(),
             created_at: now.clone(),
             updated_at: now,
         })
@@ -520,12 +680,17 @@ impl SqliteStore {
     /// permission on the new client. When it is omitted the new client itself
     /// receives those permissions instead, which mirrors how a validator
     /// creates a client with superuser privileges.
+    ///
+    /// # Errors
+    /// Returns [`StoreError::NotFound`] when the organization has no `clients`
+    /// container, [`StoreError::Conflict`] when the client name is taken, and
+    /// [`StoreError::Sqlite`] when the transaction fails.
     pub fn create_client_with_acl(
         &self,
         org_id: &str,
         name: &str,
-        validator: bool,
-        admin: bool,
+        validator: Validator,
+        admin: Admin,
         creator_authz_id: Option<&str>,
     ) -> Result<Client, StoreError> {
         let id = new_id();
@@ -569,8 +734,8 @@ impl SqliteStore {
                     org_id,
                     authz_id,
                     name,
-                    validator as i64,
-                    admin as i64,
+                    i64::from(validator.as_bool()),
+                    i64::from(admin.as_bool()),
                     now
                 ],
             )
@@ -580,7 +745,7 @@ impl SqliteStore {
         // Non-validator clients are placed in their own ACL upstream; the
         // creator's grants are additive, not a replacement. Validators have no
         // self-service permissions.
-        if !validator {
+        if validator == Validator::No {
             crate::objects::grant_actor_all(&transaction, &authz_id, &authz_id)?;
         }
         transaction.commit()?;
@@ -590,8 +755,8 @@ impl SqliteStore {
             org_id: org_id.into(),
             authz_id,
             name: name.into(),
-            validator,
-            admin,
+            validator: validator.as_bool(),
+            admin: admin.as_bool(),
             created_at: now.clone(),
             updated_at: now,
         })
@@ -603,13 +768,17 @@ impl SqliteStore {
     /// The API cannot do this atomically across separate store calls; a crash
     /// between them would leave a client that can neither authenticate nor act
     /// as the admin it claims to be.
-    #[allow(clippy::too_many_arguments)]
+    ///
+    /// # Errors
+    /// Returns [`StoreError::NotFound`] when the organization has no `clients`
+    /// container, [`StoreError::Conflict`] when the client name is taken, and
+    /// [`StoreError::Sqlite`] when the transaction fails.
     pub fn create_client_provisioned(
         &self,
         org_id: &str,
         name: &str,
-        validator: bool,
-        admin: bool,
+        validator: Validator,
+        admin: Admin,
         creator_authz_id: Option<&str>,
         public_key: Option<&str>,
     ) -> Result<Client, StoreError> {
@@ -654,15 +823,15 @@ impl SqliteStore {
                     org_id,
                     authz_id,
                     name,
-                    validator as i64,
-                    admin as i64,
+                    i64::from(validator.as_bool()),
+                    i64::from(admin.as_bool()),
                     now
                 ],
             )
             .map_err(|error| conflict(error, format!("client {name} already exists")))?;
         let granted = creator_authz_id.unwrap_or(&authz_id);
         crate::objects::grant_actor_all(&transaction, &authz_id, granted)?;
-        if !validator {
+        if validator == Validator::No {
             crate::objects::grant_actor_all(&transaction, &authz_id, &authz_id)?;
         }
 
@@ -684,7 +853,10 @@ impl SqliteStore {
                 )
                 .optional()?)
         };
-        for group_name in ["clients"].into_iter().chain(admin.then_some("admins")) {
+        for group_name in ["clients"]
+            .into_iter()
+            .chain(admin.as_bool().then_some("admins"))
+        {
             if let Some(group_authz_id) = group(group_name)? {
                 transaction.execute(
                     "INSERT OR IGNORE INTO authz_group_actors
@@ -701,13 +873,20 @@ impl SqliteStore {
             org_id: org_id.into(),
             authz_id,
             name: name.into(),
-            validator,
-            admin,
+            validator: validator.as_bool(),
+            admin: admin.as_bool(),
             created_at: now.clone(),
             updated_at: now,
         })
     }
 
+    /// Rename a client and replace the flags that were supplied; `None` keeps
+    /// the current value.
+    ///
+    /// # Errors
+    /// Returns [`StoreError::NotFound`] when the client does not exist,
+    /// [`StoreError::Conflict`] when the new name is taken, and
+    /// [`StoreError::Sqlite`] when the write or the read-back fails.
     pub fn update_client(
         &self,
         org_id: &str,
@@ -730,8 +909,8 @@ impl SqliteStore {
                     org_id,
                     name,
                     new_name,
-                    validator.map(|v| v as i64),
-                    admin.map(|v| v as i64),
+                    validator.map(i64::from),
+                    admin.map(i64::from),
                     now
                 ],
             )
@@ -744,6 +923,11 @@ impl SqliteStore {
             .ok_or_else(|| StoreError::NotFound(format!("client {new_name}")))
     }
 
+    /// Look a client up by name inside one organization, or `None` when the
+    /// organization has no such client.
+    ///
+    /// # Errors
+    /// Returns [`StoreError::Sqlite`] when the query fails.
     pub fn find_client(&self, org_id: &str, name: &str) -> Result<Option<Client>, StoreError> {
         let connection = self.connection();
         Ok(connection
@@ -767,6 +951,10 @@ impl SqliteStore {
             .optional()?)
     }
 
+    /// List the clients of one organization ordered by name.
+    ///
+    /// # Errors
+    /// Returns [`StoreError::Sqlite`] when the query fails.
     pub fn list_clients(&self, org_id: &str) -> Result<Vec<Client>, StoreError> {
         let connection = self.connection();
         let mut statement = connection.prepare(
@@ -793,6 +981,11 @@ impl SqliteStore {
     }
 
     /// Loads only the clients whose ids are in `ids`.
+    ///
+    /// An empty `ids` returns an empty vector without querying.
+    ///
+    /// # Errors
+    /// Returns [`StoreError::Sqlite`] when the query fails.
     pub fn find_clients_by_ids(
         &self,
         org_id: &str,
@@ -830,6 +1023,11 @@ impl SqliteStore {
         Ok(clients)
     }
 
+    /// Delete a client, its actor keys and its authz entity in one transaction.
+    ///
+    /// # Errors
+    /// Returns [`StoreError::NotFound`] when the client does not exist and
+    /// [`StoreError::Sqlite`] when the transaction fails.
     pub fn delete_client(&self, org_id: &str, name: &str) -> Result<(), StoreError> {
         let mut connection = self.connection();
         let transaction = connection.transaction()?;
@@ -855,6 +1053,12 @@ impl SqliteStore {
         Ok(())
     }
 
+    /// Add a public key that never expires.
+    ///
+    /// # Errors
+    /// Returns [`StoreError::Invalid`] for an empty key name or public key,
+    /// [`StoreError::Conflict`] when the actor already has a key of that name,
+    /// and [`StoreError::Sqlite`] when the insert fails.
     pub fn add_actor_key(
         &self,
         actor_id: &str,
@@ -867,6 +1071,10 @@ impl SqliteStore {
     }
 
     /// Replace the actor's default key, creating it if it does not exist yet.
+    ///
+    /// # Errors
+    /// Returns [`StoreError::Invalid`] for an empty public key and
+    /// [`StoreError::Sqlite`] when the read, insert or update fails.
     pub fn update_or_create_default_key(
         &self,
         actor_id: &str,
@@ -894,6 +1102,12 @@ impl SqliteStore {
 
     /// Create a key for an actor. `expires_at` is either `"infinity"` or an
     /// RFC 3339 timestamp.
+    ///
+    /// # Errors
+    /// Returns [`StoreError::Invalid`] for an empty key name or public key and
+    /// for an expiry that is neither `"infinity"` nor RFC 3339,
+    /// [`StoreError::Conflict`] when the actor already has a key of that name,
+    /// and [`StoreError::Sqlite`] when the insert or the read-back fails.
     pub fn create_actor_key(
         &self,
         actor_id: &str,
@@ -933,6 +1147,10 @@ impl SqliteStore {
             .ok_or_else(|| StoreError::NotFound(format!("key {key_name}")))
     }
 
+    /// Look one key up, or `None` when the actor has no key of that name.
+    ///
+    /// # Errors
+    /// Returns [`StoreError::Sqlite`] when the query fails.
     pub fn find_actor_key(
         &self,
         actor_id: &str,
@@ -953,6 +1171,12 @@ impl SqliteStore {
 
     /// Update a key. Omitted fields are preserved. Renaming the `default` key
     /// is rejected because it is the canonical key for the actor.
+    ///
+    /// # Errors
+    /// Returns [`StoreError::NotFound`] when the key does not exist,
+    /// [`StoreError::Invalid`] for an empty name, public key or expiry and for a
+    /// rename of the `default` key, [`StoreError::Conflict`] when the new name
+    /// is taken, and [`StoreError::Sqlite`] when the write fails.
     pub fn update_actor_key(
         &self,
         actor_id: &str,
@@ -1009,6 +1233,11 @@ impl SqliteStore {
             .ok_or_else(|| StoreError::NotFound(format!("key {updated_name}")))
     }
 
+    /// Delete one key of an actor.
+    ///
+    /// # Errors
+    /// Returns [`StoreError::NotFound`] when the actor has no such key and
+    /// [`StoreError::Sqlite`] when the delete fails.
     pub fn delete_actor_key(
         &self,
         actor_id: &str,
@@ -1027,6 +1256,11 @@ impl SqliteStore {
         Ok(())
     }
 
+    /// Every key of an actor, expired ones included. Same as
+    /// [`Self::list_actor_keys`]; kept for the Chef client API.
+    ///
+    /// # Errors
+    /// Returns [`StoreError::Sqlite`] when the query fails.
     pub fn find_actor_keys(
         &self,
         actor_id: &str,
@@ -1036,6 +1270,9 @@ impl SqliteStore {
     }
 
     /// List all keys for an actor, including expired keys and their expiry state.
+    ///
+    /// # Errors
+    /// Returns [`StoreError::Sqlite`] when the query fails.
     pub fn list_actor_keys(
         &self,
         actor_id: &str,
@@ -1058,6 +1295,11 @@ impl SqliteStore {
         Ok(keys)
     }
 
+    /// Actors that answer to `name`: the organization's client of that name and
+    /// the user of that name, in that order.
+    ///
+    /// # Errors
+    /// Returns [`StoreError::Sqlite`] when either lookup fails.
     pub fn find_principals(
         &self,
         org_id: Option<&str>,
@@ -1090,16 +1332,27 @@ impl SqliteStore {
         Ok(principals)
     }
 
+    /// Every key of one principal, including expired ones.
+    ///
+    /// # Errors
+    /// Returns [`StoreError::Sqlite`] when the query fails.
     pub fn find_principal_keys(&self, principal: &Principal) -> Result<Vec<ActorKey>, StoreError> {
         self.find_actor_keys(&principal.actor_id, principal.actor_type)
     }
 
+    /// List every user ordered by username.
+    ///
+    /// # Errors
+    /// Returns [`StoreError::Sqlite`] when the query fails.
     pub fn list_users(&self) -> Result<Vec<User>, StoreError> {
         self.list_users_filtered(None, None)
     }
 
     /// List users, optionally filtered by case-insensitive email or exact
     /// external authentication uid.
+    ///
+    /// # Errors
+    /// Returns [`StoreError::Sqlite`] when the query fails.
     pub fn list_users_filtered(
         &self,
         email: Option<&str>,
@@ -1126,6 +1379,12 @@ impl SqliteStore {
         Ok(users)
     }
 
+    /// Update the fields the legacy PUT exposes; `None` keeps a field as is.
+    ///
+    /// # Errors
+    /// Returns [`StoreError::NotFound`] when the user does not exist,
+    /// [`StoreError::Conflict`] when the email is already in use, and
+    /// [`StoreError::Sqlite`] when the write fails.
     pub fn update_user(
         &self,
         username: &str,
@@ -1149,6 +1408,11 @@ impl SqliteStore {
     /// Apply a validated partial update, including optional renames. Email
     /// uniqueness is compared case-insensitively, matching upstream's
     /// functional index on `lower(email)`.
+    ///
+    /// # Errors
+    /// Returns [`StoreError::NotFound`] when the user does not exist,
+    /// [`StoreError::Conflict`] when the new username or email is already in
+    /// use, and [`StoreError::Sqlite`] when the write fails.
     pub fn update_user_patch(&self, username: &str, patch: &UserPatch) -> Result<User, StoreError> {
         let current = self
             .find_user(username)?
@@ -1163,29 +1427,11 @@ impl SqliteStore {
             .map(|email| email.to_lowercase())
             .or(current.email.clone());
 
-        if new_username != current.username && self.find_user(new_username)?.is_some() {
-            return Err(StoreError::Conflict(
-                "Username or email address already in use.".into(),
-            ));
-        }
-        if let Some(email) = new_email.as_deref() {
-            let taken: i64 = self.connection().query_row(
-                "SELECT EXISTS (
-                     SELECT 1 FROM users WHERE lower(email) = lower(?1) AND id <> ?2
-                 )",
-                params![email, current.id],
-                |row| row.get(0),
-            )?;
-            if taken != 0 {
-                return Err(StoreError::Conflict(
-                    "Username or email address already in use.".into(),
-                ));
-            }
-        }
+        self.reject_user_conflict(&current, new_username, new_email.as_deref())?;
 
         let now = now();
         let profile =
-            |value: &Option<Option<String>>| (value.is_some() as i64, value.clone().flatten());
+            |value: &Option<Option<String>>| (i64::from(value.is_some()), value.clone().flatten());
         let (ext_set, ext_value) = profile(&patch.external_authentication_uid);
         let (display_set, display_value) = profile(&patch.display_name);
         let (first_set, first_value) = profile(&patch.first_name);
@@ -1229,10 +1475,10 @@ impl SqliteStore {
                     patch.password.as_ref().map(|value| value.0.as_str()),
                     patch.password.as_ref().map(|value| value.1.as_str()),
                     patch.password.as_ref().map(|value| value.2.as_str()),
-                    patch.admin.map(|value| value as i64),
+                    patch.admin.map(i64::from),
                     patch
                         .recovery_authentication_enabled
-                        .map(|value| value as i64),
+                        .map(i64::from),
                     ext_set,
                     ext_value,
                     display_set,
@@ -1249,31 +1495,55 @@ impl SqliteStore {
             if changed == 0 {
                 return Err(StoreError::NotFound(format!("user {username}")));
             }
-            if let (Some(admin), Some(group_authz_id)) = (patch.admin, admin_group.as_deref()) {
-                if admin {
-                    transaction.execute(
-                        "INSERT OR IGNORE INTO authz_group_actors (group_authz_id, actor_authz_id)
-                         VALUES (?1, ?2)",
-                        params![group_authz_id, current.authz_id],
-                    )?;
-                } else {
-                    transaction.execute(
-                        "DELETE FROM authz_group_actors
-                         WHERE group_authz_id = ?1 AND actor_authz_id = ?2",
-                        params![group_authz_id, current.authz_id],
-                    )?;
-                }
-            }
+            sync_admin_membership(
+                &transaction,
+                patch.admin,
+                admin_group.as_deref(),
+                &current.authz_id,
+            )?;
             transaction.commit()?;
         }
         self.find_user(new_username)?
             .ok_or_else(|| StoreError::NotFound(format!("user {new_username}")))
     }
 
+    /// Reject a rename or email change that would collide with another account.
+    fn reject_user_conflict(
+        &self,
+        current: &User,
+        new_username: &str,
+        new_email: Option<&str>,
+    ) -> Result<(), StoreError> {
+        if new_username != current.username && self.find_user(new_username)?.is_some() {
+            return Err(StoreError::Conflict(
+                "Username or email address already in use.".into(),
+            ));
+        }
+        let Some(email) = new_email else {
+            return Ok(());
+        };
+        let taken: i64 = self.connection().query_row(
+            "SELECT EXISTS (
+                 SELECT 1 FROM users WHERE lower(email) = lower(?1) AND id <> ?2
+             )",
+            params![email, current.id],
+            |row| row.get(0),
+        )?;
+        if taken != 0 {
+            return Err(StoreError::Conflict(
+                "Username or email address already in use.".into(),
+            ));
+        }
+        Ok(())
+    }
+
     /// Replace the password hash only when the stored hash is unchanged.
     ///
     /// Returns `false` when a concurrent password change won; the caller must
     /// not retry blindly, because the new hash is the one the user just chose.
+    ///
+    /// # Errors
+    /// Returns [`StoreError::Sqlite`] when the write fails.
     pub fn update_user_password_if_unchanged(
         &self,
         username: &str,
@@ -1298,6 +1568,9 @@ impl SqliteStore {
     }
 
     /// True when both users belong to at least one common organization.
+    ///
+    /// # Errors
+    /// Returns [`StoreError::Sqlite`] when the query fails.
     pub fn users_share_org(
         &self,
         left_user_id: &str,
@@ -1319,10 +1592,14 @@ impl SqliteStore {
     }
 
     /// Enable or disable password-based system recovery for a user.
+    ///
+    /// # Errors
+    /// Returns [`StoreError::NotFound`] when the user does not exist and
+    /// [`StoreError::Sqlite`] when the write fails.
     pub fn set_recovery_authentication_enabled(
         &self,
         username: &str,
-        enabled: bool,
+        enabled: RecoveryAuthentication,
     ) -> Result<(), StoreError> {
         let now = now();
         let connection = self.connection();
@@ -1330,7 +1607,7 @@ impl SqliteStore {
             "UPDATE users
              SET recovery_authentication_enabled = ?2, updated_at = ?3
              WHERE username = ?1",
-            params![username, enabled as i64, now],
+            params![username, i64::from(enabled.as_bool()), now],
         )?;
         if changed == 0 {
             return Err(StoreError::NotFound(format!("user {username}")));
@@ -1338,6 +1615,11 @@ impl SqliteStore {
         Ok(())
     }
 
+    /// Delete a user, its actor keys and its authz entity in one transaction.
+    ///
+    /// # Errors
+    /// Returns [`StoreError::NotFound`] when the user does not exist and
+    /// [`StoreError::Sqlite`] when the transaction fails.
     pub fn delete_user(&self, username: &str) -> Result<(), StoreError> {
         let mut connection = self.connection();
         let transaction = connection.transaction()?;
@@ -1359,6 +1641,165 @@ impl SqliteStore {
         transaction.commit()?;
         Ok(())
     }
+}
+
+/// Add or remove a user's `server-admins` membership so it matches `admin`.
+///
+/// A `None` flag or a missing group leaves the membership untouched.
+fn sync_admin_membership(
+    transaction: &Transaction<'_>,
+    admin: Option<bool>,
+    admin_group_authz_id: Option<&str>,
+    actor_authz_id: &str,
+) -> Result<(), StoreError> {
+    let (Some(admin), Some(group_authz_id)) = (admin, admin_group_authz_id) else {
+        return Ok(());
+    };
+    if admin {
+        transaction.execute(
+            "INSERT OR IGNORE INTO authz_group_actors (group_authz_id, actor_authz_id)
+             VALUES (?1, ?2)",
+            params![group_authz_id, actor_authz_id],
+        )?;
+    } else {
+        transaction.execute(
+            "DELETE FROM authz_group_actors
+             WHERE group_authz_id = ?1 AND actor_authz_id = ?2",
+            params![group_authz_id, actor_authz_id],
+        )?;
+    }
+    Ok(())
+}
+
+/// Reject a create when another account already uses `email`, compared
+/// case-insensitively so `Alice@example.com` collides with `alice@example.com`.
+fn reject_taken_email(
+    transaction: &Transaction<'_>,
+    email: Option<&str>,
+) -> Result<(), StoreError> {
+    let Some(email) = email else {
+        return Ok(());
+    };
+    let taken: i64 = transaction.query_row(
+        "SELECT EXISTS (SELECT 1 FROM users WHERE lower(email) = lower(?1))",
+        [email],
+        |row| row.get(0),
+    )?;
+    if taken != 0 {
+        return Err(StoreError::Conflict(
+            "Username or email address already in use.".into(),
+        ));
+    }
+    Ok(())
+}
+
+/// Insert the `users` row of a freshly provisioned account.
+fn insert_user_row(
+    transaction: &Transaction<'_>,
+    id: &str,
+    authz_id: &str,
+    spec: &NewUserProvision<'_>,
+    email: Option<&str>,
+    now: &str,
+) -> Result<(), StoreError> {
+    transaction
+        .execute(
+            "INSERT INTO users
+             (id, authz_id, username, email, password_hash, password_salt, hash_type,
+              admin, recovery_authentication_enabled, external_authentication_uid,
+              display_name, first_name, middle_name, last_name, created_at, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?15)",
+            params![
+                id,
+                authz_id,
+                spec.username,
+                email,
+                spec.password_hash,
+                spec.password_salt,
+                spec.hash_type,
+                i64::from(spec.admin),
+                i64::from(spec.recovery_authentication_enabled),
+                spec.profile.external_authentication_uid,
+                spec.profile.display_name,
+                spec.profile.first_name,
+                spec.profile.middle_name,
+                spec.profile.last_name,
+                now
+            ],
+        )
+        .map_err(|error| {
+            conflict(
+                error,
+                "Username or email address already in use.".to_string(),
+            )
+        })?;
+    Ok(())
+}
+
+/// Seed a new account's authz entity, self-grant, inherited container ACL,
+/// optional `server-admins` membership and creator grant.
+fn grant_provisioned_user(
+    transaction: &Transaction<'_>,
+    authz_id: &str,
+    spec: &NewUserProvision<'_>,
+    users_container_authz_id: &str,
+    server_admins_authz_id: &str,
+    now: &str,
+) -> Result<(), StoreError> {
+    transaction
+        .execute(
+            "INSERT INTO authz_entities (authz_id, entity_type, org_id, created_at)
+             VALUES (?1, 'actor', NULL, ?2)",
+            params![authz_id, now],
+        )
+        .map_err(StoreError::Sqlite)?;
+    crate::objects::grant_actor_all(transaction, authz_id, authz_id)?;
+    transaction.execute(
+        "INSERT OR IGNORE INTO authz_acl_actor
+         (target_authz_id, permission, actor_authz_id)
+         SELECT ?1, permission, actor_authz_id
+         FROM authz_acl_actor WHERE target_authz_id = ?2",
+        params![authz_id, users_container_authz_id],
+    )?;
+    transaction.execute(
+        "INSERT OR IGNORE INTO authz_acl_group
+         (target_authz_id, permission, group_authz_id)
+         SELECT ?1, permission, group_authz_id
+         FROM authz_acl_group WHERE target_authz_id = ?2",
+        params![authz_id, users_container_authz_id],
+    )?;
+    if spec.admin {
+        transaction.execute(
+            "INSERT OR IGNORE INTO authz_group_actors (group_authz_id, actor_authz_id)
+             VALUES (?1, ?2)",
+            params![server_admins_authz_id, authz_id],
+        )?;
+    }
+    if let Some(creator) = spec.creator_authz_id {
+        crate::objects::grant_actor_all(transaction, authz_id, creator)?;
+    }
+    Ok(())
+}
+
+/// Insert an actor's `default` key when the request supplied a PEM.
+fn insert_default_key(
+    transaction: &Transaction<'_>,
+    actor_id: &str,
+    actor_type: ActorType,
+    public_key: Option<&str>,
+    now: &str,
+) -> Result<(), StoreError> {
+    let Some(public_key) = public_key else {
+        return Ok(());
+    };
+    transaction.execute(
+        "INSERT INTO actor_keys
+         (actor_id, actor_type, key_name, public_key, key_version, expires_at,
+          last_updated_by, created_at, updated_at)
+         VALUES (?1, ?2, 'default', ?3, 1, 'infinity', '', ?4, ?4)",
+        params![actor_id, actor_type.as_str(), public_key, now],
+    )?;
+    Ok(())
 }
 
 /// Decode the canonical user column order used by every user query.
@@ -1403,17 +1844,16 @@ fn key_is_expired(expires_at: &str) -> bool {
     if expires_at == "infinity" {
         return false;
     }
-    match DateTime::parse_from_rfc3339(expires_at) {
-        Ok(expires_at) => expires_at.with_timezone(&Utc) <= Utc::now(),
-        Err(_) => {
-            // An unparseable expiry cannot prove the key is still valid, so it
-            // fails closed instead of staying usable forever.
-            tracing::warn!(
-                expires_at,
-                "unparseable actor key expiry; treating the key as expired"
-            );
-            true
-        }
+    if let Ok(expires_at) = DateTime::parse_from_rfc3339(expires_at) {
+        expires_at.with_timezone(&Utc) <= Utc::now()
+    } else {
+        // An unparseable expiry cannot prove the key is still valid, so it
+        // fails closed instead of staying usable forever.
+        tracing::warn!(
+            expires_at,
+            "unparseable actor key expiry; treating the key as expired"
+        );
+        true
     }
 }
 

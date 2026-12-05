@@ -1,3 +1,5 @@
+//! Sandbox upload commit flow: the client-declared checksums a cookbook upload
+//! must provide before `bookshelf` accepts the blobs.
 use crate::bookshelf::{checksum_map, checksums_from_body};
 use crate::chef_json::ChefJson;
 use crate::error::object_store_failure;
@@ -12,6 +14,8 @@ use axum::{Extension, Json, Router};
 use microwave_store::Permission;
 use serde_json::{json, Value};
 
+/// Build the router for the organization sandbox endpoints (`/sandboxes` and
+/// the sandbox commit route).
 pub fn routes() -> Router<AppState> {
     Router::new()
         .route(

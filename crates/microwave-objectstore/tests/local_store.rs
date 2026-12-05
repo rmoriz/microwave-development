@@ -1,3 +1,6 @@
+//! Integration tests for the local filesystem backend and its `/bookshelf`
+//! token handling.
+
 use microwave_objectstore::{LocalObjectStore, ObjectStore};
 use std::sync::Arc;
 

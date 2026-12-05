@@ -44,7 +44,8 @@ pub const OVERFLOW_ROUTE: &str = "/_other";
 pub(crate) struct Buckets {
     sum_bits: AtomicU64,
     count: AtomicU64,
-    buckets: Box<[AtomicU64]>,
+    /// Cumulative per-bucket counts with the `+Inf` slot last.
+    slots: Box<[AtomicU64]>,
 }
 
 /// A point-in-time copy of one [`Buckets`].
@@ -60,7 +61,7 @@ impl Buckets {
         Self {
             sum_bits: AtomicU64::new(0.0_f64.to_bits()),
             count: AtomicU64::new(0),
-            buckets: (0..=LATENCY_BUCKETS_SECONDS.len())
+            slots: (0..=LATENCY_BUCKETS_SECONDS.len())
                 .map(|_| AtomicU64::new(0))
                 .collect(),
         }
@@ -85,7 +86,7 @@ impl Buckets {
             .iter()
             .position(|bound| seconds <= *bound)
             .unwrap_or(LATENCY_BUCKETS_SECONDS.len());
-        for slot in &self.buckets[index..] {
+        for slot in &self.slots[index..] {
             slot.fetch_add(1, Ordering::Relaxed);
         }
     }
@@ -95,7 +96,7 @@ impl Buckets {
             sum: f64::from_bits(self.sum_bits.load(Ordering::Relaxed)),
             count: self.count.load(Ordering::Relaxed),
             buckets: self
-                .buckets
+                .slots
                 .iter()
                 .map(|slot| slot.load(Ordering::Relaxed))
                 .collect(),
@@ -114,7 +115,9 @@ pub(crate) trait HistogramKey: Clone + Eq + Hash {
 pub trait HistogramSeries {
     /// Label name/value pairs, at most one pair per series field.
     fn label_pairs(&self) -> Vec<(&'static str, String)>;
+    /// Number of observations in the series.
     fn count(&self) -> u64;
+    /// Sum of all observed values, in seconds.
     fn sum(&self) -> f64;
     /// Cumulative bucket counts with the `+Inf` slot last.
     fn bucket_counts(&self) -> &[u64];

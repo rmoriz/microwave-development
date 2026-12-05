@@ -19,6 +19,7 @@ use std::path::Path;
 /// pointing the endpoint at a large log or binary file.
 const MAX_RECIPE_BYTES: u64 = 1_048_576;
 
+/// Build the router for the required-recipe endpoint.
 pub fn routes() -> Router<AppState> {
     Router::new().route(
         "/organizations/{organization}/required_recipe",
@@ -76,8 +77,7 @@ fn read_recipe(path: &Path) -> Result<String, String> {
     }
     if metadata.len() > MAX_RECIPE_BYTES {
         return Err(format!(
-            "required recipe exceeds the {} byte limit",
-            MAX_RECIPE_BYTES
+            "required recipe exceeds the {MAX_RECIPE_BYTES} byte limit"
         ));
     }
     validate_permissions(&metadata)?;
@@ -87,10 +87,9 @@ fn read_recipe(path: &Path) -> Result<String, String> {
         .take(MAX_RECIPE_BYTES + 1)
         .read_to_string(&mut contents)
         .map_err(|error| format!("failed to read required recipe: {error}"))?;
-    if contents.len() as u64 > MAX_RECIPE_BYTES {
+    if u64::try_from(contents.len()).expect("a usize fits into a u64") > MAX_RECIPE_BYTES {
         return Err(format!(
-            "required recipe exceeds the {} byte limit",
-            MAX_RECIPE_BYTES
+            "required recipe exceeds the {MAX_RECIPE_BYTES} byte limit"
         ));
     }
     Ok(contents)
@@ -137,6 +136,8 @@ fn validate_permissions(metadata: &std::fs::Metadata) -> Result<(), String> {
         }
 
         let owner = metadata.uid();
+        // SAFETY: `geteuid` takes no arguments, cannot fail and only reads the
+        // process's effective UID, so it is safe to call here.
         let effective_uid = unsafe { libc::geteuid() };
         // Upstream expects root ownership. A dedicated service account may
         // also own the file, but a root-owned recipe remains valid even when

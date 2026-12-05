@@ -59,17 +59,22 @@ pub struct ServerSecretsOptions {
 /// `Debug`/log statement cannot accidentally print secret bytes.
 #[derive(Clone)]
 pub struct ServerSecretWrite {
+    /// Destination path of this file.
     pub target: PathBuf,
+    /// Unix mode the file is written with: `0600` private, `0644` public.
     pub mode: u32,
+    /// Whether the contents must stay private (readable by the owner only).
     pub private: bool,
     data: Vec<u8>,
 }
 
 impl ServerSecretWrite {
+    /// Number of bytes this write will store.
     pub fn len(&self) -> usize {
         self.data.len()
     }
 
+    /// Whether this write carries no bytes.
     pub fn is_empty(&self) -> bool {
         self.data.is_empty()
     }
@@ -89,7 +94,9 @@ impl std::fmt::Debug for ServerSecretWrite {
 
 /// A validated set of server-secret writes.
 pub struct ServerSecretsPlan {
+    /// Files to write, sorted by target path.
     pub writes: Vec<ServerSecretWrite>,
+    /// Non-fatal notes, for example a skipped legacy path.
     pub warnings: Vec<String>,
     force: bool,
 }
@@ -106,16 +113,32 @@ impl std::fmt::Debug for ServerSecretsPlan {
 }
 
 impl ServerSecretsPlan {
+    /// Whether existing target files may be replaced.
     pub fn force(&self) -> bool {
         self.force
     }
 
+    /// How many planned writes carry private material.
     pub fn private_count(&self) -> usize {
         self.writes.iter().filter(|write| write.private).count()
     }
 
+    /// How many planned writes carry public material.
     pub fn public_count(&self) -> usize {
         self.writes.iter().filter(|write| !write.private).count()
+    }
+}
+
+/// Whether an existing target file may be replaced.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Overwrite {
+    Keep,
+    Force,
+}
+
+impl Overwrite {
+    fn allowed(self) -> bool {
+        self == Self::Force
     }
 }
 
@@ -136,6 +159,13 @@ struct SourceSecret {
 /// Read and validate a server-secrets source, plan target paths, and refuse to
 /// overwrite existing files unless `force` is set. This performs reads only;
 /// it never writes to the target.
+///
+/// # Errors
+///
+/// Returns [`MigrateError::ServerSecrets`] for a missing, ambiguous, oversized,
+/// unsafe, or empty source, for duplicate targets, and for existing target
+/// files that `force` does not allow replacing; [`MigrateError::Read`] when a
+/// source file or archive cannot be read.
 pub fn prepare_server_secrets(
     options: &ServerSecretsOptions,
 ) -> Result<ServerSecretsPlan, MigrateError> {
@@ -167,8 +197,37 @@ pub fn prepare_server_secrets(
         )));
     }
 
-    let mut target_sources: BTreeMap<PathBuf, String> = BTreeMap::new();
-    let mut plans: Vec<(PathBuf, u32, bool, String)> = Vec::new();
+    let plans = plan_targets(&sources, options)?;
+    let overwrite = if options.force {
+        Overwrite::Force
+    } else {
+        Overwrite::Keep
+    };
+    let mut writes = resolve_writes(&sources, plans, overwrite)?;
+
+    if writes.is_empty() {
+        return Err(MigrateError::ServerSecrets(
+            "no allowlisted server secret files were found".into(),
+        ));
+    }
+
+    writes.sort_by(|left, right| left.target.cmp(&right.target));
+    Ok(ServerSecretsPlan {
+        writes,
+        warnings: Vec::new(),
+        force: options.force,
+    })
+}
+
+/// One planned write: target path, mode, privacy, and source key.
+type PlannedWrite = (PathBuf, u32, bool, String);
+
+/// Plan a target path for every allowlisted base file, TLS file, and CA bundle.
+fn plan_targets(
+    sources: &BTreeMap<String, SourceSecret>,
+    options: &ServerSecretsOptions,
+) -> Result<Vec<PlannedWrite>, MigrateError> {
+    let mut plans: Vec<PlannedWrite> = Vec::new();
 
     for name in BASE_FILES {
         let relative = if name == "private-chef-secrets.json" {
@@ -197,21 +256,19 @@ pub fn prepare_server_secrets(
     }
 
     let selected_cert = add_tls_plan(
-        &sources,
+        sources,
         SecretKind::TlsCert,
         &TLS_CERT_CANDIDATES,
         options.tls_cert_target.as_deref(),
         &options.target_data_dir,
-        false,
         &mut plans,
     );
     let selected_key = add_tls_plan(
-        &sources,
+        sources,
         SecretKind::TlsKey,
         &TLS_KEY_CANDIDATES,
         options.tls_key_target.as_deref(),
         &options.target_data_dir,
-        true,
         &mut plans,
     );
 
@@ -241,6 +298,17 @@ pub fn prepare_server_secrets(
         ));
     }
 
+    Ok(plans)
+}
+
+/// Resolve every planned target to its bytes, rejecting duplicates and
+/// existing files that `force` does not allow replacing.
+fn resolve_writes(
+    sources: &BTreeMap<String, SourceSecret>,
+    plans: Vec<PlannedWrite>,
+    overwrite: Overwrite,
+) -> Result<Vec<ServerSecretWrite>, MigrateError> {
+    let mut target_sources: BTreeMap<PathBuf, String> = BTreeMap::new();
     let mut writes = Vec::new();
     let mut conflicts = Vec::new();
     for (target, mode, private, relative) in plans {
@@ -250,7 +318,7 @@ pub fn prepare_server_secrets(
                 target.display()
             )));
         }
-        validate_target(&target, options.force, &mut conflicts)?;
+        validate_target(&target, overwrite, &mut conflicts)?;
         let data = sources
             .get(
                 target_sources
@@ -282,26 +350,27 @@ pub fn prepare_server_secrets(
                 .join(", ")
         )));
     }
-    if writes.is_empty() {
-        return Err(MigrateError::ServerSecrets(
-            "no allowlisted server secret files were found".into(),
-        ));
-    }
-
-    writes.sort_by(|left, right| left.target.cmp(&right.target));
-    Ok(ServerSecretsPlan {
-        writes,
-        warnings: Vec::new(),
-        force: options.force,
-    })
+    Ok(writes)
 }
 
 /// Apply a prepared plan atomically per file. Parent directories are created
 /// with mode 0700; private files are 0600 and public material is 0644.
+///
+/// # Errors
+///
+/// Returns [`MigrateError::ServerSecrets`] when a target turns out to be a
+/// symlink or a non-regular file, or when a commit fails and the rollback also
+/// fails; [`MigrateError::Read`] / [`MigrateError::Write`] for staging and
+/// commit I/O failures.
 pub fn apply_server_secrets(plan: &ServerSecretsPlan) -> Result<usize, MigrateError> {
+    let overwrite = if plan.force() {
+        Overwrite::Force
+    } else {
+        Overwrite::Keep
+    };
     let mut staged = Vec::with_capacity(plan.writes.len());
     for write in &plan.writes {
-        match stage_secret(write, plan.force) {
+        match stage_secret(write, overwrite) {
             Ok(staged_write) => staged.push(staged_write),
             Err(error) => {
                 cleanup_staged(&staged);
@@ -346,8 +415,11 @@ struct StagedSecret {
     backup: Option<PathBuf>,
 }
 
-fn stage_secret(write: &ServerSecretWrite, force: bool) -> Result<StagedSecret, MigrateError> {
-    validate_secret_target(&write.target, force)?;
+fn stage_secret(
+    write: &ServerSecretWrite,
+    overwrite: Overwrite,
+) -> Result<StagedSecret, MigrateError> {
+    validate_secret_target(&write.target, overwrite)?;
     let parent = write
         .target
         .parent()
@@ -457,18 +529,15 @@ fn commit_staged(staged: &StagedSecret) -> Result<(), MigrateError> {
 fn rollback_committed(committed: &[StagedSecret]) -> Result<(), MigrateError> {
     let mut first_error = None;
     for staged in committed.iter().rev() {
-        let restored = match &staged.backup {
-            Some(backup) => {
-                let _ = std::fs::remove_file(&staged.target);
-                std::fs::rename(backup, &staged.target).map_err(|source| MigrateError::Write {
-                    path: staged.target.clone(),
-                    source,
-                })
-            }
-            None => {
-                let _ = std::fs::remove_file(&staged.target);
-                Ok(())
-            }
+        let restored = if let Some(backup) = &staged.backup {
+            let _ = std::fs::remove_file(&staged.target);
+            std::fs::rename(backup, &staged.target).map_err(|source| MigrateError::Write {
+                path: staged.target.clone(),
+                source,
+            })
+        } else {
+            let _ = std::fs::remove_file(&staged.target);
+            Ok(())
         };
         // Keep restoring the remaining files; report the first failure.
         if let Err(error) = restored {
@@ -503,7 +572,7 @@ fn cleanup_staged(staged: &[StagedSecret]) {
     }
 }
 
-fn validate_secret_target(target: &Path, force: bool) -> Result<(), MigrateError> {
+fn validate_secret_target(target: &Path, overwrite: Overwrite) -> Result<(), MigrateError> {
     match std::fs::symlink_metadata(target) {
         Ok(metadata) if metadata.file_type().is_symlink() => {
             Err(MigrateError::ServerSecrets(format!(
@@ -511,10 +580,12 @@ fn validate_secret_target(target: &Path, force: bool) -> Result<(), MigrateError
                 target.display()
             )))
         }
-        Ok(metadata) if metadata.is_file() && !force => Err(MigrateError::ServerSecrets(format!(
-            "secret target {} already exists; re-run with --force to overwrite",
-            target.display()
-        ))),
+        Ok(metadata) if metadata.is_file() && !overwrite.allowed() => {
+            Err(MigrateError::ServerSecrets(format!(
+                "secret target {} already exists; re-run with --force to overwrite",
+                target.display()
+            )))
+        }
         Ok(metadata) if !metadata.is_file() => Err(MigrateError::ServerSecrets(format!(
             "secret target {} exists and is not a regular file",
             target.display()
@@ -534,8 +605,7 @@ fn add_tls_plan(
     preferred: &[&str],
     explicit_target: Option<&Path>,
     target_data_dir: &Path,
-    private: bool,
-    plans: &mut Vec<(PathBuf, u32, bool, String)>,
+    plans: &mut Vec<PlannedWrite>,
 ) -> Option<String> {
     let relative = preferred
         .iter()
@@ -554,13 +624,11 @@ fn add_tls_plan(
     let relative = relative?;
     // A certificate file may be a combined cert+key PEM; writing it 0644 would
     // expose the private half.
-    let private = private
+    let private = kind == SecretKind::TlsKey
         || sources
             .get(relative)
             .is_some_and(|source| ca_file_is_private(&source.relative, &source.data));
-    let target = explicit_target
-        .map(Path::to_path_buf)
-        .unwrap_or_else(|| target_data_dir.join(relative));
+    let target = explicit_target.map_or_else(|| target_data_dir.join(relative), Path::to_path_buf);
     plans.push((
         target,
         if private { PRIVATE_MODE } else { PUBLIC_MODE },
@@ -795,11 +863,9 @@ fn scan_ca_directory(
     Ok(())
 }
 
-fn read_archive(
-    archive: &Path,
-    sources: &mut BTreeMap<String, SourceSecret>,
-    total: &mut u64,
-) -> Result<(), MigrateError> {
+/// Open a plain or gzipped secrets tar after checking it is a regular file of
+/// an acceptable size.
+fn open_secrets_archive(archive: &Path) -> Result<Box<dyn Read>, MigrateError> {
     let metadata = std::fs::symlink_metadata(archive).map_err(|source| MigrateError::Read {
         path: archive.to_path_buf(),
         source,
@@ -826,15 +892,24 @@ fn read_archive(
         path: archive.to_path_buf(),
         source,
     })?;
-    let gzip = archive
-        .file_name()
-        .map(|name| name.to_string_lossy().to_ascii_lowercase())
-        .is_some_and(|name| name.ends_with(".tar.gz") || name.ends_with(".tgz"));
+    let gzip = archive.file_name().is_some_and(|name| {
+        let name = name.to_string_lossy().to_ascii_lowercase();
+        name.ends_with(".tar.gz") || Path::new(&name).extension().is_some_and(|ext| ext == "tgz")
+    });
     let reader: Box<dyn Read> = if gzip {
         Box::new(MultiGzDecoder::new(file))
     } else {
         Box::new(file)
     };
+    Ok(reader)
+}
+
+fn read_archive(
+    archive: &Path,
+    sources: &mut BTreeMap<String, SourceSecret>,
+    total: &mut u64,
+) -> Result<(), MigrateError> {
+    let reader = open_secrets_archive(archive)?;
     let mut tar_archive = Archive::new(reader);
     let mut seen = HashSet::new();
     let entries = tar_archive.entries().map_err(|error| {
@@ -857,7 +932,7 @@ fn read_archive(
             ))
         })?;
         let entry_type = entry.header().entry_type();
-        let relative = strip_legacy_archive_prefix(&relative, entry_type.is_dir());
+        let relative = strip_legacy_archive_prefix(&relative, entry_type);
         if relative.is_empty() {
             if entry_type.is_dir() {
                 // Archives created with `tar -C DIR .` commonly contain a
@@ -945,7 +1020,7 @@ fn safe_relative_path(path: &Path) -> Result<String, String> {
     Ok(parts.join("/"))
 }
 
-fn strip_legacy_archive_prefix(relative: &str, is_dir: bool) -> String {
+fn strip_legacy_archive_prefix(relative: &str, entry_type: tar::EntryType) -> String {
     if archive_root_allowed(relative) {
         return relative.to_string();
     }
@@ -957,7 +1032,7 @@ fn strip_legacy_archive_prefix(relative: &str, is_dir: bool) -> String {
     }
     // A single non-allowlisted component is a legacy top-level directory
     // entry. Its files are stripped when they are visited.
-    if is_dir {
+    if entry_type.is_dir() {
         String::new()
     } else {
         relative.to_string()
@@ -1086,7 +1161,7 @@ fn validate_source_ancestors(source_root: &Path, path: &Path) -> Result<(), Migr
 
 fn validate_target(
     target: &Path,
-    force: bool,
+    overwrite: Overwrite,
     conflicts: &mut Vec<PathBuf>,
 ) -> Result<(), MigrateError> {
     validate_parent_chain(target)?;
@@ -1098,7 +1173,7 @@ fn validate_target(
             )))
         }
         Ok(metadata) if metadata.is_file() => {
-            if !force {
+            if !overwrite.allowed() {
                 conflicts.push(target.to_path_buf());
             }
             Ok(())
@@ -1195,14 +1270,13 @@ fn ensure_private_directory(path: &Path) -> Result<(), MigrateError> {
 }
 
 fn temporary_path(target: &Path, kind: &str) -> PathBuf {
-    let name = target
-        .file_name()
-        .map(|name| name.to_string_lossy().into_owned())
-        .unwrap_or_else(|| "secret".into());
+    let name = target.file_name().map_or_else(
+        || "secret".into(),
+        |name| name.to_string_lossy().into_owned(),
+    );
     let suffix = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
-        .map(|duration| duration.as_nanos())
-        .unwrap_or(0);
+        .map_or(0, |duration| duration.as_nanos());
     target.with_file_name(format!(".{name}.{kind}-{}-{suffix}", std::process::id()))
 }
 

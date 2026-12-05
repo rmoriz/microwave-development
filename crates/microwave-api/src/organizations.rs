@@ -1,3 +1,4 @@
+//! Organization endpoints.
 use crate::chef_json::ChefJson;
 use crate::helpers::{
     base_url, location_headers, require_global_container_permission, require_permission,
@@ -8,9 +9,10 @@ use axum::http::{HeaderMap, StatusCode};
 use axum::routing::get;
 use axum::{Extension, Json, Router};
 use microwave_authz::create_organization;
-use microwave_store::{ActorType, Client, Permission};
+use microwave_store::{ActorType, Admin, Client, Permission, Validator};
 use serde_json::{json, Map, Value};
 
+/// Build the router for the organization endpoints.
 pub fn routes() -> Router<AppState> {
     Router::new()
         .route("/organizations", get(list_orgs).post(create_org))
@@ -132,7 +134,13 @@ async fn provision_validator(
     let name = format!("{}-validator", org.name);
     let client = state
         .store
-        .create_client_with_acl(&org.id, &name, true, false, Some(creator_authz_id))
+        .create_client_with_acl(
+            &org.id,
+            &name,
+            Validator::Yes,
+            Admin::No,
+            Some(creator_authz_id),
+        )
         .await
         .map_err(ApiError::from)?;
     state

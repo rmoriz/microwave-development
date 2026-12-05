@@ -37,11 +37,17 @@ pub struct ReindexReport {
     /// Organizations whose existing remote documents were deleted before
     /// reindexing. Always zero unless purge was requested.
     pub purged_organizations: usize,
+    /// Node documents written.
     pub nodes: usize,
+    /// Role documents written.
     pub roles: usize,
+    /// Environment documents written.
     pub environments: usize,
+    /// Client documents written.
     pub clients: usize,
+    /// Data bags visited.
     pub data_bags: usize,
+    /// Data bag item documents written.
     pub data_bag_items: usize,
 }
 
@@ -66,14 +72,21 @@ impl ReindexReport {
 /// Documents are handed to [`SearchBackend::index_many`]; only acknowledged
 /// documents are counted.
 ///
-/// When `purge` is true, each visited organization's existing remote documents
-/// are deleted before the rebuild. This is destructive: an interrupted purge
-/// can leave an organization unsearchable until the command is run again.
+/// With [`Purge::Requested`], each visited organization's existing remote
+/// documents are deleted before the rebuild. This is destructive: an
+/// interrupted purge can leave an organization unsearchable until the command
+/// is run again.
+///
+/// # Errors
+///
+/// Returns a [`SearchError`] when an organization cannot be read, when a
+/// document cannot be indexed, when the purge fails, or when the final index
+/// refresh fails.
 pub async fn reindex(
     backend: &dyn SearchBackend,
     store: &dyn MetadataStore,
     organization: Option<&str>,
-    purge: bool,
+    purge: Purge,
 ) -> Result<ReindexReport, SearchError> {
     let organizations = match organization {
         Some(name) => {
@@ -102,7 +115,7 @@ pub async fn reindex(
     }
     if report.organizations > 0 {
         if let Err(error) = backend.refresh().await {
-            let purge_detail = if purge {
+            let purge_detail = if purge == Purge::Requested {
                 format!(
                     " and purged {} organization(s)",
                     report.purged_organizations
@@ -119,14 +132,34 @@ pub async fn reindex(
     Ok(report)
 }
 
+/// Whether an organization's remote documents are deleted before the rebuild.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum Purge {
+    /// Delete the existing remote documents first.
+    Requested,
+    /// Rebuild on top of the existing remote documents.
+    Skipped,
+}
+
+impl From<bool> for Purge {
+    fn from(purge: bool) -> Self {
+        if purge {
+            Self::Requested
+        } else {
+            Self::Skipped
+        }
+    }
+}
+
 async fn reindex_org(
     backend: &dyn SearchBackend,
     store: &dyn MetadataStore,
     org: &Org,
-    purge: bool,
+    purge: Purge,
     report: &mut ReindexReport,
 ) -> Result<(), SearchError> {
-    if purge && backend.supports_purge() {
+    if purge == Purge::Requested && backend.supports_purge() {
         backend.delete_index(&org.id).await?;
         report.purged_organizations += 1;
     }
@@ -188,13 +221,13 @@ fn api_error(error: ApiError) -> SearchError {
 
 #[cfg(test)]
 mod tests {
-    use super::{reindex, ReindexReport};
+    use super::{reindex, Purge, ReindexReport};
     use crate::search::{
         EmbeddedSearch, IndexKind, IndexOutcome, SearchBackend, SearchDocument, SearchError,
         SearchHits,
     };
     use async_trait::async_trait;
-    use microwave_store::{NewNode, SqliteStore};
+    use microwave_store::{Admin, NewNode, SqliteStore, Validator};
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::{Arc, Mutex};
 
@@ -241,12 +274,12 @@ mod tests {
             }
         }
 
-        fn ids_for(&self, kind: IndexKind) -> Vec<String> {
+        fn ids_for(&self, kind: &IndexKind) -> Vec<String> {
             self.documents
                 .lock()
                 .unwrap()
                 .iter()
-                .filter(|document| document.kind == kind)
+                .filter(|document| &document.kind == kind)
                 .map(|document| document.id.clone())
                 .collect()
         }
@@ -339,7 +372,7 @@ mod tests {
             )
             .unwrap();
         store
-            .create_client(&org.id, "client1", false, false)
+            .create_client(&org.id, "client1", Validator::No, Admin::No)
             .unwrap();
         store
             .create_data_bag(&org.id, "secrets", &org.authz_id)
@@ -359,7 +392,7 @@ mod tests {
     async fn indexes_every_document_type_in_every_organization() {
         let store = populated_store();
         let backend = RecordingBackend::new();
-        let report = reindex(&backend, store.as_ref(), None, false)
+        let report = reindex(&backend, store.as_ref(), None, Purge::Skipped)
             .await
             .unwrap();
 
@@ -381,12 +414,12 @@ mod tests {
         assert_eq!(backend.index_many_calls.load(Ordering::SeqCst), 5);
         assert_eq!(backend.refreshes.load(Ordering::SeqCst), 1);
         assert!(backend.deleted_orgs.lock().unwrap().is_empty());
-        assert_eq!(backend.ids_for(IndexKind::Node).len(), 1);
-        assert_eq!(backend.ids_for(IndexKind::Role).len(), 1);
-        assert_eq!(backend.ids_for(IndexKind::Environment).len(), 1);
-        assert_eq!(backend.ids_for(IndexKind::Client).len(), 1);
+        assert_eq!(backend.ids_for(&IndexKind::Node).len(), 1);
+        assert_eq!(backend.ids_for(&IndexKind::Role).len(), 1);
+        assert_eq!(backend.ids_for(&IndexKind::Environment).len(), 1);
+        assert_eq!(backend.ids_for(&IndexKind::Client).len(), 1);
         assert_eq!(
-            backend.ids_for(IndexKind::DataBag("secrets".into())).len(),
+            backend.ids_for(&IndexKind::DataBag("secrets".into())).len(),
             1
         );
     }
@@ -396,11 +429,11 @@ mod tests {
         let store = populated_store();
         let other = store.create_org("other", "Other").unwrap();
         store
-            .create_client(&other.id, "other-client", false, false)
+            .create_client(&other.id, "other-client", Validator::No, Admin::No)
             .unwrap();
         let backend = RecordingBackend::new();
 
-        let report = reindex(&backend, store.as_ref(), Some("other"), false)
+        let report = reindex(&backend, store.as_ref(), Some("other"), Purge::Skipped)
             .await
             .unwrap();
         assert_eq!(report.organizations, 1);
@@ -418,7 +451,7 @@ mod tests {
     async fn counts_only_documents_the_backend_acknowledges() {
         let store = populated_store();
         let backend = RecordingBackend::acknowledging(0);
-        let report = reindex(&backend, store.as_ref(), None, false)
+        let report = reindex(&backend, store.as_ref(), None, Purge::Skipped)
             .await
             .unwrap();
 
@@ -435,7 +468,7 @@ mod tests {
     async fn reports_a_missing_organization() {
         let store = populated_store();
         let backend = RecordingBackend::new();
-        let error = reindex(&backend, store.as_ref(), Some("missing"), false)
+        let error = reindex(&backend, store.as_ref(), Some("missing"), Purge::Skipped)
             .await
             .unwrap_err();
         assert!(error.to_string().contains("does not exist"));
@@ -446,7 +479,9 @@ mod tests {
     async fn an_empty_store_is_a_successful_no_op() {
         let store = SqliteStore::open_in_memory().unwrap();
         let backend = RecordingBackend::new();
-        let report = reindex(&backend, &store, None, true).await.unwrap();
+        let report = reindex(&backend, &store, None, Purge::Requested)
+            .await
+            .unwrap();
         assert_eq!(report.organizations, 0);
         assert_eq!(report.acknowledged_documents, 0);
         assert_eq!(report.purged_organizations, 0);
@@ -459,11 +494,11 @@ mod tests {
         let store = populated_store();
         let other = store.create_org("other", "Other").unwrap();
         store
-            .create_client(&other.id, "other-client", false, false)
+            .create_client(&other.id, "other-client", Validator::No, Admin::No)
             .unwrap();
         let backend = RecordingBackend::new();
 
-        let report = reindex(&backend, store.as_ref(), Some("other"), true)
+        let report = reindex(&backend, store.as_ref(), Some("other"), Purge::Requested)
             .await
             .unwrap();
 
@@ -488,11 +523,13 @@ mod tests {
         let store = populated_store();
         let other = store.create_org("other", "Other").unwrap();
         store
-            .create_client(&other.id, "other-client", false, false)
+            .create_client(&other.id, "other-client", Validator::No, Admin::No)
             .unwrap();
         let backend = RecordingBackend::new();
 
-        let report = reindex(&backend, store.as_ref(), None, true).await.unwrap();
+        let report = reindex(&backend, store.as_ref(), None, Purge::Requested)
+            .await
+            .unwrap();
 
         assert_eq!(report.purged_organizations, 2);
         let deleted = backend.deleted_orgs.lock().unwrap().clone();
@@ -505,9 +542,12 @@ mod tests {
     #[tokio::test]
     async fn embedded_reindex_does_not_claim_a_purge() {
         let store = populated_store();
-        let backend = EmbeddedSearch::new(store.clone());
+        let shared = Arc::clone(&store);
+        let backend = EmbeddedSearch::new(shared);
 
-        let report = reindex(&backend, store.as_ref(), None, true).await.unwrap();
+        let report = reindex(&backend, store.as_ref(), None, Purge::Requested)
+            .await
+            .unwrap();
 
         assert_eq!(report.organizations, 1);
         assert_eq!(report.acknowledged_documents, 5);
@@ -519,7 +559,7 @@ mod tests {
         let store = populated_store();
         let backend = RecordingBackend::failing_delete();
 
-        let error = reindex(&backend, store.as_ref(), None, true)
+        let error = reindex(&backend, store.as_ref(), None, Purge::Requested)
             .await
             .unwrap_err()
             .to_string();
@@ -535,7 +575,7 @@ mod tests {
         let store = populated_store();
         let backend = RecordingBackend::failing_refresh();
 
-        let error = reindex(&backend, store.as_ref(), None, true)
+        let error = reindex(&backend, store.as_ref(), None, Purge::Requested)
             .await
             .unwrap_err()
             .to_string();

@@ -1,3 +1,4 @@
+//! Behaviour of the pre-generated keypair cache: fill, take, stats and shutdown.
 use microwave_crypto::{parse_private_key_pem, parse_public_key_pem, KeygenCache, KeygenStatus};
 use rsa::traits::PublicKeyParts;
 use std::collections::HashSet;
@@ -19,8 +20,14 @@ fn wait_for_cached(cache: &KeygenCache, count: usize) {
 fn assert_valid_keypair(pair: &(String, String)) {
     let private_key = parse_private_key_pem(&pair.0).expect("cached private key parses");
     let public_key = parse_public_key_pem(&pair.1).expect("cached public key parses");
-    assert!(private_key.n().bits() >= 2048);
-    assert!(public_key.n().bits() >= 2048);
+    assert!(
+        private_key.n().bits() >= 2048,
+        "cached private key is smaller than 2048 bits"
+    );
+    assert!(
+        public_key.n().bits() >= 2048,
+        "cached public key is smaller than 2048 bits"
+    );
 }
 
 #[test]

@@ -27,6 +27,11 @@ pub use error::CtlError;
 use clap::{CommandFactory, FromArgMatches};
 
 /// Run the CLI using process arguments.
+///
+/// # Errors
+///
+/// Returns [`CtlError`] when the arguments cannot be parsed, when the
+/// configuration is missing or invalid, or when the selected command fails.
 pub fn run() -> Result<(), CtlError> {
     let program = std::env::args_os()
         .next()
@@ -44,6 +49,20 @@ pub fn run() -> Result<(), CtlError> {
 }
 
 /// Execute an already-parsed command. Useful for tests and embedders.
+///
+/// # Errors
+///
+/// Returns [`CtlError`] when the configuration cannot be loaded, when the
+/// credential-rotation marker blocks a state-changing command, or when the
+/// selected command fails.
+#[expect(
+    clippy::too_many_lines,
+    reason = "one dispatch arm per subcommand; splitting the table would only move the match"
+)]
+#[expect(
+    clippy::print_stdout,
+    reason = "the version line is the output of the `version` subcommand"
+)]
 pub fn dispatch(cli: Cli) -> Result<(), CtlError> {
     // Commands that do not touch configuration must run even when the
     // configured file is missing or invalid: a broken install still needs to
@@ -65,9 +84,9 @@ pub fn dispatch(cli: Cli) -> Result<(), CtlError> {
                 action,
                 unit.as_deref(),
                 lines,
-                follow,
+                follow.into(),
                 cli.config.as_deref(),
-                foreground,
+                foreground.into(),
             )
         }
         Command::Start {
@@ -80,9 +99,9 @@ pub fn dispatch(cli: Cli) -> Result<(), CtlError> {
                 ServiceAction::Start,
                 unit.as_deref(),
                 50,
-                false,
+                service::JournalMode::Once,
                 cli.config.as_deref(),
-                foreground,
+                foreground.into(),
             );
         }
         Command::Stop { service, unit } => {
@@ -91,9 +110,9 @@ pub fn dispatch(cli: Cli) -> Result<(), CtlError> {
                 ServiceAction::Stop,
                 unit.as_deref(),
                 50,
-                false,
+                service::JournalMode::Once,
                 cli.config.as_deref(),
-                false,
+                service::Foreground::No,
             );
         }
         Command::Restart { service, unit } => {
@@ -102,9 +121,9 @@ pub fn dispatch(cli: Cli) -> Result<(), CtlError> {
                 ServiceAction::Restart,
                 unit.as_deref(),
                 50,
-                false,
+                service::JournalMode::Once,
                 cli.config.as_deref(),
-                false,
+                service::Foreground::No,
             );
         }
         Command::Reload { service, unit } => {
@@ -118,9 +137,9 @@ pub fn dispatch(cli: Cli) -> Result<(), CtlError> {
                 ServiceAction::Restart,
                 unit.as_deref(),
                 50,
-                false,
+                service::JournalMode::Once,
                 cli.config.as_deref(),
-                false,
+                service::Foreground::No,
             );
         }
         Command::Tail {
@@ -134,9 +153,9 @@ pub fn dispatch(cli: Cli) -> Result<(), CtlError> {
                 ServiceAction::Tail,
                 unit.as_deref(),
                 lines,
-                follow,
+                follow.into(),
                 cli.config.as_deref(),
-                false,
+                service::Foreground::No,
             );
         }
         Command::ServiceList { unit } => return commands::service_list(unit.as_deref()),
@@ -256,8 +275,10 @@ pub fn dispatch(cli: Cli) -> Result<(), CtlError> {
             org,
             client,
             verbose,
-        } => keys::list_client_keys(&context, &org, &client, verbose),
-        Command::ListUserKeys { user, verbose } => keys::list_user_keys(&context, &user, verbose),
+        } => keys::list_client_keys(&context, &org, &client, verbose.into()),
+        Command::ListUserKeys { user, verbose } => {
+            keys::list_user_keys(&context, &user, verbose.into())
+        }
         Command::DeleteClientKey { org, client, key } => {
             keys::delete_client_key(&context, &org, &client, &key)
         }
@@ -273,14 +294,18 @@ pub fn dispatch(cli: Cli) -> Result<(), CtlError> {
         }
         Command::Maintenance { action } => secrets::maintenance(&context, action),
         Command::CheckConfig => diagnostics::check_config(&context),
-        Command::Diagnostics { probe } => diagnostics::diagnostics(&context, probe),
+        Command::Diagnostics { probe } => diagnostics::diagnostics(&context, probe.into()),
         Command::Reconfigure => commands::reconfigure(&context),
         Command::HaStatus => diagnostics::ha_status(&context),
         Command::Psql { args } => {
             let invocation = diagnostics::parse_psql_args(&args)?;
             diagnostics::psql(&context, &invocation)
         }
-        Command::Reindex { org, purge } => commands::reindex(&context, org.as_deref(), purge),
+        Command::Reindex { org, purge } => commands::reindex(
+            &context,
+            org.as_deref(),
+            microwave_api::search::Purge::from(purge),
+        ),
         Command::Backup {
             path,
             format,
@@ -330,7 +355,12 @@ pub fn dispatch(cli: Cli) -> Result<(), CtlError> {
             estimate_only,
             wait_time,
             force_cleanup,
-        } => maintenance::cleanup_bifrost(&context, estimate_only, wait_time, force_cleanup),
+        } => maintenance::cleanup_bifrost(
+            &context,
+            estimate_only.into(),
+            wait_time,
+            force_cleanup.into(),
+        ),
         Command::CleanupOrphanBlobs { estimate_only } => {
             commands::cleanup_orphan_blobs(&context, estimate_only)
         }

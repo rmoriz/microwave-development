@@ -1,20 +1,24 @@
+//! `/authenticate_user` and `/system_recovery` credential checks, response
+//! shapes, and superuser-only access.
+
 mod support;
 
 use axum::http::StatusCode;
 use microwave_api::AppState;
 use microwave_crypto::{hash_password, verify_password, PasswordHash, SignVersion};
-use microwave_store::{ActorType, User};
+use microwave_store::{ActorType, Admin, RecoveryAuthentication, User};
 use serde_json::{json, Value};
 use tower::ServiceExt;
 
-fn add_user(
-    state: &AppState,
-    username: &str,
-    password: &str,
-    admin: bool,
-    recovery_enabled: bool,
-) -> User {
-    let hash = hash_password(password).unwrap();
+/// Whether the created user may use `/system_recovery`.
+#[derive(Clone, Copy)]
+enum Recovery {
+    Disabled,
+    Enabled,
+}
+
+fn add_user(state: &AppState, username: &str, password: &str, recovery: Recovery) -> User {
+    let hash = hash_password(password).expect("password hashes");
     let user = state
         .sqlite()
         .create_user(
@@ -23,18 +27,18 @@ fn add_user(
             &hash.hash_type,
             &hash.hash,
             &hash.salt,
-            admin,
+            Admin::No,
         )
-        .unwrap();
+        .expect("user is created");
     state
         .sqlite()
         .add_actor_key(&user.id, ActorType::User, "default", support::PUBLIC_KEY)
-        .unwrap();
-    if recovery_enabled {
+        .expect("actor key is added");
+    if matches!(recovery, Recovery::Enabled) {
         state
             .sqlite()
-            .set_recovery_authentication_enabled(username, true)
-            .unwrap();
+            .set_recovery_authentication_enabled(username, RecoveryAuthentication::Enabled)
+            .expect("recovery is enabled");
     }
     user
 }
@@ -42,7 +46,7 @@ fn add_user(
 #[tokio::test]
 async fn authenticate_user_returns_linked_superuser_view() {
     let state = support::state_with_pivotal();
-    add_user(&state, "alice", "foobar", false, false);
+    add_user(&state, "alice", "foobar", Recovery::Disabled);
     let app = support::app(state);
 
     let response = app
@@ -76,7 +80,7 @@ async fn authenticate_user_returns_linked_superuser_view() {
 #[tokio::test]
 async fn authenticate_user_rejects_bad_password() {
     let state = support::state_with_pivotal();
-    add_user(&state, "alice", "foobar", false, false);
+    add_user(&state, "alice", "foobar", Recovery::Disabled);
     let app = support::app(state);
 
     let response = app
@@ -142,7 +146,7 @@ async fn authenticate_user_forbids_authenticating_the_superuser() {
 #[tokio::test]
 async fn authenticate_user_is_superuser_only() {
     let state = support::state_with_pivotal();
-    add_user(&state, "alice", "foobar", false, false);
+    add_user(&state, "alice", "foobar", Recovery::Disabled);
     let app = support::app(state);
 
     let response = app
@@ -290,7 +294,7 @@ async fn authenticate_user_upgrades_legacy_passwords() {
             "ec",
             "51bbc1a1cf81f721a87db4c4d054452dbe9ea19e",
             "mysalt",
-            false,
+            Admin::No,
         )
         .unwrap();
     let app = support::app(state.clone());
@@ -322,7 +326,7 @@ async fn authenticate_user_upgrades_legacy_passwords() {
 #[tokio::test]
 async fn system_recovery_returns_the_recovery_user_without_public_key() {
     let state = support::state_with_pivotal();
-    add_user(&state, "alice", "foobar", false, true);
+    add_user(&state, "alice", "foobar", Recovery::Enabled);
     let app = support::app(state);
 
     let response = app
@@ -355,7 +359,7 @@ async fn system_recovery_returns_the_recovery_user_without_public_key() {
 #[tokio::test]
 async fn system_recovery_rejects_disabled_and_unknown_users() {
     let state = support::state_with_pivotal();
-    add_user(&state, "alice", "foobar", false, false);
+    add_user(&state, "alice", "foobar", Recovery::Disabled);
     let app = support::app(state);
 
     for username in ["alice", "nobody"] {
@@ -384,7 +388,7 @@ async fn system_recovery_rejects_disabled_and_unknown_users() {
 #[tokio::test]
 async fn system_recovery_rejects_bad_passwords_and_non_superusers() {
     let state = support::state_with_pivotal();
-    add_user(&state, "alice", "foobar", false, true);
+    add_user(&state, "alice", "foobar", Recovery::Enabled);
     let app = support::app(state);
 
     let response = app

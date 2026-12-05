@@ -240,7 +240,10 @@ async fn a_silent_server_times_the_preflight_out_and_exits_two() {
     // A refusal is instant; reaching the timeout is what proves the bound.
     let margin = std::time::Duration::from_millis(500);
     assert!(
-        elapsed >= microwave_load::client::PREFLIGHT_TIMEOUT - margin,
+        elapsed
+            >= microwave_load::client::PREFLIGHT_TIMEOUT
+                .checked_sub(margin)
+                .unwrap(),
         "gave up after {elapsed:?}"
     );
 }

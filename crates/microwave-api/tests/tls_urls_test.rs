@@ -1,3 +1,6 @@
+//! Generated URLs honor the request authority, `X-Forwarded-Host` and the
+//! forwarded protocol, including under native TLS.
+
 mod support;
 
 use axum::extract::connect_info::ConnectInfo;
@@ -37,15 +40,21 @@ async fn send(
         .extensions_mut()
         .insert(ConnectInfo(SocketAddr::from(([127, 0, 0, 1], 0))));
     if let Some(authority) = authority {
-        *request.uri_mut() = format!("https://{authority}{path}").parse().unwrap();
+        *request.uri_mut() = format!("https://{authority}{path}")
+            .parse()
+            .expect("the test authority forms a valid URI");
     }
     for (name, value) in headers {
         request.headers_mut().insert(
-            HeaderName::from_bytes(name.as_bytes()).unwrap(),
-            HeaderValue::from_str(value).unwrap(),
+            HeaderName::from_bytes(name.as_bytes()).expect("the test header name is valid"),
+            HeaderValue::from_str(value).expect("the test header value is valid"),
         );
     }
-    let response = app.clone().oneshot(request).await.unwrap();
+    let response = app
+        .clone()
+        .oneshot(request)
+        .await
+        .expect("the router handles the signed request");
     let status = response.status();
     (status, support::response_json(response).await)
 }
@@ -60,7 +69,11 @@ async fn create_org(app: &axum::Router) {
         &[],
     )
     .await;
-    assert_eq!(status, StatusCode::CREATED);
+    assert_eq!(
+        status,
+        StatusCode::CREATED,
+        "creating the acme fixture organization must succeed"
+    );
 }
 
 #[tokio::test]

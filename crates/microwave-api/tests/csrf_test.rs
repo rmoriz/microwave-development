@@ -1,3 +1,6 @@
+//! Cross-site request forgery guards on browser form posts: Origin and Referer
+//! headers decide whether a signed-in session may write.
+
 mod support;
 
 use axum::http::{header, StatusCode};
@@ -17,10 +20,10 @@ async fn signin(origin: Option<&str>) -> StatusCode {
         .oneshot(
             builder
                 .body(axum::body::Body::from("username=x&password=y"))
-                .unwrap(),
+                .expect("request body is a valid body"),
         )
         .await
-        .unwrap()
+        .expect("router accepts the session request")
         .status()
 }
 
@@ -53,8 +56,12 @@ async fn a_referer_can_establish_the_same_origin() {
         .header(header::REFERER, "http://chef.example.com/id/signin")
         .header(header::CONTENT_TYPE, "application/x-www-form-urlencoded")
         .body(axum::body::Body::from("username=x&password=y"))
-        .unwrap();
-    let status = support::app(state).oneshot(request).await.unwrap().status();
+        .expect("request body is a valid body");
+    let status = support::app(state)
+        .oneshot(request)
+        .await
+        .expect("router accepts the session request")
+        .status();
     assert_ne!(status, StatusCode::FORBIDDEN);
 }
 

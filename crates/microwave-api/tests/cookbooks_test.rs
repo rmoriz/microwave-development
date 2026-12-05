@@ -1,3 +1,6 @@
+//! Cookbook uploads, version listings, and the sandbox/bookshelf round trip
+//! behind chef-client cookbook fetches.
+
 mod support;
 
 use axum::body::Body;
@@ -17,7 +20,10 @@ struct LogCapture(Arc<Mutex<Vec<u8>>>);
 
 impl Write for LogCapture {
     fn write(&mut self, buffer: &[u8]) -> std::io::Result<usize> {
-        self.0.lock().unwrap().extend_from_slice(buffer);
+        self.0
+            .lock()
+            .expect("test mutex is not poisoned")
+            .extend_from_slice(buffer);
         Ok(buffer.len())
     }
 
@@ -88,8 +94,12 @@ async fn create_org(app: &axum::Router) {
             "pivotal",
         ))
         .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::CREATED);
+        .expect("router accepts the signed request");
+    assert_eq!(
+        response.status(),
+        StatusCode::CREATED,
+        "organization should be created"
+    );
 }
 
 #[tokio::test]
@@ -98,48 +108,7 @@ async fn uploads_and_reads_a_cookbook_version() {
     create_org(&app).await;
 
     let checksum = "5d41402abc4b2a76b9719d911017c592";
-    let body = format!(r#"{{"checksums":{{"{checksum}":null}}}}"#);
-    let response = app
-        .clone()
-        .oneshot(support::signed_request(
-            "POST",
-            "/organizations/acme/sandboxes",
-            body.as_bytes(),
-            SignVersion::V1_3,
-            "pivotal",
-        ))
-        .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::CREATED);
-    let created = support::response_json(response).await;
-    let url = created["checksums"][checksum]["url"].as_str().unwrap();
-    let path = url.strip_prefix("http://0.0.0.0:8000").unwrap();
-    let response = app
-        .clone()
-        .oneshot(
-            Request::builder()
-                .method("PUT")
-                .uri(path)
-                .body(Body::from("hello"))
-                .unwrap(),
-        )
-        .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::OK);
-
-    let sandbox_id = created["sandbox_id"].as_str().unwrap();
-    let response = app
-        .clone()
-        .oneshot(support::signed_request(
-            "PUT",
-            &format!("/organizations/acme/sandboxes/{sandbox_id}"),
-            br#"{"is_completed":true}"#,
-            SignVersion::V1_3,
-            "pivotal",
-        ))
-        .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::OK);
+    upload_blob(&app, checksum, "hello").await;
 
     let manifest = format!(
         r#"{{"name":"apache-1.0.0","cookbook_name":"apache","version":"1.0.0","json_class":"Chef::CookbookVersion","chef_type":"cookbook_version","frozen?":false,"metadata":{{"version":"1.0.0"}},"all_files":[{{"name":"recipes/default.rb","path":"recipes/default.rb","checksum":"{checksum}","specificity":"default"}}]}}"#
@@ -243,11 +212,19 @@ async fn upload_blob(app: &axum::Router, checksum: &str, contents: &str) {
             "pivotal",
         ))
         .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::CREATED);
+        .expect("router accepts the signed request");
+    assert_eq!(
+        response.status(),
+        StatusCode::CREATED,
+        "sandbox upload should start"
+    );
     let created = support::response_json(response).await;
-    let url = created["checksums"][checksum]["url"].as_str().unwrap();
-    let path = url.strip_prefix("http://0.0.0.0:8000").unwrap();
+    let url = created["checksums"][checksum]["url"]
+        .as_str()
+        .expect("sandbox upload carries a url");
+    let path = url
+        .strip_prefix("http://0.0.0.0:8000")
+        .expect("sandbox url uses the test base url");
     let response = app
         .clone()
         .oneshot(
@@ -255,13 +232,19 @@ async fn upload_blob(app: &axum::Router, checksum: &str, contents: &str) {
                 .method("PUT")
                 .uri(path)
                 .body(Body::from(contents.to_string()))
-                .unwrap(),
+                .expect("request body is valid"),
         )
         .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::OK);
+        .expect("router accepts the sandbox upload");
+    assert_eq!(
+        response.status(),
+        StatusCode::OK,
+        "sandbox file upload should succeed"
+    );
 
-    let sandbox_id = created["sandbox_id"].as_str().unwrap();
+    let sandbox_id = created["sandbox_id"]
+        .as_str()
+        .expect("sandbox carries an id");
     let response = app
         .clone()
         .oneshot(support::signed_request(
@@ -272,8 +255,12 @@ async fn upload_blob(app: &axum::Router, checksum: &str, contents: &str) {
             "pivotal",
         ))
         .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::OK);
+        .expect("router accepts the signed request");
+    assert_eq!(
+        response.status(),
+        StatusCode::OK,
+        "sandbox should be marked complete"
+    );
 }
 
 async fn put_manifest(
@@ -288,7 +275,7 @@ async fn put_manifest(
         .oneshot(support::signed_request_with_api_version(
             "PUT",
             &format!("/organizations/acme/cookbooks/{name}/{version}"),
-            &serde_json::to_vec(manifest).unwrap(),
+            &serde_json::to_vec(manifest).expect("manifest serializes"),
             SignVersion::V1_3,
             "pivotal",
             api_version,
@@ -311,8 +298,12 @@ async fn get_manifest(app: &axum::Router, name: &str, version: &str, api_version
             api_version,
         ))
         .await
-        .unwrap();
-    assert_eq!(response.status(), StatusCode::OK);
+        .expect("router accepts the signed request");
+    assert_eq!(
+        response.status(),
+        StatusCode::OK,
+        "manifest should be returned"
+    );
     support::response_json(response).await
 }
 
@@ -502,7 +493,7 @@ async fn a_presign_failure_answers_500() {
     let app = support::app(
         AppState::new(
             Arc::clone(&state.store),
-            state.config.clone(),
+            Arc::clone(&state.config),
             Arc::new(FailingPresignStore(Arc::clone(&state.object_store))),
         )
         .unwrap(),

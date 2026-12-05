@@ -1,3 +1,6 @@
+//! Organization creation, listing and validation, including the validator
+//! client and its generated key.
+
 mod support;
 
 use axum::http::StatusCode;

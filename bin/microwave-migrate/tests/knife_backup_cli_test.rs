@@ -1,10 +1,14 @@
+//! End-to-end coverage of `microwave-migrate import-knife-backup`.
+
 use assert_cmd::Command;
+use microwave_store::Admin;
 use serde_json::json;
 use std::path::{Path, PathBuf};
 use std::process::Output;
 
 fn migrate() -> Command {
-    let mut command = Command::cargo_bin("microwave-migrate").unwrap();
+    let mut command = Command::cargo_bin("microwave-migrate")
+        .expect("microwave-migrate is built for the test suite");
     command
         .env_remove("MW_STORAGE__COMPRESSION")
         .env_remove("MW_CONFIG");
@@ -12,7 +16,10 @@ fn migrate() -> Command {
 }
 
 fn run(args: &[&str]) -> Output {
-    migrate().args(args).output().unwrap()
+    migrate()
+        .args(args)
+        .output()
+        .expect("microwave-migrate runs")
 }
 
 fn stderr(output: &Output) -> String {
@@ -24,19 +31,29 @@ fn stdout(output: &Output) -> String {
 }
 
 fn write_json(path: &Path, value: &serde_json::Value) {
-    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-    std::fs::write(path, serde_json::to_vec_pretty(value).unwrap()).unwrap();
+    std::fs::create_dir_all(path.parent().expect("fixture path has a parent"))
+        .expect("fixture directory");
+    std::fs::write(
+        path,
+        serde_json::to_vec_pretty(value).expect("fixture json serializes"),
+    )
+    .expect("fixture writes");
 }
 
 fn write_secret(path: &Path, contents: &[u8]) {
-    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-    std::fs::write(path, contents).unwrap();
+    std::fs::create_dir_all(path.parent().expect("secret path has a parent"))
+        .expect("secret directory");
+    std::fs::write(path, contents).expect("secret writes");
 }
 
 #[cfg(unix)]
 fn mode(path: &Path) -> u32 {
     use std::os::unix::fs::PermissionsExt;
-    std::fs::metadata(path).unwrap().permissions().mode() & 0o777
+    std::fs::metadata(path)
+        .expect("mode target exists")
+        .permissions()
+        .mode()
+        & 0o777
 }
 
 fn fixture(root: &Path) -> PathBuf {
@@ -269,7 +286,7 @@ fn merge_users_flag_reuses_a_bootstrapped_target_user() {
             "bcrypt",
             "existing-hash",
             "existing-salt",
-            false,
+            Admin::No,
         )
         .unwrap();
     drop(store);

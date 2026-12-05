@@ -27,6 +27,62 @@ const MAX_PRIVATE_TOTAL_BYTES: u64 = 64 * 1024 * 1024;
 const TLS_CERT_TARGET: &str = "tls-cert";
 const TLS_KEY_TARGET: &str = "tls-key";
 
+/// Whether a private payload source may itself be a symlink.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SymlinkPolicy {
+    /// Refuse a symlinked source: data-directory payloads must be regular
+    /// files so a link cannot redirect a backup or restore elsewhere.
+    Reject,
+    /// Follow a symlinked source: configured TLS paths routinely point at
+    /// managed links such as Let's Encrypt's `live/current`.
+    Follow,
+}
+
+impl SymlinkPolicy {
+    fn follows(self) -> bool {
+        matches!(self, Self::Follow)
+    }
+}
+
+/// Whether the operator pre-approved a destructive operation with `--yes`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Confirmation {
+    /// Prompt on the terminal and fail when stdin is not interactive.
+    Interactive,
+    /// Proceed without prompting because `--yes` was given.
+    AssumeYes,
+}
+
+impl Confirmation {
+    fn assumed(self) -> bool {
+        matches!(self, Self::AssumeYes)
+    }
+}
+
+/// Whether a restore applies the backup's `private/` key material.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PrivateKeys {
+    /// Leave the destination's key files untouched.
+    Skip,
+    /// Validate and apply `private/` from the backup.
+    Restore,
+}
+
+impl PrivateKeys {
+    fn restores(self) -> bool {
+        matches!(self, Self::Restore)
+    }
+}
+
+/// Whether the replacement private tree is already in place.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum NewTreeInstalled {
+    /// The new tree was installed, so the superseded tree is disposable.
+    Installed,
+    /// No new tree was installed, so only the previous tree exists.
+    Absent,
+}
+
 /// Explicit data-directory private-file allowlist. This is a fixed manifest,
 /// never a glob: unknown files are never read or archived.
 const DATA_DIR_PRIVATE_FILES: [&str; 13] = [
@@ -46,7 +102,7 @@ const DATA_DIR_PRIVATE_FILES: [&str; 13] = [
 ];
 
 /// Compatibility options accepted by `backup`.
-pub struct BackupOptions<'a> {
+pub(crate) struct BackupOptions<'a> {
     /// Upstream `--yes`. Microwave backups run online, so this is accepted
     /// without stopping the service.
     pub yes: bool,
@@ -60,7 +116,7 @@ pub struct BackupOptions<'a> {
 }
 
 /// Default destination for a backup taken without an explicit path.
-pub fn default_backup_path(format: BackupFormat) -> PathBuf {
+pub(crate) fn default_backup_path(format: BackupFormat) -> PathBuf {
     let timestamp = Utc::now().format("%Y%m%dT%H%M%SZ");
     let name = format!("microwave-backup-{timestamp}");
     match format {
@@ -79,19 +135,22 @@ pub fn default_backup_path(format: BackupFormat) -> PathBuf {
 ///
 /// With `include_private_keys`, an explicit `private/` subtree is added for the
 /// fixed server key/certificate allowlist. File contents are never printed.
-pub fn backup(
+#[expect(
+    clippy::print_stdout,
+    reason = "backup reports its result to the operator on stdout"
+)]
+pub(crate) fn backup(
     context: &Context,
     path: Option<&Path>,
     format: BackupFormat,
     options: &BackupOptions<'_>,
 ) -> Result<(), CtlError> {
     let owned_path;
-    let path = match path {
-        Some(path) => path,
-        None => {
-            owned_path = default_backup_path(format);
-            &owned_path
-        }
+    let path = if let Some(path) = path {
+        path
+    } else {
+        owned_path = default_backup_path(format);
+        &owned_path
     };
 
     let private_files = if options.include_private_keys {
@@ -109,7 +168,7 @@ pub fn backup(
 
     match format {
         BackupFormat::Directory => {
-            backup_directory(context, path, options, private_files.as_deref())?
+            backup_directory(context, path, options, private_files.as_deref())?;
         }
         BackupFormat::Tar => backup_tar(context, path, options, private_files.as_deref())?,
     }
@@ -127,7 +186,7 @@ pub fn backup(
             "no allowlisted private key/certificate payload files were present; an empty private manifest was written."
         ),
         Some(files) => {
-            let private = files.iter().filter(|file| file.private).count();
+            let private = files.iter().filter(|file| file.class.is_private()).count();
             println!(
                 "included {} private payload file(s) under {PRIVATE_DIR}/ ({private} private, {} public); the backup contains unencrypted key material.",
                 files.len(),
@@ -282,7 +341,8 @@ fn preflight_backup_destination(
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(error) => {
                 return Err(CtlError::message(format!(
-                    "failed to inspect backup configuration target {config:?}: {error}"
+                    "failed to inspect backup configuration target {}: {error}",
+                    config.display()
                 )))
             }
         }
@@ -302,8 +362,8 @@ fn preflight_backup_destination(
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(error) => {
                 return Err(CtlError::message(format!(
-                    "failed to inspect backup database target {:?}: {error}",
-                    database_backup
+                    "failed to inspect backup database target {}: {error}",
+                    database_backup.display()
                 )))
             }
         }
@@ -319,8 +379,8 @@ fn preflight_backup_destination(
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(error) => {
                 return Err(CtlError::message(format!(
-                    "failed to inspect backup bookshelf target {:?}: {error}",
-                    bookshelf
+                    "failed to inspect backup bookshelf target {}: {error}",
+                    bookshelf.display()
                 )))
             }
         }
@@ -345,7 +405,7 @@ fn preflight_backup_destination(
                     "backup destination contains a populated {PRIVATE_DIR}/ private key tree; a default backup would remove it. Choose a new destination, or explicitly remove {PRIVATE_DIR}/ yourself before creating a key-file-free backup."
                 )));
             }
-            if populated && private_files.is_some_and(|files| files.is_empty()) {
+            if populated && private_files.is_some_and(<[_]>::is_empty) {
                 return Err(CtlError::message(format!(
                     "refusing to replace a populated {PRIVATE_DIR}/ private key tree with an empty private manifest. Choose a new destination, or include at least one private key/certificate payload."
                 )));
@@ -354,8 +414,8 @@ fn preflight_backup_destination(
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(error) => {
             return Err(CtlError::message(format!(
-                "failed to inspect backup private target {:?}: {error}",
-                private_root
+                "failed to inspect backup private target {}: {error}",
+                private_root.display()
             )))
         }
     }
@@ -435,7 +495,13 @@ fn write_private_file(path: &Path, contents: &[u8]) -> Result<(), CtlError> {
 /// swapped into place; an ordinary failure restores the previous tree.
 // Failure injection is used by unit tests to exercise rollback branches that
 // cannot be triggered deterministically through the filesystem.
-#[allow(dead_code)]
+#[cfg_attr(
+    not(test),
+    expect(
+        dead_code,
+        reason = "these variants are only constructed by the failure-injection tests"
+    )
+)]
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum PrivateTreeSwapFailure {
     None,
@@ -468,7 +534,8 @@ fn replace_private_backup_tree_with(
                 .tempdir_in(path)
                 .map_err(|error| {
                     CtlError::message(format!(
-                        "failed to create private backup staging directory in {path:?}: {error}"
+                        "failed to create private backup staging directory in {}: {error}",
+                        path.display()
                     ))
                 })?;
             write_private_tree(staging.path(), files)?;
@@ -484,12 +551,13 @@ fn replace_private_backup_tree_with(
     if previous {
         std::fs::rename(&private_root, &old).map_err(|error| {
             CtlError::message(format!(
-                "failed to move previous private backup tree {private_root:?} aside: {error}"
+                "failed to move previous private backup tree {} aside: {error}",
+                private_root.display()
             ))
         })?;
     }
 
-    let mut new_installed = false;
+    let mut new_tree = NewTreeInstalled::Absent;
     if let Some(staging) = new_staging {
         let install_result = match failure {
             PrivateTreeSwapFailure::NewInstallRestoreOk
@@ -511,50 +579,50 @@ fn replace_private_backup_tree_with(
             };
             return match restored {
                 Ok(()) if previous => Err(CtlError::message(format!(
-                    "failed to install new private backup tree at {private_root:?}: {error}; the previous private tree was restored from {old:?}"
+                    "failed to install new private backup tree at {}: {error}; the previous private tree was restored from {}", private_root.display(), old.display()
                 ))),
                 Ok(()) => Err(CtlError::message(format!(
-                    "failed to install new private backup tree at {private_root:?}: {error}; the destination has no {PRIVATE_DIR}/ tree"
+                    "failed to install new private backup tree at {}: {error}; the destination has no {PRIVATE_DIR}/ tree", private_root.display()
                 ))),
                 Err(restore_error) => Err(CtlError::message(format!(
-                    "failed to install new private backup tree at {private_root:?}: {error}; restoring the previous private tree from {old:?} also failed: {restore_error}. The destination has no {PRIVATE_DIR}/ tree and the previous keys are preserved at {old:?}; recover them from that path. Do not delete it."
+                    "failed to install new private backup tree at {}: {error}; restoring the previous private tree from {} also failed: {restore_error}. The destination has no {PRIVATE_DIR}/ tree and the previous keys are preserved at {}; recover them from that path. Do not delete it.", private_root.display(), old.display(), old.display()
                 ))),
             };
         }
-        new_installed = true;
+        new_tree = NewTreeInstalled::Installed;
     }
 
     if previous {
         if failure == PrivateTreeSwapFailure::CleanupOld {
-            return Err(private_cleanup_error(new_installed, &old));
+            return Err(private_cleanup_error(new_tree, &old));
         }
         if let Err(error) = remove_path(&old) {
-            return Err(private_cleanup_error_with(new_installed, &old, &error));
+            return Err(private_cleanup_error_with(new_tree, &old, &error));
         }
     }
     Ok(())
 }
 
-fn private_cleanup_error(new_installed: bool, old: &Path) -> CtlError {
+fn private_cleanup_error(new_tree: NewTreeInstalled, old: &Path) -> CtlError {
     private_cleanup_error_with(
-        new_installed,
+        new_tree,
         old,
         &std::io::Error::other("test-only private tree cleanup failure"),
     )
 }
 
 fn private_cleanup_error_with(
-    new_installed: bool,
+    new_tree: NewTreeInstalled,
     old: &Path,
     error: &dyn std::fmt::Display,
 ) -> CtlError {
-    if new_installed {
+    if new_tree == NewTreeInstalled::Installed {
         CtlError::message(format!(
-            "the new private backup tree is installed, but removing the superseded previous tree {old:?} failed: {error}; after verifying the new private tree you may remove that path manually"
+            "the new private backup tree is installed, but removing the superseded previous tree {} failed: {error}; after verifying the new private tree you may remove that path manually", old.display()
         ))
     } else {
         CtlError::message(format!(
-            "the destination has no {PRIVATE_DIR}/ tree, but removing the previous private tree {old:?} failed: {error}; the previous keys are preserved at {old:?}. Do not delete that path until you have recovered or verified those keys."
+            "the destination has no {PRIVATE_DIR}/ tree, but removing the previous private tree {} failed: {error}; the previous keys are preserved at {}. Do not delete that path until you have recovered or verified those keys.", old.display(), old.display()
         ))
     }
 }
@@ -563,14 +631,16 @@ fn private_tree_payload_count(private_root: &Path) -> Result<usize, CtlError> {
     let files_root = private_root.join("files");
     let entries = std::fs::read_dir(&files_root).map_err(|error| {
         CtlError::message(format!(
-            "failed to inspect private backup files {files_root:?}: {error}"
+            "failed to inspect private backup files {}: {error}",
+            files_root.display()
         ))
     })?;
     let mut count = 0;
     for entry in entries {
         entry.map_err(|error| {
             CtlError::message(format!(
-                "failed to inspect private backup files {files_root:?}: {error}"
+                "failed to inspect private backup files {}: {error}",
+                files_root.display()
             ))
         })?;
         count += 1;
@@ -589,12 +659,14 @@ fn is_recognized_private_backup_tree(private_root: &Path) -> Result<bool, CtlErr
     // files/, with only referenced regular payload files directly under files/.
     for entry in std::fs::read_dir(private_root).map_err(|error| {
         CtlError::message(format!(
-            "failed to inspect private backup tree {private_root:?}: {error}"
+            "failed to inspect private backup tree {}: {error}",
+            private_root.display()
         ))
     })? {
         let entry = entry.map_err(|error| {
             CtlError::message(format!(
-                "failed to inspect private backup tree {private_root:?}: {error}"
+                "failed to inspect private backup tree {}: {error}",
+                private_root.display()
             ))
         })?;
         let name = entry.file_name();
@@ -603,9 +675,8 @@ fn is_recognized_private_backup_tree(private_root: &Path) -> Result<bool, CtlErr
         }
     }
 
-    let bytes = match read_private_bytes(&manifest_path, false) {
-        Ok(bytes) => bytes,
-        Err(_) => return Ok(false),
+    let Ok(bytes) = read_private_bytes(&manifest_path, SymlinkPolicy::Reject) else {
+        return Ok(false);
     };
     let Ok(manifest) = serde_json::from_slice::<Value>(&bytes) else {
         return Ok(false);
@@ -633,12 +704,14 @@ fn is_recognized_private_backup_tree(private_root: &Path) -> Result<bool, CtlErr
     let mut seen = HashSet::new();
     for entry in std::fs::read_dir(&files_root).map_err(|error| {
         CtlError::message(format!(
-            "failed to inspect private backup files {files_root:?}: {error}"
+            "failed to inspect private backup files {}: {error}",
+            files_root.display()
         ))
     })? {
         let entry = entry.map_err(|error| {
             CtlError::message(format!(
-                "failed to inspect private backup files {files_root:?}: {error}"
+                "failed to inspect private backup files {}: {error}",
+                files_root.display()
             ))
         })?;
         let Some(name) = entry.file_name().to_str().map(str::to_string) else {
@@ -646,8 +719,8 @@ fn is_recognized_private_backup_tree(private_root: &Path) -> Result<bool, CtlErr
         };
         let metadata = std::fs::symlink_metadata(entry.path()).map_err(|error| {
             CtlError::message(format!(
-                "failed to inspect private backup payload {:?}: {error}",
-                entry.path()
+                "failed to inspect private backup payload {}: {error}",
+                entry.path().display()
             ))
         })?;
         if !metadata.is_file() || metadata.file_type().is_symlink() {
@@ -758,9 +831,50 @@ impl PrivateKind {
 
     /// Configured TLS paths are operator-controlled and commonly traverse
     /// managed symlinks (for example Let's Encrypt's `live/current`).
-    fn allows_parent_symlinks(self) -> bool {
-        !matches!(self, Self::DataDir)
+    fn parent_symlinks(self) -> SymlinkPolicy {
+        if matches!(self, Self::DataDir) {
+            SymlinkPolicy::Reject
+        } else {
+            SymlinkPolicy::Follow
+        }
     }
+}
+
+/// Whether a backed-up private payload is secret key material or a public
+/// certificate.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PayloadClass {
+    /// Secret key material, written with mode 0600.
+    Private,
+    /// Public certificate material, written with mode 0644.
+    Public,
+}
+
+impl PayloadClass {
+    fn mode(self) -> u32 {
+        match self {
+            Self::Private => PRIVATE_MODE,
+            Self::Public => PUBLIC_MODE,
+        }
+    }
+
+    fn is_private(self) -> bool {
+        matches!(self, Self::Private)
+    }
+}
+
+/// The fixed identity of one private payload to archive.
+struct PrivateFileSpec<'a> {
+    kind: PrivateKind,
+    /// Logical destination: a data-relative file name, `tls-cert`, or
+    /// `tls-key`.
+    target: &'a str,
+    /// Fixed name inside `private/files/`.
+    archive_name: &'a str,
+    /// Whether the payload is key material or a public certificate.
+    class: PayloadClass,
+    /// Whether a symlinked source is accepted.
+    symlinks: SymlinkPolicy,
 }
 
 /// One validated private file ready to be written into a backup.
@@ -771,8 +885,7 @@ struct PrivateBackupFile {
     target: String,
     /// Fixed name inside `private/files/`.
     archive_name: String,
-    mode: u32,
-    private: bool,
+    class: PayloadClass,
     data: Vec<u8>,
 }
 
@@ -784,6 +897,14 @@ impl PrivateBackupFile {
 
 fn data_dir_file_is_private(name: &str) -> bool {
     !matches!(name, "webui_pub.pem" | "oc_id_pub.pem" | "ocid_pub.pem")
+}
+
+fn data_dir_payload_class(name: &str) -> PayloadClass {
+    if data_dir_file_is_private(name) {
+        PayloadClass::Private
+    } else {
+        PayloadClass::Public
+    }
 }
 
 fn collect_private_backup_files(context: &Context) -> Result<Vec<PrivateBackupFile>, CtlError> {
@@ -801,17 +922,18 @@ fn collect_private_backup_files(context: &Context) -> Result<Vec<PrivateBackupFi
                 )));
             }
             Ok(metadata) if metadata.is_file() => {
-                let private = data_dir_file_is_private(name);
                 add_private_backup_file(
                     &mut files,
                     &mut seen,
                     &mut total,
-                    PrivateKind::DataDir,
-                    name,
-                    name,
-                    private,
+                    &PrivateFileSpec {
+                        kind: PrivateKind::DataDir,
+                        target: name,
+                        archive_name: name,
+                        class: data_dir_payload_class(name),
+                        symlinks: SymlinkPolicy::Reject,
+                    },
                     &source,
-                    false,
                 )?;
             }
             Ok(_) => {
@@ -820,24 +942,24 @@ fn collect_private_backup_files(context: &Context) -> Result<Vec<PrivateBackupFi
                     source.display()
                 )));
             }
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
             Err(error) => return Err(error.into()),
         }
     }
 
-    for (kind, target, archive_name, private, configured) in [
+    for (kind, target, archive_name, class, configured) in [
         (
             PrivateKind::TlsCertificate,
             TLS_CERT_TARGET,
             "tls-cert.pem",
-            false,
+            PayloadClass::Public,
             context.config.server.tls.cert_path.as_deref(),
         ),
         (
             PrivateKind::TlsPrivateKey,
             TLS_KEY_TARGET,
             "tls-key.pem",
-            true,
+            PayloadClass::Private,
             context.config.server.tls.key_path.as_deref(),
         ),
     ] {
@@ -866,31 +988,28 @@ fn collect_private_backup_files(context: &Context) -> Result<Vec<PrivateBackupFi
             &mut files,
             &mut seen,
             &mut total,
-            kind,
-            target,
-            archive_name,
-            private,
+            &PrivateFileSpec {
+                kind,
+                target,
+                archive_name,
+                class,
+                symlinks: SymlinkPolicy::Follow,
+            },
             &source,
-            true,
         )?;
     }
 
     Ok(files)
 }
 
-#[allow(clippy::too_many_arguments)]
 fn add_private_backup_file(
     files: &mut Vec<PrivateBackupFile>,
     seen: &mut HashSet<PathBuf>,
     total: &mut u64,
-    kind: PrivateKind,
-    target: &str,
-    archive_name: &str,
-    private: bool,
+    spec: &PrivateFileSpec<'_>,
     source: &Path,
-    follow_symlinks: bool,
 ) -> Result<(), CtlError> {
-    if !follow_symlinks {
+    if !spec.symlinks.follows() {
         let metadata = std::fs::symlink_metadata(source)?;
         if metadata.file_type().is_symlink() {
             return Err(CtlError::message(format!(
@@ -922,15 +1041,14 @@ fn add_private_backup_file(
             "private files exceed the {MAX_PRIVATE_TOTAL_BYTES}-byte total limit"
         )));
     }
-    let data = read_private_bytes(source, follow_symlinks)?;
+    let data = read_private_bytes(source, spec.symlinks)?;
     *total = total.saturating_add(u64::try_from(data.len()).unwrap_or(u64::MAX));
 
     files.push(PrivateBackupFile {
-        kind,
-        target: target.to_string(),
-        archive_name: archive_name.to_string(),
-        mode: if private { PRIVATE_MODE } else { PUBLIC_MODE },
-        private,
+        kind: spec.kind,
+        target: spec.target.to_string(),
+        archive_name: spec.archive_name.to_string(),
+        class: spec.class,
         data,
     });
     Ok(())
@@ -940,14 +1058,19 @@ fn write_private_tree(root: &Path, files: &[PrivateBackupFile]) -> Result<(), Ct
     let files_root = root.join("files");
     std::fs::create_dir_all(&files_root).map_err(|error| {
         CtlError::message(format!(
-            "failed to create private backup directory {files_root:?}: {error}"
+            "failed to create private backup directory {}: {error}",
+            files_root.display()
         ))
     })?;
     set_mode(root, PRIVATE_DIRECTORY_MODE)?;
     set_mode(&files_root, PRIVATE_DIRECTORY_MODE)?;
 
     for file in files {
-        write_new_file_mode(&files_root.join(&file.archive_name), &file.data, file.mode)?;
+        write_new_file_mode(
+            &files_root.join(&file.archive_name),
+            &file.data,
+            file.class.mode(),
+        )?;
     }
 
     let entries = files
@@ -957,7 +1080,7 @@ fn write_private_tree(root: &Path, files: &[PrivateBackupFile]) -> Result<(), Ct
                 "kind": file.kind.manifest_name(),
                 "path": file.archive_path(),
                 "target": file.target,
-                "mode": file.mode,
+                "mode": file.class.mode(),
             })
         })
         .collect::<Vec<_>>();
@@ -982,17 +1105,27 @@ fn write_new_file_mode(path: &Path, data: &[u8], mode: u32) -> Result<(), CtlErr
         options.mode(mode);
     }
     let mut file = options.open(path).map_err(|error| {
-        CtlError::message(format!("failed to create private file {path:?}: {error}"))
+        CtlError::message(format!(
+            "failed to create private file {}: {error}",
+            path.display()
+        ))
     })?;
     file.write_all(data).map_err(|error| {
-        CtlError::message(format!("failed to write private file {path:?}: {error}"))
+        CtlError::message(format!(
+            "failed to write private file {}: {error}",
+            path.display()
+        ))
     })?;
     file.sync_all().map_err(|error| {
-        CtlError::message(format!("failed to sync private file {path:?}: {error}"))
+        CtlError::message(format!(
+            "failed to sync private file {}: {error}",
+            path.display()
+        ))
     })?;
     set_mode(path, mode).map_err(|error| {
         CtlError::message(format!(
-            "failed to set mode on private file {path:?}: {error}"
+            "failed to set mode on private file {}: {error}",
+            path.display()
         ))
     })?;
     Ok(())
@@ -1018,7 +1151,15 @@ fn set_mode(path: &Path, mode: u32) -> Result<(), CtlError> {
 /// from the path when it is not specified explicitly; explicit
 /// [`BackupFormat::Tar`] requires a file and [`BackupFormat::Directory`]
 /// requires a directory.
-pub fn restore(
+#[expect(
+    clippy::fn_params_excessive_bools,
+    reason = "the signature mirrors the CLI flags one-for-one; the dispatch in lib.rs passes clap fields directly"
+)]
+#[expect(
+    clippy::print_stdout,
+    reason = "restore reports its result to the operator on stdout"
+)]
+pub(crate) fn restore(
     context: &Context,
     path: &Path,
     yes: bool,
@@ -1027,7 +1168,17 @@ pub fn restore(
     restore_private_keys: bool,
     private_only: bool,
 ) -> Result<(), CtlError> {
-    if private_only && !restore_private_keys {
+    let confirmation = if yes {
+        Confirmation::AssumeYes
+    } else {
+        Confirmation::Interactive
+    };
+    let private_keys = if restore_private_keys {
+        PrivateKeys::Restore
+    } else {
+        PrivateKeys::Skip
+    };
+    if private_only && !private_keys.restores() {
         return Err(CtlError::message(
             "--private-only requires --restore-private-keys",
         ));
@@ -1058,9 +1209,9 @@ pub fn restore(
                 )));
             }
             if private_only {
-                restore_private_only(context, path, yes)?;
+                restore_private_only(context, path, confirmation)?;
             } else {
-                restore_directory(context, path, yes, pg_options, restore_private_keys)?;
+                restore_directory(context, path, confirmation, pg_options, private_keys)?;
             }
         }
         BackupFormat::Tar => {
@@ -1075,14 +1226,14 @@ pub fn restore(
                 .tempdir()?;
             extract_tar(path, staging.path())?;
             if private_only {
-                restore_private_only(context, staging.path(), yes)?;
+                restore_private_only(context, staging.path(), confirmation)?;
             } else {
                 restore_directory(
                     context,
                     staging.path(),
-                    yes,
+                    confirmation,
                     pg_options,
-                    restore_private_keys,
+                    private_keys,
                 )?;
             }
         }
@@ -1099,7 +1250,19 @@ pub fn restore(
 /// Restore only the `private/` subtree. The database and bookshelf are not
 /// touched, so an operator can retry a failed private apply without replaying
 /// metadata. The manifest and destinations are validated and staged first.
-fn restore_private_only(context: &Context, path: &Path, yes: bool) -> Result<(), CtlError> {
+#[expect(
+    clippy::print_stdout,
+    reason = "the command reports the restore result on stdout"
+)]
+#[expect(
+    clippy::print_stderr,
+    reason = "the destructive-operation warning belongs on stderr"
+)]
+fn restore_private_only(
+    context: &Context,
+    path: &Path,
+    confirmation: Confirmation,
+) -> Result<(), CtlError> {
     let staged = stage_private_restore(context, path)?;
     let total = staged.entries.len();
     if total == 0 {
@@ -1109,7 +1272,7 @@ fn restore_private_only(context: &Context, path: &Path, yes: bool) -> Result<(),
     eprintln!(
         "warning: restoring private keys/certificates can invalidate existing clients and break a running server; {total} file(s) will be applied. The database and bookshelf will NOT be restored."
     );
-    confirm_destructive("private key restore", yes)?;
+    confirm_destructive("private key restore", confirmation.assumed())?;
 
     match apply_private_restore(staged) {
         Ok(count) => {
@@ -1124,18 +1287,26 @@ fn restore_private_only(context: &Context, path: &Path, yes: bool) -> Result<(),
     }
 }
 
+#[expect(
+    clippy::print_stdout,
+    reason = "the command reports the private restore result on stdout"
+)]
+#[expect(
+    clippy::print_stderr,
+    reason = "skipped-key and destructive-operation warnings belong on stderr"
+)]
 fn restore_directory(
     context: &Context,
     path: &Path,
-    yes: bool,
+    confirmation: Confirmation,
     pg_options: Option<&str>,
-    restore_private_keys: bool,
+    private_keys: PrivateKeys,
 ) -> Result<(), CtlError> {
     // Validate the private manifest and stage its payload before the database
     // or live bookshelf is touched. A malformed manifest therefore fails while
     // the live installation is still intact, even when tar extraction already
     // succeeded.
-    let staged_private = if restore_private_keys {
+    let staged_private = if private_keys.restores() {
         Some(stage_private_restore(context, path)?)
     } else {
         if private_material_present(path) {
@@ -1161,8 +1332,8 @@ fn restore_directory(
     }
 
     match context.config.database.driver {
-        DatabaseDriver::Sqlite => restore_sqlite(context, path, yes)?,
-        DatabaseDriver::Postgres => restore_postgres(context, path, yes, pg_options)?,
+        DatabaseDriver::Sqlite => restore_sqlite(context, path, confirmation)?,
+        DatabaseDriver::Postgres => restore_postgres(context, path, confirmation, pg_options)?,
     }
 
     swap_bookshelf(context, staged_bookshelf)?;
@@ -1299,22 +1470,47 @@ fn stage_private_restore(
     context: &Context,
     backup: &Path,
 ) -> Result<StagedPrivateRestore, CtlError> {
+    validate_private_backup_root(backup)?;
+    let manifest = read_private_manifest(backup)?;
+    let raw_entries = manifest
+        .get("entries")
+        .and_then(Value::as_array)
+        .ok_or_else(|| CtlError::message(format!("{PRIVATE_MANIFEST} has no entries array")))?;
+
+    // Reject a symlinked private/files directory before any referenced payload
+    // is opened.
+    preflight_private_files_root(backup)?;
+
+    // Resolve the configured data directory before constructing destinations.
+    // A data_dir that is itself a symlink is valid and is resolved to its
+    // canonical directory, matching server startup.
+    let data_dir = canonical_data_dir(context)?;
+
+    let entries = parse_private_restore_entries(context, backup, &data_dir, raw_entries)?;
+    stage_private_destinations(entries)
+}
+
+/// Check that the backup's `private/` tree has exactly the expected entries and
+/// that the manifest is a regular file, before anything is read from it.
+fn validate_private_backup_root(backup: &Path) -> Result<(), CtlError> {
     let private_root = backup.join(PRIVATE_DIR);
     match std::fs::symlink_metadata(&private_root) {
         Ok(metadata) if metadata.file_type().is_symlink() => {
             return Err(CtlError::message(format!(
-                "backup private directory {private_root:?} is a symlink; refusing to restore it"
+                "backup private directory {} is a symlink; refusing to restore it",
+                private_root.display()
             )));
         }
         Ok(metadata) if metadata.is_dir() => {}
         Ok(_) => {
             return Err(CtlError::message(format!(
-                "backup private path {private_root:?} is not a directory"
+                "backup private path {} is not a directory",
+                private_root.display()
             )));
         }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             return Err(CtlError::message(format!(
-                "backup {backup:?} does not contain {PRIVATE_MANIFEST}; it was probably created without --include-private-keys"
+                "backup {} does not contain {PRIVATE_MANIFEST}; it was probably created without --include-private-keys", backup.display()
             )));
         }
         Err(error) => return Err(error.into()),
@@ -1322,13 +1518,15 @@ fn stage_private_restore(
 
     let private_entries = std::fs::read_dir(&private_root).map_err(|error| {
         CtlError::message(format!(
-            "failed to inspect backup private directory {private_root:?}: {error}"
+            "failed to inspect backup private directory {}: {error}",
+            private_root.display()
         ))
     })?;
     for entry in private_entries {
         let entry = entry.map_err(|error| {
             CtlError::message(format!(
-                "failed to inspect backup private directory {private_root:?}: {error}"
+                "failed to inspect backup private directory {}: {error}",
+                private_root.display()
             ))
         })?;
         let name = entry.file_name();
@@ -1357,11 +1555,17 @@ fn stage_private_restore(
         }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             return Err(CtlError::message(format!(
-                "backup {backup:?} does not contain {PRIVATE_MANIFEST}; it was probably created without --include-private-keys"
+                "backup {} does not contain {PRIVATE_MANIFEST}; it was probably created without --include-private-keys", backup.display()
             )));
         }
         Err(error) => return Err(error.into()),
     }
+    Ok(())
+}
+
+/// Read the backup's private manifest and reject an unknown format or version.
+fn read_private_manifest(backup: &Path) -> Result<Value, CtlError> {
+    let manifest_path = backup.join(PRIVATE_MANIFEST);
     let bytes = read_regular_private_file(&manifest_path)?;
     let manifest: Value = serde_json::from_slice(&bytes)
         .map_err(|error| CtlError::message(format!("invalid {PRIVATE_MANIFEST}: {error}")))?;
@@ -1383,20 +1587,17 @@ fn stage_private_restore(
             "unsupported private manifest version {version}; this build supports {PRIVATE_MANIFEST_VERSION}"
         )));
     }
-    let raw_entries = manifest
-        .get("entries")
-        .and_then(Value::as_array)
-        .ok_or_else(|| CtlError::message(format!("{PRIVATE_MANIFEST} has no entries array")))?;
+    Ok(manifest)
+}
 
-    // Reject a symlinked private/files directory before any referenced payload
-    // is opened.
-    preflight_private_files_root(backup)?;
-
-    // Resolve the configured data directory before constructing destinations.
-    // A data_dir that is itself a symlink is valid and is resolved to its
-    // canonical directory, matching server startup.
-    let data_dir = canonical_data_dir(context)?;
-
+/// Parse and validate every manifest entry into a staged private destination
+/// with its payload. Destinations are resolved here exactly once.
+fn parse_private_restore_entries(
+    context: &Context,
+    backup: &Path,
+    data_dir: &Path,
+    raw_entries: &[Value],
+) -> Result<Vec<(PrivateRestoreEntry, Vec<u8>, PrivateKind)>, CtlError> {
     let mut entries = Vec::with_capacity(raw_entries.len());
     let mut seen_paths = HashSet::new();
     let mut seen_targets = HashSet::new();
@@ -1435,42 +1636,8 @@ fn stage_private_restore(
                 ))
             })?;
 
-        let (destination, expected_mode) = match kind {
-            PrivateKind::DataDir => {
-                let fixed = DATA_DIR_PRIVATE_FILES
-                    .iter()
-                    .copied()
-                    .find(|name| *name == target)
-                    .ok_or_else(|| {
-                        CtlError::message(format!(
-                            "private manifest target {target:?} is not an allowlisted data-directory file"
-                        ))
-                    })?;
-                let private = data_dir_file_is_private(fixed);
-                (
-                    data_dir.join(fixed),
-                    if private { PRIVATE_MODE } else { PUBLIC_MODE },
-                )
-            }
-            PrivateKind::TlsCertificate => {
-                if target != TLS_CERT_TARGET {
-                    return Err(CtlError::message(format!(
-                        "private manifest tls-cert target must be {TLS_CERT_TARGET:?}, got {target:?}"
-                    )));
-                }
-                let configured = resolve_tls_target(context, kind)?;
-                (configured, PUBLIC_MODE)
-            }
-            PrivateKind::TlsPrivateKey => {
-                if target != TLS_KEY_TARGET {
-                    return Err(CtlError::message(format!(
-                        "private manifest tls-key target must be {TLS_KEY_TARGET:?}, got {target:?}"
-                    )));
-                }
-                let configured = resolve_tls_target(context, kind)?;
-                (configured, PRIVATE_MODE)
-            }
-        };
+        let (destination, expected_mode) =
+            resolve_private_destination(context, data_dir, kind, &target)?;
         if mode != u64::from(expected_mode) {
             return Err(CtlError::message(format!(
                 "private manifest entry {archive_path:?} has mode {mode:o}; expected {expected_mode:o}"
@@ -1478,20 +1645,20 @@ fn stage_private_restore(
         }
         if !seen_targets.insert(destination.clone()) {
             return Err(CtlError::message(format!(
-                "private manifest maps more than one file to {destination:?}"
+                "private manifest maps more than one file to {}",
+                destination.display()
             )));
         }
 
         let source = backup.join(&archive_path);
         let data = read_regular_private_file(&source)?;
-        if total.saturating_add(u64::try_from(data.len()).unwrap_or(u64::MAX))
-            > MAX_PRIVATE_TOTAL_BYTES
-        {
+        let size = u64::try_from(data.len()).unwrap_or(u64::MAX);
+        if total.saturating_add(size) > MAX_PRIVATE_TOTAL_BYTES {
             return Err(CtlError::message(format!(
                 "private files exceed the {MAX_PRIVATE_TOTAL_BYTES}-byte total limit"
             )));
         }
-        total = total.saturating_add(u64::try_from(data.len()).unwrap_or(u64::MAX));
+        total = total.saturating_add(size);
 
         entries.push((
             PrivateRestoreEntry {
@@ -1510,7 +1677,48 @@ fn stage_private_restore(
 
     validate_private_files_directory(backup, &seen_paths)?;
 
-    stage_private_destinations(entries)
+    Ok(entries)
+}
+
+/// Resolve one manifest entry to its destination and the mode that entry must
+/// carry. Data-directory targets are allowlisted file names; TLS targets are
+/// the configured certificate/key paths.
+fn resolve_private_destination(
+    context: &Context,
+    data_dir: &Path,
+    kind: PrivateKind,
+    target: &str,
+) -> Result<(PathBuf, u32), CtlError> {
+    match kind {
+        PrivateKind::DataDir => {
+            let fixed = DATA_DIR_PRIVATE_FILES
+                .iter()
+                .copied()
+                .find(|name| *name == target)
+                .ok_or_else(|| {
+                    CtlError::message(format!(
+                        "private manifest target {target:?} is not an allowlisted data-directory file"
+                    ))
+                })?;
+            Ok((data_dir.join(fixed), data_dir_payload_class(fixed).mode()))
+        }
+        PrivateKind::TlsCertificate => {
+            if target != TLS_CERT_TARGET {
+                return Err(CtlError::message(format!(
+                    "private manifest tls-cert target must be {TLS_CERT_TARGET:?}, got {target:?}"
+                )));
+            }
+            Ok((resolve_tls_target(context, kind)?, PUBLIC_MODE))
+        }
+        PrivateKind::TlsPrivateKey => {
+            if target != TLS_KEY_TARGET {
+                return Err(CtlError::message(format!(
+                    "private manifest tls-key target must be {TLS_KEY_TARGET:?}, got {target:?}"
+                )));
+            }
+            Ok((resolve_tls_target(context, kind)?, PRIVATE_MODE))
+        }
+    }
 }
 
 /// Preflight and stage every private destination before the database or
@@ -1533,16 +1741,16 @@ fn stage_private_destinations(
             .filter(|parent| !parent.as_os_str().is_empty());
         let Some(parent) = parent else {
             return Err(CtlError::message(format!(
-                "private target {:?} has no parent directory",
-                entry.target
+                "private target {} has no parent directory",
+                entry.target.display()
             )));
         };
-        ensure_private_directory(parent, kind.allows_parent_symlinks())?;
+        ensure_private_directory(parent, kind.parent_symlinks())?;
 
         if !seen_targets.insert(entry.target.clone()) {
             return Err(CtlError::message(format!(
-                "private manifest maps more than one file to {:?}",
-                entry.target
+                "private manifest maps more than one file to {}",
+                entry.target.display()
             )));
         }
 
@@ -1563,8 +1771,8 @@ fn stage_one_private_destination(
         .filter(|parent| !parent.as_os_str().is_empty())
         .ok_or_else(|| {
             CtlError::message(format!(
-                "private target {:?} has no parent directory",
-                entry.target
+                "private target {} has no parent directory",
+                entry.target.display()
             ))
         })?;
     let staging = tempfile::Builder::new()
@@ -1572,7 +1780,8 @@ fn stage_one_private_destination(
         .tempdir_in(parent)
         .map_err(|error| {
             CtlError::message(format!(
-                "failed to create private staging directory in {parent:?}: {error}"
+                "failed to create private staging directory in {}: {error}",
+                parent.display()
             ))
         })?;
     set_mode(staging.path(), PRIVATE_DIRECTORY_MODE)?;
@@ -1582,7 +1791,7 @@ fn stage_one_private_destination(
 
     match std::fs::symlink_metadata(&entry.target) {
         Ok(metadata) if metadata.is_file() => {
-            let old_data = read_private_bytes(&entry.target, false)?;
+            let old_data = read_private_bytes(&entry.target, SymlinkPolicy::Reject)?;
             let backup = staging.path().join("old");
             write_new_file_mode(&backup, &old_data, PRIVATE_MODE)?;
             entry.old_mode = Some(file_mode(&metadata));
@@ -1590,27 +1799,27 @@ fn stage_one_private_destination(
         }
         Ok(metadata) if metadata.file_type().is_symlink() => {
             return Err(CtlError::message(format!(
-                "private target {:?} became a symlink after destination resolution; refusing to follow or replace it",
-                entry.target
+                "private target {} became a symlink after destination resolution; refusing to follow or replace it",
+                entry.target.display()
             )));
         }
         Ok(metadata) if metadata.is_dir() => {
             return Err(CtlError::message(format!(
-                "private target {:?} is a directory; refusing to replace it",
-                entry.target
+                "private target {} is a directory; refusing to replace it",
+                entry.target.display()
             )));
         }
         Ok(_) => {
             return Err(CtlError::message(format!(
-                "private target {:?} is not a regular file",
-                entry.target
+                "private target {} is not a regular file",
+                entry.target.display()
             )));
         }
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
         Err(error) => {
             return Err(CtlError::message(format!(
-                "failed to inspect private target {:?}: {error}",
-                entry.target
+                "failed to inspect private target {}: {error}",
+                entry.target.display()
             )));
         }
     }
@@ -1637,20 +1846,20 @@ fn canonical_data_dir(context: &Context) -> Result<PathBuf, CtlError> {
     context.prepare_data_dir()?;
     let canonical = std::fs::canonicalize(&context.data_dir).map_err(|error| {
         CtlError::message(format!(
-            "failed to resolve data directory {:?}: {error}",
-            context.data_dir
+            "failed to resolve data directory {}: {error}",
+            context.data_dir.display()
         ))
     })?;
     let metadata = std::fs::metadata(&canonical).map_err(|error| {
         CtlError::message(format!(
-            "failed to inspect data directory {:?}: {error}",
-            canonical
+            "failed to inspect data directory {}: {error}",
+            canonical.display()
         ))
     })?;
     if !metadata.is_dir() {
         return Err(CtlError::message(format!(
-            "data directory {:?} is not a directory",
-            canonical
+            "data directory {} is not a directory",
+            canonical.display()
         )));
     }
     Ok(canonical)
@@ -1665,44 +1874,44 @@ fn resolve_tls_target(context: &Context, kind: PrivateKind) -> Result<PathBuf, C
         Ok(metadata) if metadata.file_type().is_symlink() => {
             let resolved = std::fs::canonicalize(&configured).map_err(|error| {
                 CtlError::message(format!(
-                    "configured TLS target symlink {:?} does not resolve: {error}",
-                    configured
+                    "configured TLS target symlink {} does not resolve: {error}",
+                    configured.display()
                 ))
             })?;
             let metadata = std::fs::metadata(&resolved).map_err(|error| {
                 CtlError::message(format!(
-                    "failed to inspect configured TLS target {:?}: {error}",
-                    resolved
+                    "failed to inspect configured TLS target {}: {error}",
+                    resolved.display()
                 ))
             })?;
             if !metadata.is_file() {
                 return Err(CtlError::message(format!(
-                    "configured TLS target {:?} resolves to a non-file",
-                    configured
+                    "configured TLS target {} resolves to a non-file",
+                    configured.display()
                 )));
             }
             Ok(resolved)
         }
         Ok(metadata) if metadata.is_file() => std::fs::canonicalize(&configured).map_err(|error| {
             CtlError::message(format!(
-                "failed to resolve configured TLS target {:?}: {error}",
-                configured
+                "failed to resolve configured TLS target {}: {error}",
+                configured.display()
             ))
         }),
         Ok(metadata) if metadata.is_dir() => Err(CtlError::message(format!(
-            "configured TLS target {:?} is a directory",
-            configured
+            "configured TLS target {} is a directory",
+            configured.display()
         ))),
         Ok(_) => Err(CtlError::message(format!(
-            "configured TLS target {:?} is not a regular file",
-            configured
+            "configured TLS target {} is not a regular file",
+            configured.display()
         ))),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             pin_missing_target(&configured)
         }
         Err(error) => Err(CtlError::message(format!(
-            "failed to inspect configured TLS target {:?}: {error}",
-            configured
+            "failed to inspect configured TLS target {}: {error}",
+            configured.display()
         ))),
     }
 }
@@ -1719,21 +1928,21 @@ fn pin_missing_target(path: &Path) -> Result<PathBuf, CtlError> {
                 if !missing.is_empty() {
                     let metadata = std::fs::metadata(current).map_err(|error| {
                         CtlError::message(format!(
-                            "failed to inspect configured TLS target ancestor {:?}: {error}",
-                            current
+                            "failed to inspect configured TLS target ancestor {}: {error}",
+                            current.display()
                         ))
                     })?;
                     if !metadata.is_dir() {
                         return Err(CtlError::message(format!(
-                            "configured TLS target ancestor {:?} is not a directory",
-                            current
+                            "configured TLS target ancestor {} is not a directory",
+                            current.display()
                         )));
                     }
                 }
                 let mut pinned = std::fs::canonicalize(current).map_err(|error| {
                     CtlError::message(format!(
-                        "failed to resolve configured TLS target ancestor {:?}: {error}",
-                        current
+                        "failed to resolve configured TLS target ancestor {}: {error}",
+                        current.display()
                     ))
                 })?;
                 for component in missing.iter().rev() {
@@ -1744,15 +1953,15 @@ fn pin_missing_target(path: &Path) -> Result<PathBuf, CtlError> {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
                 let name = current.file_name().ok_or_else(|| {
                     CtlError::message(format!(
-                        "configured TLS target {:?} has no resolvable parent",
-                        path
+                        "configured TLS target {} has no resolvable parent",
+                        path.display()
                     ))
                 })?;
                 missing.push(name.to_os_string());
                 let Some(parent) = current.parent() else {
                     return Err(CtlError::message(format!(
-                        "configured TLS target {:?} has no existing ancestor",
-                        path
+                        "configured TLS target {} has no existing ancestor",
+                        path.display()
                     )));
                 };
                 current = if parent.as_os_str().is_empty() {
@@ -1763,8 +1972,8 @@ fn pin_missing_target(path: &Path) -> Result<PathBuf, CtlError> {
             }
             Err(error) => {
                 return Err(CtlError::message(format!(
-                    "failed to inspect configured TLS target ancestor {:?}: {error}",
-                    current
+                    "failed to inspect configured TLS target ancestor {}: {error}",
+                    current.display()
                 )))
             }
         }
@@ -1865,13 +2074,15 @@ fn validate_private_files_directory(
     let mut seen = HashSet::new();
     let file_entries = std::fs::read_dir(&files_root).map_err(|error| {
         CtlError::message(format!(
-            "failed to inspect backup private files {files_root:?}: {error}"
+            "failed to inspect backup private files {}: {error}",
+            files_root.display()
         ))
     })?;
     for entry in file_entries {
         let entry = entry.map_err(|error| {
             CtlError::message(format!(
-                "failed to inspect backup private files {files_root:?}: {error}"
+                "failed to inspect backup private files {}: {error}",
+                files_root.display()
             ))
         })?;
         let name = entry
@@ -1883,26 +2094,26 @@ fn validate_private_files_directory(
             })?;
         let metadata = std::fs::symlink_metadata(entry.path()).map_err(|error| {
             CtlError::message(format!(
-                "failed to inspect backup private file {:?}: {error}",
-                entry.path()
+                "failed to inspect backup private file {}: {error}",
+                entry.path().display()
             ))
         })?;
         if metadata.file_type().is_symlink() {
             return Err(CtlError::message(format!(
-                "backup private file {:?} is a symlink; refusing to restore it",
-                entry.path()
+                "backup private file {} is a symlink; refusing to restore it",
+                entry.path().display()
             )));
         }
         if !metadata.is_file() {
             return Err(CtlError::message(format!(
-                "backup private file {:?} is not a regular file",
-                entry.path()
+                "backup private file {} is not a regular file",
+                entry.path().display()
             )));
         }
         let path = format!("{PRIVATE_FILES_DIR}/{name}");
         if !referenced.contains(&path) {
             return Err(CtlError::message(format!(
-                "backup contains unreferenced private file {path:?}"
+                "backup contains unreferenced private file {path}"
             )));
         }
         seen.insert(path);
@@ -1910,7 +2121,7 @@ fn validate_private_files_directory(
     for path in referenced {
         if !seen.contains(path) {
             return Err(CtlError::message(format!(
-                "private manifest references missing file {path:?}"
+                "private manifest references missing file {path}"
             )));
         }
     }
@@ -1920,65 +2131,78 @@ fn validate_private_files_directory(
 fn read_regular_private_file(path: &Path) -> Result<Vec<u8>, CtlError> {
     let metadata = std::fs::symlink_metadata(path).map_err(|error| {
         CtlError::message(format!(
-            "failed to inspect private payload {path:?}: {error}"
+            "failed to inspect private payload {}: {error}",
+            path.display()
         ))
     })?;
     if metadata.file_type().is_symlink() {
         return Err(CtlError::message(format!(
-            "refusing to restore symlinked private file {path:?}"
+            "refusing to restore symlinked private file {}",
+            path.display()
         )));
     }
     if !metadata.is_file() {
         return Err(CtlError::message(format!(
-            "private file {path:?} is not a regular file"
+            "private file {} is not a regular file",
+            path.display()
         )));
     }
     if metadata.len() > MAX_PRIVATE_FILE_BYTES {
         return Err(CtlError::message(format!(
-            "private file {path:?} exceeds the {MAX_PRIVATE_FILE_BYTES}-byte file limit"
+            "private file {} exceeds the {MAX_PRIVATE_FILE_BYTES}-byte file limit",
+            path.display()
         )));
     }
-    read_private_bytes(path, false)
+    read_private_bytes(path, SymlinkPolicy::Reject)
 }
 
-/// Read a private file. When `follow_symlinks` is false, `O_NOFOLLOW` closes
+/// Read a private file. When the policy rejects symlinks, `O_NOFOLLOW` closes
 /// the check-then-open race for data-directory candidates and restore payloads;
 /// `O_NONBLOCK` keeps a swapped-in FIFO from blocking before the metadata check
 /// rejects it.
-fn read_private_bytes(path: &Path, follow_symlinks: bool) -> Result<Vec<u8>, CtlError> {
+fn read_private_bytes(path: &Path, symlinks: SymlinkPolicy) -> Result<Vec<u8>, CtlError> {
     let mut options = std::fs::OpenOptions::new();
     options.read(true);
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt;
-        if !follow_symlinks {
+        if !symlinks.follows() {
             options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
         }
     }
     #[cfg(not(unix))]
-    let _ = follow_symlinks;
+    let _ = symlinks;
 
     let mut file = options.open(path).map_err(|error| {
-        CtlError::message(format!("failed to open private file {path:?}: {error}"))
+        CtlError::message(format!(
+            "failed to open private file {}: {error}",
+            path.display()
+        ))
     })?;
     let metadata = file.metadata().map_err(|error| {
         CtlError::message(format!(
-            "failed to inspect open private file {path:?}: {error}"
+            "failed to inspect open private file {}: {error}",
+            path.display()
         ))
     })?;
     if !metadata.is_file() {
         return Err(CtlError::message(format!(
-            "private file {path:?} is not a regular file"
+            "private file {} is not a regular file",
+            path.display()
         )));
     }
     if metadata.len() > MAX_PRIVATE_FILE_BYTES {
         return Err(CtlError::message(format!(
-            "private file {path:?} exceeds the {MAX_PRIVATE_FILE_BYTES}-byte file limit"
+            "private file {} exceeds the {MAX_PRIVATE_FILE_BYTES}-byte file limit",
+            path.display()
         )));
     }
     let mut data = Vec::new();
     file.read_to_end(&mut data).map_err(|error| {
-        CtlError::message(format!("failed to read private file {path:?}: {error}"))
+        CtlError::message(format!(
+            "failed to read private file {}: {error}",
+            path.display()
+        ))
     })?;
     Ok(data)
 }
@@ -2099,7 +2323,7 @@ fn private_apply_error(
         )
     };
     CtlError::message(format!(
-        "applied {applied} of {total} private payload file(s); failed while applying {target:?}: {error}; {rollback}"
+        "applied {applied} of {total} private payload file(s); failed while applying {}: {error}; {rollback}", target.display()
     ))
 }
 
@@ -2131,34 +2355,36 @@ fn rollback_private_entries(entries: &mut [PrivateRestoreEntry]) -> Vec<String> 
                     if let Some(preserved) = preserved_path {
                         entry.backup = Some(preserved.clone());
                         errors.push(format!(
-                            "{:?}: {error}; previous contents preserved at {preserved:?}",
-                            entry.target
+                            "{}: {error}; previous contents preserved at {}",
+                            entry.target.display(),
+                            preserved.display()
                         ));
                     } else if let Some(staging) = entry.staging.take() {
                         let kept = staging.keep();
                         errors.push(format!(
-                            "{:?}: {error}; previous contents preserved at {:?}",
-                            entry.target,
-                            kept.join("old")
+                            "{}: {error}; previous contents preserved at {}",
+                            entry.target.display(),
+                            kept.join("old").display()
                         ));
                     } else {
                         errors.push(format!(
-                            "{:?}: {error}; previous contents preserved at {backup:?}",
-                            entry.target
+                            "{}: {error}; previous contents preserved at {}",
+                            entry.target.display(),
+                            backup.display()
                         ));
                     }
                     continue;
                 }
                 if let Some(mode) = entry.old_mode {
                     if let Err(error) = set_mode(&entry.target, mode) {
-                        errors.push(format!("{:?} mode: {error}", entry.target));
+                        errors.push(format!("{} mode: {error}", entry.target.display()));
                     }
                 }
             }
             None => {
                 if let Err(error) = std::fs::remove_file(&entry.target) {
                     if error.kind() != std::io::ErrorKind::NotFound {
-                        errors.push(format!("{:?}: {error}", entry.target));
+                        errors.push(format!("{}: {error}", entry.target.display()));
                     }
                 }
             }
@@ -2170,10 +2396,10 @@ fn rollback_private_entries(entries: &mut [PrivateRestoreEntry]) -> Vec<String> 
 /// Create missing parent directories with mode 0700. Existing directories are
 /// left alone. A symlink component is followed only for explicitly configured
 /// TLS paths; data-directory private writes refuse it.
-fn ensure_private_directory(path: &Path, allow_symlinks: bool) -> Result<(), CtlError> {
+fn ensure_private_directory(path: &Path, symlinks: SymlinkPolicy) -> Result<(), CtlError> {
     match std::fs::symlink_metadata(path) {
         Ok(metadata) if metadata.file_type().is_symlink() => {
-            if allow_symlinks && std::fs::metadata(path).is_ok_and(|target| target.is_dir()) {
+            if symlinks.follows() && std::fs::metadata(path).is_ok_and(|target| target.is_dir()) {
                 return Ok(());
             }
             Err(CtlError::message(format!(
@@ -2189,23 +2415,26 @@ fn ensure_private_directory(path: &Path, allow_symlinks: bool) -> Result<(), Ctl
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
             if let Some(parent) = path.parent() {
                 if !parent.as_os_str().is_empty() {
-                    ensure_private_directory(parent, allow_symlinks)?;
+                    ensure_private_directory(parent, symlinks)?;
                 }
             }
             std::fs::create_dir(path).map_err(|error| {
                 CtlError::message(format!(
-                    "failed to create private target parent {path:?}: {error}"
+                    "failed to create private target parent {}: {error}",
+                    path.display()
                 ))
             })?;
             set_mode(path, PRIVATE_DIRECTORY_MODE).map_err(|error| {
                 CtlError::message(format!(
-                    "failed to set mode on private target parent {path:?}: {error}"
+                    "failed to set mode on private target parent {}: {error}",
+                    path.display()
                 ))
             })?;
             Ok(())
         }
         Err(error) => Err(CtlError::message(format!(
-            "failed to inspect private target parent {path:?}: {error}"
+            "failed to inspect private target parent {}: {error}",
+            path.display()
         ))),
     }
 }
@@ -2221,37 +2450,47 @@ fn ensure_private_directory(path: &Path, allow_symlinks: bool) -> Result<(), Ctl
 /// from the tar header before any payload is extracted.
 fn extract_tar(path: &Path, destination: &Path) -> Result<(), CtlError> {
     let file = std::fs::File::open(path).map_err(|error| {
-        CtlError::message(format!("failed to open backup archive {path:?}: {error}"))
+        CtlError::message(format!(
+            "failed to open backup archive {}: {error}",
+            path.display()
+        ))
     })?;
     let mut archive = tar::Archive::new(file);
     let mut saw_payload = false;
     let mut private_total = 0_u64;
 
     for entry in archive.entries().map_err(|error| {
-        CtlError::message(format!("failed to read backup archive {path:?}: {error}"))
+        CtlError::message(format!(
+            "failed to read backup archive {}: {error}",
+            path.display()
+        ))
     })? {
         let mut entry = entry.map_err(|error| {
-            CtlError::message(format!("invalid backup archive entry in {path:?}: {error}"))
+            CtlError::message(format!(
+                "invalid backup archive entry in {}: {error}",
+                path.display()
+            ))
         })?;
         let entry_path = entry
             .path()
             .map_err(|error| {
-                CtlError::message(format!("invalid backup archive path in {path:?}: {error}"))
+                CtlError::message(format!(
+                    "invalid backup archive path in {}: {error}",
+                    path.display()
+                ))
             })?
             .into_owned();
         if !allowed_tar_entry(&entry_path) {
             return Err(CtlError::message(format!(
-                "backup archive contains an unexpected entry {entry_path:?}; expected {}, {}, {}/, {PRIVATE_MANIFEST}, or {PRIVATE_FILES_DIR}/<file>",
-                DATABASE_FILE,
-                POSTGRES_DUMP_FILE,
-                BOOKSHELF_DIR
+                "backup archive contains an unexpected entry {}; expected {DATABASE_FILE}, {POSTGRES_DUMP_FILE}, {BOOKSHELF_DIR}/, {PRIVATE_MANIFEST}, or {PRIVATE_FILES_DIR}/<file>", entry_path.display()
             )));
         }
 
         let entry_type = entry.header().entry_type();
         if !entry_type.is_file() && !entry_type.is_dir() {
             return Err(CtlError::message(format!(
-                "backup archive entry {entry_path:?} is not a regular file or directory"
+                "backup archive entry {} is not a regular file or directory",
+                entry_path.display()
             )));
         }
 
@@ -2261,7 +2500,7 @@ fn extract_tar(path: &Path, destination: &Path) -> Result<(), CtlError> {
             let size = entry.header().size()?;
             if size > MAX_PRIVATE_FILE_BYTES {
                 return Err(CtlError::message(format!(
-                    "backup archive private entry {entry_path:?} exceeds the {MAX_PRIVATE_FILE_BYTES}-byte file limit"
+                    "backup archive private entry {} exceeds the {MAX_PRIVATE_FILE_BYTES}-byte file limit", entry_path.display()
                 )));
             }
             private_total = private_total.saturating_add(size);
@@ -2274,7 +2513,8 @@ fn extract_tar(path: &Path, destination: &Path) -> Result<(), CtlError> {
 
         if !entry.unpack_in(destination)? {
             return Err(CtlError::message(format!(
-                "backup archive entry {entry_path:?} escapes the extraction directory"
+                "backup archive entry {} escapes the extraction directory",
+                entry_path.display()
             )));
         }
         saw_payload = true;
@@ -2332,7 +2572,11 @@ fn is_private_tar_payload(path: &Path) -> bool {
     }
 }
 
-fn restore_sqlite(context: &Context, path: &Path, yes: bool) -> Result<(), CtlError> {
+fn restore_sqlite(
+    context: &Context,
+    path: &Path,
+    confirmation: Confirmation,
+) -> Result<(), CtlError> {
     let database_path = context.sqlite_path()?;
     let database_backup = path.join(DATABASE_FILE);
     if !database_backup.is_file() {
@@ -2354,7 +2598,7 @@ fn restore_sqlite(context: &Context, path: &Path, yes: bool) -> Result<(), CtlEr
         &format!("sqlite:{}", database_path.display()),
         None,
         None,
-        yes,
+        confirmation,
     )?;
 
     context.prepare_data_dir()?;
@@ -2384,7 +2628,7 @@ fn restore_sqlite(context: &Context, path: &Path, yes: bool) -> Result<(), CtlEr
 fn restore_postgres(
     context: &Context,
     path: &Path,
-    yes: bool,
+    confirmation: Confirmation,
     pg_options: Option<&str>,
 ) -> Result<(), CtlError> {
     let dump = path.join(POSTGRES_DUMP_FILE);
@@ -2409,7 +2653,7 @@ fn restore_postgres(
         &format!("PostgreSQL {}", target.display()),
         archive_database,
         target.database(),
-        yes,
+        confirmation,
     )?;
     let extra = parse_pg_options(pg_options, PgTool::Restore)?;
     let mut args: Vec<String> = vec![
@@ -2459,11 +2703,19 @@ fn archive_database(toc: &str) -> Option<&str> {
     })
 }
 
+#[expect(
+    clippy::print_stdout,
+    reason = "the confirm prompt names the credential-free restore target on stdout"
+)]
+#[expect(
+    clippy::print_stderr,
+    reason = "the database-mismatch warning belongs on stderr"
+)]
 fn confirm_restore(
     target: &str,
     archive_database: Option<&str>,
     target_database: Option<&str>,
-    yes: bool,
+    confirmation: Confirmation,
 ) -> Result<(), CtlError> {
     println!("Restore target: {target}");
     if let Some(archive_database) = archive_database {
@@ -2472,7 +2724,7 @@ fn confirm_restore(
         if let Some(target_database) = target_database {
             let target_database = normalize_database_name(target_database);
             if !database_names_match(&archive_database, &target_database) {
-                if !yes {
+                if !confirmation.assumed() {
                     return Err(CtlError::message(format!(
                         "backup was created from database {archive_database:?} but the target is {target_database:?}; re-run with --yes only after verifying the target"
                     )));
@@ -2485,7 +2737,7 @@ fn confirm_restore(
             println!("Target database: client default (archive source is {archive_database})");
         }
     }
-    confirm_destructive("restore", yes)
+    confirm_destructive("restore", confirmation.assumed())
 }
 
 fn database_names_match(archive_database: &str, target_database: &str) -> bool {
@@ -2497,6 +2749,14 @@ fn database_names_match(archive_database: &str, target_database: &str) -> bool {
 ///
 /// The caller prints a credential-free target first. In non-interactive
 /// environments this fails unless `yes` (the `--yes` flag) is set.
+#[expect(
+    clippy::fn_params_excessive_bools,
+    reason = "the `--yes` flag is forwarded verbatim from commands.rs, which is outside this file's scope"
+)]
+#[expect(
+    clippy::print_stdout,
+    reason = "the interactive confirmation prompt is the command's stdout output"
+)]
 pub(crate) fn confirm_destructive(action: &str, yes: bool) -> Result<(), CtlError> {
     if yes {
         return Ok(());
@@ -2746,7 +3006,7 @@ fn parse_pg_options(value: Option<&str>, tool: PgTool) -> Result<Vec<String>, Ct
                 "--pg-options value {token:?} is not an option; pass flags such as `--no-sync` or `-Z9`"
             )));
         }
-        let name = token.split_once('=').map(|(name, _)| name).unwrap_or(token);
+        let name = token.split_once('=').map_or(token, |(name, _)| name);
         let controlled = tool
             .controlled_options()
             .iter()
@@ -2956,7 +3216,7 @@ mod tests {
         let old = hidden_old_tree(directory.path());
         assert!(
             error.contains("destination has no private/ tree")
-                && error.contains(&format!("{old:?}"))
+                && error.contains(&format!("{}", old.display()))
                 && error.contains("Do not delete it"),
             "{error}"
         );
@@ -2982,7 +3242,7 @@ mod tests {
         assert!(
             error.contains("destination has no private/ tree")
                 && error.contains("previous keys are preserved")
-                && error.contains(&format!("{old:?}"))
+                && error.contains(&format!("{}", old.display()))
                 && error.contains("Do not delete that path"),
             "{error}"
         );
@@ -3027,7 +3287,7 @@ mod tests {
 
         let result = stage_private_destinations(vec![(
             PrivateRestoreEntry {
-                target: target.clone(),
+                target,
                 mode: 0o644,
                 temporary: PathBuf::new(),
                 backup: None,
@@ -3069,7 +3329,7 @@ mod tests {
             cleanup_backup: true,
         }];
         let errors = rollback_private_entries(&mut entries);
-        assert!(!errors.is_empty());
+        assert!(!errors.is_empty(), "expected a rollback error, got none");
         assert!(errors[0].contains("preserved at"), "{errors:?}");
         assert!(!entries[0].cleanup_backup);
         assert!(entries[0].staging.is_none());
@@ -3100,7 +3360,7 @@ mod tests {
             cleanup_backup: true,
         }];
         let errors = rollback_private_entries(&mut entries);
-        assert!(!errors.is_empty());
+        assert!(!errors.is_empty(), "expected a rollback error, got none");
         assert!(errors[0].contains("preserved at"), "{errors:?}");
         let preserved = entries[0].backup.clone().expect("preserved backup path");
         assert!(preserved

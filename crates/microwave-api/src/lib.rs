@@ -50,6 +50,7 @@ use microwave_metrics::{
 use microwave_store::PoolStats;
 use serde_json::{json, Map, Value};
 use std::collections::HashMap;
+use std::fmt::Write as _;
 use subtle::ConstantTimeEq;
 
 pub use error::ApiError;
@@ -57,6 +58,8 @@ pub use microwave_metrics::{Metrics, MetricsSnapshot};
 pub use microwave_oauth as oauth;
 pub use state::{ApiVersion, AppState, AuthContext, StateError};
 
+/// Build the complete HTTP router, including the middleware stack and the
+/// outer router that normalizes trailing slashes and `Allow` headers.
 pub fn router(state: AppState) -> Router {
     let mut inner = Router::new()
         .route("/_status", get(status))
@@ -327,7 +330,6 @@ async fn stats(
     state.metrics.set_dependencies(dependencies);
 
     let snapshot = state.metrics.snapshot();
-    let maintenance = state.metrics.maintenance();
     let node_count = state.metrics.nodes();
     let pool = state.metrics.pool().map(|pool| PoolStats {
         idle: pool.idle,
@@ -336,73 +338,12 @@ async fn stats(
     });
 
     if format == StatsFormat::Text {
-        let mut body = String::new();
-        body.push_str(
-            "# HELP microwave_server_requests_total Total HTTP requests received.\n\
-             # TYPE microwave_server_requests_total counter\n",
-        );
-        body.push_str(&format!(
-            "microwave_server_requests_total {}\n",
-            snapshot.total_requests
-        ));
-        body.push_str(
-            "# HELP microwave_server_responses_total HTTP responses by status class.\n\
-             # TYPE microwave_server_responses_total counter\n",
-        );
-        body.push_str(&format!(
-            "microwave_server_responses_total{{class=\"2xx\"}} {}\n",
-            snapshot.responses_2xx
-        ));
-        body.push_str(&format!(
-            "microwave_server_responses_total{{class=\"4xx\"}} {}\n",
-            snapshot.responses_4xx
-        ));
-        body.push_str(&format!(
-            "microwave_server_responses_total{{class=\"5xx\"}} {}\n",
-            snapshot.responses_5xx
-        ));
-        body.push_str(
-            "# HELP microwave_server_authentication_failures_total Requests rejected with 401.\n\
-             # TYPE microwave_server_authentication_failures_total counter\n",
-        );
-        body.push_str(&format!(
-            "microwave_server_authentication_failures_total {}\n",
-            snapshot.authentication_failures
-        ));
-        body.push_str(
-            "# HELP microwave_server_uptime_seconds Seconds since process start.\n\
-             # TYPE microwave_server_uptime_seconds gauge\n",
-        );
-        body.push_str(&format!(
-            "microwave_server_uptime_seconds {}\n",
-            snapshot.uptime_seconds
-        ));
-        body.push_str(
-            "# HELP microwave_server_maintenance Maintenance mode enabled (1) or disabled (0).\n\
-             # TYPE microwave_server_maintenance gauge\n",
-        );
-        body.push_str(&format!(
-            "microwave_server_maintenance {}\n",
-            u8::from(maintenance)
-        ));
-        body.push_str(
-            "# HELP microwave_server_nodes Number of nodes in the metadata store.\n\
-             # TYPE microwave_server_nodes gauge\n",
-        );
-        body.push_str(&format!("microwave_server_nodes {node_count}\n"));
-        push_limit_metrics(&mut body, &state.metrics);
-        push_http_histograms(&mut body, state.metrics.http_series());
-        push_build_info(&mut body, state.search.name());
-        push_dependency_gauges(&mut body, &state.metrics.dependencies());
-        push_keygen_gauges(&mut body, &state.metrics.keygen());
-        push_pool_gauges(&mut body, pool);
-
         return Ok((
             [(
                 axum::http::header::CONTENT_TYPE,
                 "text/plain; version=0.0.4; charset=utf-8",
             )],
-            body,
+            stats_text(&state, &snapshot),
         )
             .into_response());
     }
@@ -411,12 +352,95 @@ async fn stats(
         &state.metrics,
         &state.config.otel,
         &snapshot,
-        maintenance,
         node_count,
         pool,
         &keygen,
     ))
     .into_response())
+}
+
+/// Render the `format=text` body of `/_stats`: the Prometheus text exposition.
+///
+/// The maintenance flag, node count and pool gauges are read back from the
+/// registry that [`stats`] has just refreshed, so one scrape reports one set of
+/// numbers.
+fn stats_text(state: &AppState, snapshot: &MetricsSnapshot) -> String {
+    let maintenance = state.metrics.maintenance();
+    let node_count = state.metrics.nodes();
+    let pool = state.metrics.pool().map(|pool| PoolStats {
+        idle: pool.idle,
+        in_use: pool.in_use,
+        max: pool.max,
+    });
+
+    let mut body = String::new();
+    body.push_str(
+        "# HELP microwave_server_requests_total Total HTTP requests received.\n\
+         # TYPE microwave_server_requests_total counter\n",
+    );
+    let _ = writeln!(
+        body,
+        "microwave_server_requests_total {}",
+        snapshot.total_requests
+    );
+    body.push_str(
+        "# HELP microwave_server_responses_total HTTP responses by status class.\n\
+         # TYPE microwave_server_responses_total counter\n",
+    );
+    let _ = writeln!(
+        body,
+        "microwave_server_responses_total{{class=\"2xx\"}} {}",
+        snapshot.responses_2xx
+    );
+    let _ = writeln!(
+        body,
+        "microwave_server_responses_total{{class=\"4xx\"}} {}",
+        snapshot.responses_4xx
+    );
+    let _ = writeln!(
+        body,
+        "microwave_server_responses_total{{class=\"5xx\"}} {}",
+        snapshot.responses_5xx
+    );
+    body.push_str(
+        "# HELP microwave_server_authentication_failures_total Requests rejected with 401.\n\
+         # TYPE microwave_server_authentication_failures_total counter\n",
+    );
+    let _ = writeln!(
+        body,
+        "microwave_server_authentication_failures_total {}",
+        snapshot.authentication_failures
+    );
+    body.push_str(
+        "# HELP microwave_server_uptime_seconds Seconds since process start.\n\
+         # TYPE microwave_server_uptime_seconds gauge\n",
+    );
+    let _ = writeln!(
+        body,
+        "microwave_server_uptime_seconds {}",
+        snapshot.uptime_seconds
+    );
+    body.push_str(
+        "# HELP microwave_server_maintenance Maintenance mode enabled (1) or disabled (0).\n\
+         # TYPE microwave_server_maintenance gauge\n",
+    );
+    let _ = writeln!(
+        body,
+        "microwave_server_maintenance {}",
+        u8::from(maintenance)
+    );
+    body.push_str(
+        "# HELP microwave_server_nodes Number of nodes in the metadata store.\n\
+         # TYPE microwave_server_nodes gauge\n",
+    );
+    let _ = writeln!(body, "microwave_server_nodes {node_count}");
+    push_limit_metrics(&mut body, &state.metrics);
+    push_http_histograms(&mut body, state.metrics.http_series());
+    push_build_info(&mut body, state.search.name());
+    push_dependency_gauges(&mut body, &state.metrics.dependencies());
+    push_keygen_gauges(&mut body, &state.metrics.keygen());
+    push_pool_gauges(&mut body, pool);
+    body
 }
 
 /// Escape a label value for the Prometheus text exposition.
@@ -447,23 +471,20 @@ fn collapse_http_series(series: Vec<HttpSeries>) -> Vec<(String, HttpSeries)> {
     let mut merged: Vec<(String, HttpSeries)> = Vec::new();
     for entry in series {
         let labels = http_labels(&entry);
-        match positions.get(&labels) {
-            Some(&position) => {
-                let existing = &mut merged[position].1;
-                existing.count += entry.count;
-                existing.sum += entry.sum;
-                // A short bucket vector must not lose slots to the zip.
-                existing
-                    .buckets
-                    .resize(LATENCY_BUCKETS_SECONDS.len() + 1, 0);
-                for (slot, count) in existing.buckets.iter_mut().zip(entry.buckets) {
-                    *slot += count;
-                }
+        if let Some(&position) = positions.get(&labels) {
+            let existing = &mut merged[position].1;
+            existing.count += entry.count;
+            existing.sum += entry.sum;
+            // A short bucket vector must not lose slots to the zip.
+            existing
+                .buckets
+                .resize(LATENCY_BUCKETS_SECONDS.len() + 1, 0);
+            for (slot, count) in existing.buckets.iter_mut().zip(entry.buckets) {
+                *slot += count;
             }
-            None => {
-                positions.insert(labels.clone(), merged.len());
-                merged.push((labels, entry));
-            }
+        } else {
+            positions.insert(labels.clone(), merged.len());
+            merged.push((labels, entry));
         }
     }
     merged
@@ -478,23 +499,25 @@ fn push_limit_metrics(body: &mut String, metrics: &Metrics) {
          # TYPE microwave_server_limits_total counter\n",
     );
     for entry in metrics.limit_series() {
-        body.push_str(&format!(
-            "microwave_server_limits_total{{scope=\"{}\",org=\"{}\",outcome=\"{}\"}} {}\n",
+        let _ = writeln!(
+            body,
+            "microwave_server_limits_total{{scope=\"{}\",org=\"{}\",outcome=\"{}\"}} {}",
             escape_label(&entry.scope),
             escape_label(&entry.org),
             escape_label(&entry.outcome),
             entry.count
-        ));
+        );
     }
     body.push_str(
         "# HELP microwave_server_limits_in_flight Requests holding a limit slot.\n\
          # TYPE microwave_server_limits_in_flight gauge\n",
     );
     for (scope, value) in metrics.limits_in_flight() {
-        body.push_str(&format!(
-            "microwave_server_limits_in_flight{{scope=\"{}\"}} {value}\n",
+        let _ = writeln!(
+            body,
+            "microwave_server_limits_in_flight{{scope=\"{}\"}} {value}",
             escape_label(scope)
-        ));
+        );
     }
 }
 
@@ -513,26 +536,26 @@ fn push_http_histograms(body: &mut String, series: Vec<HttpSeries>) {
             "a histogram series carries one count per boundary plus `+Inf`"
         );
         for (index, bound) in LATENCY_BUCKETS_SECONDS.iter().enumerate() {
-            body.push_str(&format!(
-                "{REQUEST_DURATION}_bucket{{{labels},le=\"{bound}\"}} {}\n",
+            let _ = writeln!(
+                body,
+                "{REQUEST_DURATION}_bucket{{{labels},le=\"{bound}\"}} {}",
                 buckets.get(index).copied().unwrap_or_default()
-            ));
+            );
         }
-        body.push_str(&format!(
-            "{REQUEST_DURATION}_bucket{{{labels},le=\"+Inf\"}} {}\n",
+        let _ = writeln!(
+            body,
+            "{REQUEST_DURATION}_bucket{{{labels},le=\"+Inf\"}} {}",
             buckets
                 .get(LATENCY_BUCKETS_SECONDS.len())
                 .copied()
                 .unwrap_or_default()
-        ));
-        body.push_str(&format!(
-            "{REQUEST_DURATION}_sum{{{labels}}} {}\n",
-            entry.sum()
-        ));
-        body.push_str(&format!(
-            "{REQUEST_DURATION}_count{{{labels}}} {}\n",
+        );
+        let _ = writeln!(body, "{REQUEST_DURATION}_sum{{{labels}}} {}", entry.sum());
+        let _ = writeln!(
+            body,
+            "{REQUEST_DURATION}_count{{{labels}}} {}",
             entry.count()
-        ));
+        );
     }
 }
 
@@ -543,11 +566,12 @@ fn push_build_info(body: &mut String, indexing_mode: &str) {
         "# HELP microwave_server_build_info Build information.\n\
          # TYPE microwave_server_build_info gauge\n",
     );
-    body.push_str(&format!(
-        "microwave_server_build_info{{service_version=\"{}\",indexing_mode=\"{}\"}} 1\n",
+    let _ = writeln!(
+        body,
+        "microwave_server_build_info{{service_version=\"{}\",indexing_mode=\"{}\"}} 1",
         env!("CARGO_PKG_VERSION"),
         escape_label(indexing_mode)
-    ));
+    );
 }
 
 /// Append one `dependency_up` sample per dependency probe. The raw probe name
@@ -558,12 +582,13 @@ fn push_dependency_gauges(body: &mut String, dependencies: &[DependencyState]) {
          # TYPE microwave_server_dependency_up gauge\n",
     );
     for probe in dependencies {
-        body.push_str(&format!(
-            "microwave_server_dependency_up{{dependency=\"{}\",state=\"{}\"}} {}\n",
+        let _ = writeln!(
+            body,
+            "microwave_server_dependency_up{{dependency=\"{}\",state=\"{}\"}} {}",
             escape_label(probe.name),
             if probe.up { "up" } else { "down" },
             u8::from(probe.up)
-        ));
+        );
     }
 }
 
@@ -573,17 +598,17 @@ fn push_keygen_gauges(body: &mut String, keygen: &KeygenGauges) {
         (
             "capacity",
             "Configured maximum cached keypairs.",
-            keygen.capacity as u64,
+            u64::try_from(keygen.capacity).expect("a usize fits into a u64"),
         ),
         (
             "cached",
             "Keypairs waiting in the cache.",
-            keygen.cached as u64,
+            u64::try_from(keygen.cached).expect("a usize fits into a u64"),
         ),
         (
             "workers",
             "Background keygen workers that started.",
-            keygen.workers as u64,
+            u64::try_from(keygen.workers).expect("a usize fits into a u64"),
         ),
         (
             "worker_failures",
@@ -606,11 +631,12 @@ fn push_keygen_gauges(body: &mut String, keygen: &KeygenGauges) {
             u64::from(keygen.worker_healthy),
         ),
     ] {
-        body.push_str(&format!(
+        let _ = write!(
+            body,
             "# HELP microwave_server_keygen_{name} {help}\n\
              # TYPE microwave_server_keygen_{name} gauge\n\
              microwave_server_keygen_{name} {value}\n"
-        ));
+        );
     }
 }
 
@@ -624,22 +650,25 @@ fn push_pool_gauges(body: &mut String, pool: Option<PoolStats>) {
         "# HELP microwave_server_db_pool_connections Database pool connections by state.\n\
          # TYPE microwave_server_db_pool_connections gauge\n",
     );
-    body.push_str(&format!(
-        "microwave_server_db_pool_connections{{state=\"idle\"}} {}\n",
+    let _ = writeln!(
+        body,
+        "microwave_server_db_pool_connections{{state=\"idle\"}} {}",
         pool.idle
-    ));
-    body.push_str(&format!(
-        "microwave_server_db_pool_connections{{state=\"in_use\"}} {}\n",
+    );
+    let _ = writeln!(
+        body,
+        "microwave_server_db_pool_connections{{state=\"in_use\"}} {}",
         pool.in_use
-    ));
+    );
     body.push_str(
         "# HELP microwave_server_db_pool_connections_max Configured pool size.\n\
          # TYPE microwave_server_db_pool_connections_max gauge\n",
     );
-    body.push_str(&format!(
-        "microwave_server_db_pool_connections_max {}\n",
+    let _ = writeln!(
+        body,
+        "microwave_server_db_pool_connections_max {}",
         pool.max
-    ));
+    );
 }
 
 /// Render the pool gauges as the JSON `db_pool` document, if the backend has a
@@ -673,8 +702,7 @@ fn upstreams_json(dependencies: &[DependencyState]) -> Map<String, Value> {
             let status = dependencies
                 .iter()
                 .find(|probe| upstream_key(probe.name) == Some(key))
-                .map(|probe| if probe.up { "pong" } else { "fail" })
-                .unwrap_or("unknown");
+                .map_or("unknown", |probe| if probe.up { "pong" } else { "fail" });
             (key.to_string(), json!(status))
         })
         .collect()
@@ -697,11 +725,13 @@ fn endpoint_without_credentials(endpoint: &str) -> String {
 
 /// Build the `/_stats` JSON document, with `db_pool` only when the backend has
 /// a pool.
+///
+/// The maintenance flag is read from `metrics`, where the caller has just
+/// published the value from the store.
 fn stats_json(
     metrics: &Metrics,
     otel: &OtelConfig,
     snapshot: &MetricsSnapshot,
-    maintenance: bool,
     node_count: u64,
     pool: Option<PoolStats>,
     keygen: &KeygenStatus,
@@ -734,7 +764,7 @@ fn stats_json(
             },
             "authentication_failures": snapshot.authentication_failures,
         },
-        "maintenance": maintenance,
+        "maintenance": metrics.maintenance(),
         "nodes": node_count,
         "otel": {
             "enabled": otel.enabled,
@@ -979,7 +1009,7 @@ mod tests {
         metrics.record_limit("org", "acme", "rejected");
         metrics.adjust_limits_in_flight("org", 2);
 
-        let value = stats_json(&metrics, &otel, &snapshot(), false, 0, None, &keygen());
+        let value = stats_json(&metrics, &otel, &snapshot(), 0, None, &keygen());
         assert_eq!(value["limits"]["in_flight"]["org"], 2);
         assert_eq!(value["limits"]["totals"][0]["scope"], "org");
         assert_eq!(value["limits"]["totals"][0]["org"], "acme");
@@ -991,21 +1021,13 @@ mod tests {
     fn stats_json_attaches_the_pool_only_when_present() {
         let metrics = Metrics::new();
         let otel = OtelConfig::default();
-        let with_pool = stats_json(
-            &metrics,
-            &otel,
-            &snapshot(),
-            false,
-            0,
-            Some(POOL),
-            &keygen(),
-        );
+        let with_pool = stats_json(&metrics, &otel, &snapshot(), 0, Some(POOL), &keygen());
         assert_eq!(with_pool["db_pool"]["idle"], 1);
         assert_eq!(with_pool["db_pool"]["in_use"], 2);
         assert_eq!(with_pool["db_pool"]["max"], 3);
         assert_eq!(with_pool["nodes"], 0);
 
-        let without_pool = stats_json(&metrics, &otel, &snapshot(), false, 0, None, &keygen());
+        let without_pool = stats_json(&metrics, &otel, &snapshot(), 0, None, &keygen());
         assert!(without_pool.get("db_pool").is_none());
     }
 
@@ -1108,12 +1130,12 @@ mod tests {
             endpoint: Some("https://user:pass@collector:4318".into()),
             ..OtelConfig::default()
         };
-        let enabled = stats_json(&metrics, &otel, &snapshot(), false, 0, None, &keygen());
+        let enabled = stats_json(&metrics, &otel, &snapshot(), 0, None, &keygen());
         assert_eq!(enabled["otel"]["enabled"], true);
         assert_eq!(enabled["otel"]["endpoint"], "https://collector:4318");
 
         otel.enabled = false;
-        let disabled = stats_json(&metrics, &otel, &snapshot(), false, 0, None, &keygen());
+        let disabled = stats_json(&metrics, &otel, &snapshot(), 0, None, &keygen());
         assert_eq!(disabled["otel"]["enabled"], false);
         assert!(disabled["otel"]["endpoint"].is_null());
     }

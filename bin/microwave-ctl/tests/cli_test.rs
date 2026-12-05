@@ -1,9 +1,14 @@
+//! End-to-end coverage for the `microwave-ctl` command-line surface.
+//!
+//! Each test drives the built `microwave-ctl` binary against a temporary SQLite
+//! installation and asserts on its exit status and output.
+
 use assert_cmd::Command;
 use microwave_crypto::{
     generate_rsa_keypair, parse_private_key_pem, sign_request, verify_password, verify_request,
     CanonicalRequest, PasswordHash, SignVersion,
 };
-use microwave_store::{ActorType, SqliteStore};
+use microwave_store::{ActorType, Admin, SqliteStore, Validator};
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
@@ -13,7 +18,7 @@ use std::sync::Arc;
 use std::thread;
 
 fn ctl(dir: &Path) -> Command {
-    let mut command = Command::cargo_bin("microwave-ctl").unwrap();
+    let mut command = Command::cargo_bin("microwave-ctl").expect("locate microwave-ctl binary");
     command
         .env_remove("MW_CONFIG")
         .env_remove("MW_DATABASE__DRIVER")
@@ -26,7 +31,7 @@ fn ctl(dir: &Path) -> Command {
 }
 
 fn run(dir: &Path, args: &[&str]) -> Output {
-    ctl(dir).args(args).output().unwrap()
+    ctl(dir).args(args).output().expect("run microwave-ctl")
 }
 
 /// The `chef-server-ctl` alias ships as a symlink to `microwave-ctl`; build the
@@ -37,7 +42,8 @@ fn ctl_alias(dir: &Path, bin_dir: &Path) -> Command {
 
     let alias = bin_dir.join("chef-server-ctl");
     if !alias.exists() {
-        symlink(assert_cmd::cargo::cargo_bin("microwave-ctl"), &alias).unwrap();
+        symlink(assert_cmd::cargo::cargo_bin("microwave-ctl"), &alias)
+            .expect("create chef-server-ctl symlink");
     }
     let mut command = Command::new(alias);
     command
@@ -177,7 +183,7 @@ fn write_unmapped_strict_config(dir: &Path) -> PathBuf {
          health_bucket = \"mw-health\"\n\
          require_org_bucket = true\n",
     )
-    .unwrap();
+    .expect("write strict config");
     config
 }
 
@@ -194,7 +200,7 @@ fn write_mapped_strict_config(dir: &Path) -> PathBuf {
          [object_store.organizations.acme]\n\
          bucket = \"mw-acme\"\n",
     )
-    .unwrap();
+    .expect("write strict config");
     config
 }
 
@@ -379,7 +385,7 @@ fn password_reset_prints_a_working_password() {
         .expect("password output line")
         .trim()
         .to_string();
-    assert!(!password.is_empty());
+    assert_ne!(password, "");
     assert_ne!(password, "original-password");
 
     let store = SqliteStore::open(&dir.path().join("microwave.db")).unwrap();
@@ -518,10 +524,10 @@ struct MockSearchServer {
 
 impl MockSearchServer {
     fn start() -> Self {
-        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-        let address = listener.local_addr().unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock search server");
+        let address = listener.local_addr().expect("read mock search address");
         let shutdown = Arc::new(AtomicBool::new(false));
-        let flag = shutdown.clone();
+        let flag = Arc::clone(&shutdown);
         let handle = thread::spawn(move || loop {
             let Ok((mut stream, _)) = listener.accept() else {
                 break;
@@ -834,7 +840,11 @@ fn tar_backup_and_restore_round_trip() {
     assert_success(&backed_up);
     assert!(archive.is_file());
     let contents = std::fs::read(&archive).unwrap();
-    assert!(!contents.is_empty());
+    assert_ne!(
+        contents,
+        Vec::<u8>::new(),
+        "backup archive must not be empty"
+    );
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -981,8 +991,9 @@ mod operational_process_tests {
              fi\n\
              exit \"${MW_TEST_EXIT:-0}\"\n",
         )
-        .unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        .expect("write fake tool script");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))
+            .expect("make fake tool executable");
         path
     }
 
@@ -1007,8 +1018,9 @@ mod operational_process_tests {
              esac\n\
              exit 0\n",
         )
-        .unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
+        .expect("write fake systemctl script");
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755))
+            .expect("make fake systemctl executable");
         path
     }
 
@@ -1025,7 +1037,7 @@ mod operational_process_tests {
              [object_store.organizations.acme]\n\
              bucket = \"mw-acme\"\n",
         )
-        .unwrap();
+        .expect("write strict config");
         config
     }
 
@@ -1040,7 +1052,7 @@ mod operational_process_tests {
              health_bucket = \"mw-health\"\n\
              require_org_bucket = true\n",
         )
-        .unwrap();
+        .expect("write strict config");
         config
     }
 
@@ -1049,9 +1061,14 @@ mod operational_process_tests {
             &ctl(dir)
                 .args(["user-create", "pivotal", "--password", "pivotal-password"])
                 .output()
-                .unwrap(),
+                .expect("run user-create"),
         );
-        assert_success(&ctl(dir).args(["org-create", "acme"]).output().unwrap());
+        assert_success(
+            &ctl(dir)
+                .args(["org-create", "acme"])
+                .output()
+                .expect("run org-create"),
+        );
     }
 
     fn create_mapped_org(dir: &Path) {
@@ -1064,7 +1081,7 @@ mod operational_process_tests {
                 &ctl(dir)
                     .args(["set-secret", "object_store", name, value])
                     .output()
-                    .unwrap(),
+                    .expect("run set-secret"),
             );
         }
     }
@@ -1077,7 +1094,7 @@ mod operational_process_tests {
                 "{{\"boot_id\":\"{boot_id}\",\"token\":{token},\"trigger\":\"boot\",\"at\":\"{at}\",\"outcome\":\"{outcome}\",\"message\":null}}"
             ),
         )
-        .unwrap();
+        .expect("write reload status");
     }
 
     fn status_template(dir: &Path, outcome: &str, message: Option<&str>) -> PathBuf {
@@ -1089,7 +1106,7 @@ mod operational_process_tests {
                 "{{\"boot_id\":\"@BOOT@\",\"token\":\"@TOKEN@\",\"trigger\":\"sighup\",\"at\":\"2026-11-07T00:00:01Z\",\"outcome\":\"{outcome}\",\"message\":{message}}}"
             ),
         )
-        .unwrap();
+        .expect("write status template");
         template
     }
 
@@ -1168,7 +1185,7 @@ mod operational_process_tests {
             .output()
             .unwrap();
         assert_eq!(failed.status.code(), Some(5));
-        assert!(stdout(&failed).is_empty());
+        assert_eq!(stdout(&failed), "");
 
         let unavailable = ctl(dir.path())
             .env("MW_SYSTEMCTL", "/definitely/not/here/systemctl")
@@ -1286,7 +1303,7 @@ mod operational_process_tests {
             .output()
             .unwrap();
         assert_eq!(failed.status.code(), Some(7));
-        assert!(stdout(&failed).is_empty());
+        assert_eq!(stdout(&failed), "");
     }
 
     #[test]
@@ -1703,6 +1720,7 @@ mod operational_process_tests {
         std::fs::create_dir_all(&bookshelf).unwrap();
         let fifo = bookshelf.join("pipe");
         let fifo_c = CString::new(fifo.to_str().unwrap()).unwrap();
+        // SAFETY: `fifo_c` is a valid, NUL-terminated path for the process lifetime.
         let result = unsafe { libc::mkfifo(fifo_c.as_ptr(), 0o600) };
         assert_eq!(
             result,
@@ -1728,8 +1746,8 @@ mod operational_process_tests {
     /// installation so a failed restore would be visible.
     fn seeded_directory_backup(data: &Path, backups: &Path) -> PathBuf {
         let bookshelf = data.join("bookshelf");
-        std::fs::create_dir_all(&bookshelf).unwrap();
-        std::fs::write(bookshelf.join("blob"), b"live-original").unwrap();
+        std::fs::create_dir_all(&bookshelf).expect("create bookshelf directory");
+        std::fs::write(bookshelf.join("blob"), b"live-original").expect("write live blob");
         assert_success(&run(
             data,
             &[
@@ -1741,7 +1759,8 @@ mod operational_process_tests {
         ));
 
         let backup = backups.join("snapshot");
-        assert_success(&run(data, &["backup", backup.to_str().unwrap()]));
+        let backup_arg = backup.to_str().expect("backup path is valid UTF-8");
+        assert_success(&run(data, &["backup", backup_arg]));
 
         assert_success(&run(
             data,
@@ -1752,8 +1771,8 @@ mod operational_process_tests {
                 "transient-password",
             ],
         ));
-        std::fs::write(bookshelf.join("blob"), b"live-mutated").unwrap();
-        std::fs::write(bookshelf.join("extra"), b"live-extra").unwrap();
+        std::fs::write(bookshelf.join("blob"), b"live-mutated").expect("mutate live blob");
+        std::fs::write(bookshelf.join("extra"), b"live-extra").expect("write extra live blob");
         backup
     }
 
@@ -1766,14 +1785,19 @@ mod operational_process_tests {
 
         let bookshelf = data.join("bookshelf");
         assert_eq!(
-            std::fs::read(bookshelf.join("blob")).unwrap(),
-            b"live-mutated"
+            std::fs::read(bookshelf.join("blob")).expect("read live blob"),
+            b"live-mutated",
+            "live blob must keep the mutated contents"
         );
         assert_eq!(
-            std::fs::read(bookshelf.join("extra")).unwrap(),
-            b"live-extra"
+            std::fs::read(bookshelf.join("extra")).expect("read extra live blob"),
+            b"live-extra",
+            "live extra blob must survive"
         );
-        assert!(!bookshelf.join("leaked").exists());
+        assert!(
+            !bookshelf.join("leaked").exists(),
+            "restore must not create a leaked file"
+        );
     }
 
     #[test]
@@ -1812,6 +1836,7 @@ mod operational_process_tests {
         let backup = seeded_directory_backup(data.path(), backups.path());
         let fifo = backup.join("bookshelf").join("pipe");
         let fifo_c = CString::new(fifo.to_str().unwrap()).unwrap();
+        // SAFETY: `fifo_c` is a valid, NUL-terminated path for the process lifetime.
         let result = unsafe { libc::mkfifo(fifo_c.as_ptr(), 0o600) };
         assert_eq!(
             result,
@@ -1849,7 +1874,7 @@ fn migrate_from_legacy_imports_a_snapshot() {
             "sha1+bcrypt",
             "legacy-hash",
             "legacy-salt",
-            true,
+            Admin::Yes,
         )
         .unwrap();
     drop(store);
@@ -1888,11 +1913,14 @@ fn migrate_from_legacy_imports_a_snapshot() {
 }
 
 fn create_client(dir: &Path, org_name: &str, client_name: &str) {
-    let store = SqliteStore::open(&dir.join("microwave.db")).unwrap();
-    let org = store.find_org(org_name).unwrap().unwrap();
+    let store = SqliteStore::open(&dir.join("microwave.db")).expect("open test database");
+    let org = store
+        .find_org(org_name)
+        .expect("query organization")
+        .expect("organization exists");
     store
-        .create_client(&org.id, client_name, false, false)
-        .unwrap();
+        .create_client(&org.id, client_name, Validator::No, Admin::No)
+        .expect("create client");
 }
 
 fn extract_private_key(output: &str) -> String {
@@ -2279,7 +2307,10 @@ fn maintenance_mode_can_be_turned_on_and_off() {
 
     let status = run(dir.path(), &["maintenance", "status"]);
     assert_success(&status);
-    assert!(stdout(&status).contains("maintenance: off"));
+    assert!(
+        stdout(&status).contains("maintenance: off"),
+        "maintenance status must report off"
+    );
     assert!(!stdout(&status).contains("not implemented"));
 
     let on = run(dir.path(), &["maintenance", "on"]);
@@ -2289,7 +2320,10 @@ fn maintenance_mode_can_be_turned_on_and_off() {
 
     let status = run(dir.path(), &["maintenance", "status"]);
     assert_success(&status);
-    assert!(stdout(&status).contains("maintenance: on"));
+    assert!(
+        stdout(&status).contains("maintenance: on"),
+        "maintenance status must report on"
+    );
 
     let off = run(dir.path(), &["maintenance", "off"]);
     assert_success(&off);
@@ -2297,7 +2331,10 @@ fn maintenance_mode_can_be_turned_on_and_off() {
 
     let status = run(dir.path(), &["maintenance", "status"]);
     assert_success(&status);
-    assert!(stdout(&status).contains("maintenance: off"));
+    assert!(
+        stdout(&status).contains("maintenance: off"),
+        "maintenance status must report off"
+    );
 
     let invalid = run(dir.path(), &["maintenance", "sideways"]);
     assert!(!invalid.status.success());
@@ -2326,7 +2363,7 @@ fn smtp_check_config(
              auth = \"none\"\nfrom = {from:?}\n{reply_to}{ca_path}"
         ),
     )
-    .unwrap();
+    .expect("write SMTP config");
     config
 }
 
@@ -2504,7 +2541,7 @@ fn check_config_rejects_group_or_world_writable_required_recipe_file() {
     let config = dir.path().join("microwave.toml");
     std::fs::write(
         &config,
-        format!("[required_recipe]\nenabled = true\npath = {:?}\n", recipe),
+        format!("[required_recipe]\nenabled = true\npath = {recipe:?}\n"),
     )
     .unwrap();
 
@@ -2524,7 +2561,7 @@ fn check_config_accepts_a_safe_required_recipe_file() {
     let config = dir.path().join("microwave.toml");
     std::fs::write(
         &config,
-        format!("[required_recipe]\nenabled = true\npath = {:?}\n", recipe),
+        format!("[required_recipe]\nenabled = true\npath = {recipe:?}\n"),
     )
     .unwrap();
 
@@ -2675,7 +2712,7 @@ fn postgres_url() -> Option<String> {
 fn unique(prefix: &str) -> String {
     let nanos = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
-        .unwrap()
+        .expect("system clock after the Unix epoch")
         .as_nanos();
     format!("{prefix}-{}-{nanos}", std::process::id())
 }
@@ -2689,14 +2726,17 @@ fn pg_ctl(dir: &Path, url: &str) -> Command {
 }
 
 fn run_pg(dir: &Path, url: &str, args: &[&str]) -> Output {
-    pg_ctl(dir, url).args(args).output().unwrap()
+    pg_ctl(dir, url)
+        .args(args)
+        .output()
+        .expect("run microwave-ctl against PostgreSQL")
 }
 
 fn pg_runtime() -> tokio::runtime::Runtime {
     tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()
-        .unwrap()
+        .expect("build tokio runtime")
 }
 
 /// Require a host PostgreSQL client tool when the test database is configured.
@@ -2705,6 +2745,10 @@ fn pg_runtime() -> tokio::runtime::Runtime {
 /// report success while skipping backup/restore/psql coverage. Set
 /// `MICROWAVE_TEST_SKIP_PG_CLIENT_TOOLS=1` to opt out explicitly on a host
 /// that only has Docker.
+#[expect(
+    clippy::print_stderr,
+    reason = "the skip notice belongs in the captured test log"
+)]
 fn pg_client_tool_available(tool: &str) -> bool {
     if std::process::Command::new(tool)
         .arg("--version")
@@ -2951,70 +2995,91 @@ fn postgres_keys_secrets_maintenance_and_check_config() {
         .expect("find org")
         .expect("org exists");
     runtime
-        .block_on(store.create_client(&org_row.id, &client, false, false))
+        .block_on(store.create_client(&org_row.id, &client, Validator::No, Admin::No))
         .expect("create client");
 
+    pg_assert_client_key_lifecycle(dir.path(), &url, &org, &client);
+    pg_assert_secret_lifecycle(dir.path(), &url, &secret_value);
+    pg_assert_maintenance_lifecycle(dir.path(), &url);
+    pg_assert_check_config_resolves_secrets(dir.path(), &url);
+}
+
+/// Round-trip one client key and assert the private key is returned on create
+/// but not needed afterwards.
+fn pg_assert_client_key_lifecycle(dir: &Path, url: &str, org: &str, client: &str) {
     let created = run_pg(
-        dir.path(),
-        &url,
-        &["add-client-key", &org, &client, "--key-name", "deploy"],
+        dir,
+        url,
+        &["add-client-key", org, client, "--key-name", "deploy"],
     );
     assert_success(&created);
-    assert!(stdout(&created).contains("BEGIN PRIVATE KEY"));
-    let listed = run_pg(dir.path(), &url, &["list-client-keys", &org, &client]);
-    assert_success(&listed);
-    assert!(stdout(&listed).contains("name: deploy"));
-    let deleted = run_pg(
-        dir.path(),
-        &url,
-        &["delete-client-key", &org, &client, "deploy"],
+    assert!(
+        stdout(&created).contains("BEGIN PRIVATE KEY"),
+        "add-client-key must print the private key once"
     );
+    let listed = run_pg(dir, url, &["list-client-keys", org, client]);
+    assert_success(&listed);
+    assert!(
+        stdout(&listed).contains("name: deploy"),
+        "list-client-keys must list the created key"
+    );
+    let deleted = run_pg(dir, url, &["delete-client-key", org, client, "deploy"]);
     assert_success(&deleted);
+}
 
+/// Set, read and remove one database secret.
+fn pg_assert_secret_lifecycle(dir: &Path, url: &str, secret_value: &str) {
     let set = run_pg(
-        dir.path(),
-        &url,
-        &["set-secret", "data_collector", "token", &secret_value],
+        dir,
+        url,
+        &["set-secret", "data_collector", "token", secret_value],
     );
     assert_success(&set);
-    let shown = run_pg(
-        dir.path(),
-        &url,
-        &["show-secret", "data_collector", "token"],
-    );
+    let shown = run_pg(dir, url, &["show-secret", "data_collector", "token"]);
     assert_success(&shown);
-    assert_eq!(stdout(&shown).trim(), secret_value);
-    let removed = run_pg(
-        dir.path(),
-        &url,
-        &["remove-secret", "data_collector", "token"],
+    assert_eq!(
+        stdout(&shown).trim(),
+        secret_value,
+        "show-secret must return the stored value"
     );
+    let removed = run_pg(dir, url, &["remove-secret", "data_collector", "token"]);
     assert_success(&removed);
+}
 
-    assert_success(&run_pg(dir.path(), &url, &["maintenance", "on"]));
-    let status = run_pg(dir.path(), &url, &["maintenance", "status"]);
+/// Toggle maintenance mode on and off and check the reported status.
+fn pg_assert_maintenance_lifecycle(dir: &Path, url: &str) {
+    assert_success(&run_pg(dir, url, &["maintenance", "on"]));
+    let status = run_pg(dir, url, &["maintenance", "status"]);
     assert_success(&status);
-    assert!(stdout(&status).contains("maintenance: on"));
-    assert_success(&run_pg(dir.path(), &url, &["maintenance", "off"]));
-    let status = run_pg(dir.path(), &url, &["maintenance", "status"]);
+    assert!(
+        stdout(&status).contains("maintenance: on"),
+        "maintenance status must report on"
+    );
+    assert_success(&run_pg(dir, url, &["maintenance", "off"]));
+    let status = run_pg(dir, url, &["maintenance", "status"]);
     assert_success(&status);
-    assert!(stdout(&status).contains("maintenance: off"));
+    assert!(
+        stdout(&status).contains("maintenance: off"),
+        "maintenance status must report off"
+    );
+}
 
-    // check-config resolves object-store credentials from PostgreSQL when
-    // they are absent from the config file.
+/// check-config resolves object-store credentials from PostgreSQL when they are
+/// absent from the config file.
+fn pg_assert_check_config_resolves_secrets(dir: &Path, url: &str) {
     let access = unique("pg-access");
     let secret = unique("pg-secret");
     assert_success(&run_pg(
-        dir.path(),
-        &url,
+        dir,
+        url,
         &["set-secret", "bookshelf", "access_key_id", &access],
     ));
     assert_success(&run_pg(
-        dir.path(),
-        &url,
+        dir,
+        url,
         &["set-secret", "bookshelf", "secret_access_key", &secret],
     ));
-    let config = dir.path().join("pg.toml");
+    let config = dir.join("pg.toml");
     std::fs::write(
         &config,
         format!(
@@ -3023,21 +3088,28 @@ fn postgres_keys_secrets_maintenance_and_check_config() {
              bucket = \"chef-cookbooks\"\n"
         ),
     )
-    .unwrap();
-    let checked = ctl(dir.path())
-        .args(["--config", config.to_str().unwrap(), "check-config"])
+    .expect("write PostgreSQL config");
+    let checked = ctl(dir)
+        .args([
+            "--config",
+            config.to_str().expect("config path is valid UTF-8"),
+            "check-config",
+        ])
         .output()
-        .unwrap();
+        .expect("run check-config");
     assert_success(&checked);
-    assert!(stdout(&checked).contains("ok: object_store s3"));
+    assert!(
+        stdout(&checked).contains("ok: object_store s3"),
+        "check-config must resolve the object store from PostgreSQL"
+    );
     assert_success(&run_pg(
-        dir.path(),
-        &url,
+        dir,
+        url,
         &["remove-secret", "bookshelf", "access_key_id"],
     ));
     assert_success(&run_pg(
-        dir.path(),
-        &url,
+        dir,
+        url,
         &["remove-secret", "bookshelf", "secret_access_key"],
     ));
 }
@@ -3061,7 +3133,7 @@ fn postgres_migrate_from_legacy_imports_a_sqlite_snapshot() {
             "bcrypt",
             "legacy-hash",
             "legacy-salt",
-            true,
+            Admin::Yes,
         )
         .unwrap();
     drop(store);
@@ -3142,7 +3214,7 @@ fn postgres_backup_and_restore_round_trip() {
             "bcrypt",
             "hash",
             "salt",
-            false,
+            Admin::No,
         ))
         .expect("create persisted user");
     drop(store);
@@ -3175,7 +3247,7 @@ fn postgres_backup_and_restore_round_trip() {
             "bcrypt",
             "hash",
             "salt",
-            false,
+            Admin::No,
         ))
         .expect("create transient user");
     drop(store);
@@ -3269,7 +3341,7 @@ fn postgres_tar_backup_and_restore_round_trip() {
             "bcrypt",
             "hash",
             "salt",
-            false,
+            Admin::No,
         ))
         .expect("create persisted user");
     drop(store);
@@ -3296,7 +3368,7 @@ fn postgres_tar_backup_and_restore_round_trip() {
             "bcrypt",
             "hash",
             "salt",
-            false,
+            Admin::No,
         ))
         .expect("create transient user");
     drop(store);
@@ -3331,11 +3403,11 @@ fn postgres_tar_backup_and_restore_round_trip() {
 fn write_tls_pair(dir: &Path) -> (std::path::PathBuf, std::path::PathBuf) {
     let certified =
         rcgen::generate_simple_self_signed(vec!["localhost".to_string(), "127.0.0.1".to_string()])
-            .unwrap();
+            .expect("generate self-signed certificate");
     let cert_path = dir.join("tls.crt");
     let key_path = dir.join("tls.key");
-    std::fs::write(&cert_path, certified.cert.pem()).unwrap();
-    std::fs::write(&key_path, certified.signing_key.serialize_pem()).unwrap();
+    std::fs::write(&cert_path, certified.cert.pem()).expect("write TLS certificate");
+    std::fs::write(&key_path, certified.signing_key.serialize_pem()).expect("write TLS key");
     (cert_path, key_path)
 }
 
@@ -3352,10 +3424,7 @@ fn check_config_accepts_a_tls_pair_without_printing_key_material() {
     let config = dir.path().join("microwave.toml");
     std::fs::write(
         &config,
-        format!(
-            "[server.tls]\ncert_path = {:?}\nkey_path = {:?}\n",
-            cert, key
-        ),
+        format!("[server.tls]\ncert_path = {cert:?}\nkey_path = {key:?}\n"),
     )
     .unwrap();
 
@@ -3409,10 +3478,7 @@ fn check_config_rejects_a_mismatched_tls_pair() {
     let config = first.path().join("microwave.toml");
     std::fs::write(
         &config,
-        format!(
-            "[server.tls]\ncert_path = {:?}\nkey_path = {:?}\n",
-            cert, key
-        ),
+        format!("[server.tls]\ncert_path = {cert:?}\nkey_path = {key:?}\n"),
     )
     .unwrap();
 
@@ -3441,13 +3507,14 @@ fn write_tenant_dump_strict_config(dir: &Path) -> PathBuf {
          region = \"eu-west-1\"\n\
          path_style = false\n",
     )
-    .unwrap();
+    .expect("write tenant config");
     config
 }
 
 #[cfg(unix)]
 fn set_tenant_credentials(dir: &Path, config: &Path) {
     create_superuser(dir);
+    let config_arg = config.to_str().expect("tenant config path is valid UTF-8");
     for (name, value) in [
         ("acme-prod.access_key", "acme-access"),
         ("acme-prod.secret_key", "acme-secret"),
@@ -3456,7 +3523,7 @@ fn set_tenant_credentials(dir: &Path, config: &Path) {
             dir,
             &[
                 "--config",
-                config.to_str().unwrap(),
+                config_arg,
                 "set-secret",
                 "object_store",
                 name,
@@ -3471,18 +3538,19 @@ fn extract_log_archive(archive: &Path, dir: &Path) -> toml::Value {
     let status = std::process::Command::new("tar")
         .args([
             "-xzf",
-            archive.to_str().unwrap(),
+            archive.to_str().expect("archive path is valid UTF-8"),
             "-C",
-            dir.to_str().unwrap(),
+            dir.to_str().expect("extract directory is valid UTF-8"),
         ])
         .status()
-        .unwrap();
+        .expect("run tar");
     assert!(
         status.success(),
         "tar failed to extract {}",
         archive.display()
     );
-    let text = std::fs::read_to_string(dir.join("config.toml")).unwrap();
+    let text =
+        std::fs::read_to_string(dir.join("config.toml")).expect("read extracted config.toml");
     toml::from_str(&text).expect("config.toml parses as TOML")
 }
 
@@ -3611,7 +3679,7 @@ fn gather_logs_without_a_tenant_map_still_parses() {
     assert!(
         organizations.is_none_or(|organizations| organizations
             .as_table()
-            .is_some_and(|table| table.is_empty())),
+            .is_some_and(toml::map::Map::is_empty)),
         "a config without a tenant map must not gain an organizations table"
     );
 }

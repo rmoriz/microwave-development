@@ -1,11 +1,21 @@
+//! Default organization policy tests: containers, groups, ACL matrices and the
+//! `_default` environment that `create_organization` installs.
+
 use microwave_authz::{create_organization, Permission};
-use microwave_store::{SqliteStore, StoreError};
+use microwave_store::{Admin, SqliteStore, StoreError, Validator};
 
 #[tokio::test]
 async fn creates_default_containers_groups_and_acls() {
     let store = SqliteStore::open_in_memory().unwrap();
     let creator = store
-        .create_user("root", "root@example.com", "bcrypt", "hash", "salt", true)
+        .create_user(
+            "root",
+            "root@example.com",
+            "bcrypt",
+            "hash",
+            "salt",
+            Admin::Yes,
+        )
         .unwrap();
     let org = create_organization(
         &store,
@@ -44,7 +54,14 @@ async fn creates_default_containers_groups_and_acls() {
 async fn default_environment_inherits_the_environments_container_acl() {
     let store = SqliteStore::open_in_memory().unwrap();
     let creator = store
-        .create_user("root", "root@example.com", "bcrypt", "hash", "salt", true)
+        .create_user(
+            "root",
+            "root@example.com",
+            "bcrypt",
+            "hash",
+            "salt",
+            Admin::Yes,
+        )
         .unwrap();
     let org = create_organization(
         &store,
@@ -62,7 +79,9 @@ async fn default_environment_inherits_the_environments_container_acl() {
         .unwrap()
         .expect("default environment must exist");
     let clients = store.find_group(&org.id, "clients").unwrap().unwrap();
-    let client = store.create_client(&org.id, "node1", false, false).unwrap();
+    let client = store
+        .create_client(&org.id, "node1", Validator::No, Admin::No)
+        .unwrap();
     store
         .add_group_member(&clients.authz_id, &client.authz_id)
         .unwrap();
@@ -79,7 +98,7 @@ async fn default_environment_inherits_the_environments_container_acl() {
     // The creator and admins keep full control over the default environment.
     let admins = store.find_group(&org.id, "admins").unwrap().unwrap();
     let admin = store
-        .create_user("admin", "admin@example.com", "bcrypt", "h", "s", false)
+        .create_user("admin", "admin@example.com", "bcrypt", "h", "s", Admin::No)
         .unwrap();
     store
         .add_group_member(&admins.authz_id, &admin.authz_id)
@@ -100,7 +119,14 @@ async fn default_environment_inherits_the_environments_container_acl() {
 async fn roles_created_after_the_policy_inherit_the_roles_container_acl() {
     let store = SqliteStore::open_in_memory().unwrap();
     let creator = store
-        .create_user("root", "root@example.com", "bcrypt", "hash", "salt", true)
+        .create_user(
+            "root",
+            "root@example.com",
+            "bcrypt",
+            "hash",
+            "salt",
+            Admin::Yes,
+        )
         .unwrap();
     let org = create_organization(
         &store,
@@ -122,7 +148,9 @@ async fn roles_created_after_the_policy_inherit_the_roles_container_acl() {
         )
         .unwrap();
     let clients = store.find_group(&org.id, "clients").unwrap().unwrap();
-    let client = store.create_client(&org.id, "node1", false, false).unwrap();
+    let client = store
+        .create_client(&org.id, "node1", Validator::No, Admin::No)
+        .unwrap();
     store
         .add_group_member(&clients.authz_id, &client.authz_id)
         .unwrap();
@@ -143,28 +171,49 @@ async fn roles_created_after_the_policy_inherit_the_roles_container_acl() {
 fn acl_groups(store: &SqliteStore, authz_id: &str, permission: Permission) -> Vec<String> {
     store
         .get_acl_entries(authz_id)
-        .unwrap()
+        .expect("the target has an ACL")
         .into_iter()
         .find(|entry| entry.permission == permission)
-        .unwrap()
+        .expect("every permission has an ACL entry")
         .groups
 }
 
 fn acl_users(store: &SqliteStore, authz_id: &str, permission: Permission) -> Vec<String> {
     store
         .get_acl_entries(authz_id)
-        .unwrap()
+        .expect("the target has an ACL")
         .into_iter()
         .find(|entry| entry.permission == permission)
-        .unwrap()
+        .expect("every permission has an ACL entry")
         .users
+}
+
+/// Assert the groups that hold `permission` on a target, in store order.
+fn assert_acl_groups(
+    store: &SqliteStore,
+    authz_id: &str,
+    permission: Permission,
+    expected: &[&str],
+) {
+    assert_eq!(
+        acl_groups(store, authz_id, permission),
+        expected,
+        "unexpected groups for {permission:?}"
+    );
 }
 
 #[tokio::test]
 async fn applies_the_upstream_default_container_and_group_matrices() {
     let store = SqliteStore::open_in_memory().unwrap();
     let creator = store
-        .create_user("root", "root@example.com", "bcrypt", "hash", "salt", true)
+        .create_user(
+            "root",
+            "root@example.com",
+            "bcrypt",
+            "hash",
+            "salt",
+            Admin::Yes,
+        )
         .unwrap();
     let org = create_organization(
         &store,
@@ -186,53 +235,46 @@ async fn applies_the_upstream_default_container_and_group_matrices() {
     ] {
         assert!(acl_users(&store, &nodes.authz_id, permission).contains(&"root".to_string()));
     }
-    assert_eq!(
-        acl_groups(&store, &nodes.authz_id, Permission::Create),
-        vec!["admins", "clients", "users"]
+    assert_acl_groups(
+        &store,
+        &nodes.authz_id,
+        Permission::Create,
+        &["admins", "clients", "users"],
     );
     // Nodes stay at the upstream matrix: a client's write rights come from the
     // creator grant on the node it made.
-    assert_eq!(
-        acl_groups(&store, &nodes.authz_id, Permission::Update),
-        vec!["admins", "users"]
+    assert_acl_groups(
+        &store,
+        &nodes.authz_id,
+        Permission::Update,
+        &["admins", "users"],
     );
-    assert_eq!(
-        acl_groups(&store, &nodes.authz_id, Permission::Delete),
-        vec!["admins", "users"]
+    assert_acl_groups(
+        &store,
+        &nodes.authz_id,
+        Permission::Delete,
+        &["admins", "users"],
     );
 
     // Data is read-only for clients, as upstream; bag writes are ACEs on the
     // bag objects and arrive with the import or an admin.
     let data = store.find_container(&org.id, "data").unwrap().unwrap();
-    assert_eq!(
-        acl_groups(&store, &data.authz_id, Permission::Read),
-        vec!["admins", "clients", "users"]
+    assert_acl_groups(
+        &store,
+        &data.authz_id,
+        Permission::Read,
+        &["admins", "clients", "users"],
     );
     for permission in [Permission::Create, Permission::Update, Permission::Delete] {
-        assert_eq!(
-            acl_groups(&store, &data.authz_id, permission),
-            vec!["admins", "users"],
-            "{permission:?}"
-        );
+        assert_acl_groups(&store, &data.authz_id, permission, &["admins", "users"]);
     }
-    assert_eq!(
-        acl_groups(&store, &data.authz_id, Permission::Grant),
-        vec!["admins"]
-    );
+    assert_acl_groups(&store, &data.authz_id, Permission::Grant, &["admins"]);
 
     let clients = store.find_container(&org.id, "clients").unwrap().unwrap();
-    assert_eq!(
-        acl_groups(&store, &clients.authz_id, Permission::Read),
-        vec!["admins", "users"]
-    );
-    assert_eq!(
-        acl_groups(&store, &clients.authz_id, Permission::Delete),
-        vec!["admins", "users"]
-    );
-    assert_eq!(
-        acl_groups(&store, &clients.authz_id, Permission::Grant),
-        vec!["admins"]
-    );
+    for permission in [Permission::Read, Permission::Delete] {
+        assert_acl_groups(&store, &clients.authz_id, permission, &["admins", "users"]);
+    }
+    assert_acl_groups(&store, &clients.authz_id, Permission::Grant, &["admins"]);
 
     let admins = store.find_group(&org.id, "admins").unwrap().unwrap();
     let billing = store
@@ -243,30 +285,17 @@ async fn applies_the_upstream_default_container_and_group_matrices() {
         .find_group(&org.id, "public_key_read_access")
         .unwrap()
         .unwrap();
-    assert_eq!(
-        acl_groups(&store, &admins.authz_id, Permission::Grant),
-        vec!["admins"]
-    );
-    assert_eq!(
-        acl_groups(&store, &billing.authz_id, Permission::Read),
-        vec!["billing-admins"]
-    );
-    assert_eq!(
-        acl_groups(&store, &billing.authz_id, Permission::Update),
-        vec!["billing-admins"]
-    );
-    assert!(acl_groups(&store, &billing.authz_id, Permission::Create).is_empty());
-    assert!(acl_groups(&store, &billing.authz_id, Permission::Delete).is_empty());
-    assert!(acl_groups(&store, &billing.authz_id, Permission::Grant).is_empty());
-    assert_eq!(
-        acl_groups(&store, &public_key_read.authz_id, Permission::Read),
-        vec!["admins"]
-    );
-    assert_eq!(
-        acl_groups(&store, &public_key_read.authz_id, Permission::Update),
-        vec!["admins"]
-    );
-    assert!(acl_groups(&store, &public_key_read.authz_id, Permission::Create).is_empty());
+    assert_acl_groups(&store, &admins.authz_id, Permission::Grant, &["admins"]);
+    for permission in [Permission::Read, Permission::Update] {
+        assert_acl_groups(&store, &billing.authz_id, permission, &["billing-admins"]);
+    }
+    for permission in [Permission::Create, Permission::Delete, Permission::Grant] {
+        assert_acl_groups(&store, &billing.authz_id, permission, &[]);
+    }
+    for permission in [Permission::Read, Permission::Update] {
+        assert_acl_groups(&store, &public_key_read.authz_id, permission, &["admins"]);
+    }
+    assert_acl_groups(&store, &public_key_read.authz_id, Permission::Create, &[]);
 
     let org_acl = store.get_acl_entries(&org.authz_id).unwrap();
     let org_read = org_acl
@@ -280,7 +309,14 @@ async fn applies_the_upstream_default_container_and_group_matrices() {
 async fn clients_read_data_bags_but_do_not_write_them() {
     let store = SqliteStore::open_in_memory().unwrap();
     let creator = store
-        .create_user("root", "root@example.com", "bcrypt", "hash", "salt", true)
+        .create_user(
+            "root",
+            "root@example.com",
+            "bcrypt",
+            "hash",
+            "salt",
+            Admin::Yes,
+        )
         .unwrap();
     let org = create_organization(
         &store,
@@ -308,7 +344,9 @@ async fn clients_read_data_bags_but_do_not_write_them() {
 
     // And a real client is denied the write, but keeps read.
     let clients_group = store.find_group(&org.id, "clients").unwrap().unwrap();
-    let client = store.create_client(&org.id, "node1", false, false).unwrap();
+    let client = store
+        .create_client(&org.id, "node1", Validator::No, Admin::No)
+        .unwrap();
     store
         .add_group_member(&clients_group.authz_id, &client.authz_id)
         .unwrap();
@@ -329,7 +367,14 @@ async fn clients_read_data_bags_but_do_not_write_them() {
 async fn creates_global_read_access_and_server_admin_groups() {
     let store = SqliteStore::open_in_memory().unwrap();
     let creator = store
-        .create_user("root", "root@example.com", "bcrypt", "hash", "salt", true)
+        .create_user(
+            "root",
+            "root@example.com",
+            "bcrypt",
+            "hash",
+            "salt",
+            Admin::Yes,
+        )
         .unwrap();
     let org = create_organization(
         &store,
@@ -375,7 +420,14 @@ async fn creates_global_read_access_and_server_admin_groups() {
 async fn deleting_an_organization_removes_its_global_read_access_group_and_acl_rows() {
     let store = SqliteStore::open_in_memory().unwrap();
     let creator = store
-        .create_user("root", "root@example.com", "bcrypt", "hash", "salt", true)
+        .create_user(
+            "root",
+            "root@example.com",
+            "bcrypt",
+            "hash",
+            "salt",
+            Admin::Yes,
+        )
         .unwrap();
     let org = create_organization(
         &store,
@@ -391,10 +443,11 @@ async fn deleting_an_organization_removes_its_global_read_access_group_and_acl_r
         .find_global_group("acme_read_access_group")
         .unwrap()
         .expect("read access group");
-    assert!(!store
-        .get_acl_entries(&read_access.authz_id)
-        .unwrap()
-        .is_empty());
+    assert_ne!(
+        store.get_acl_entries(&read_access.authz_id).unwrap(),
+        Vec::<microwave_store::AclEntry>::new(),
+        "the read access group must carry ACL rows before the delete"
+    );
 
     store.delete_org(&org.id).unwrap();
 

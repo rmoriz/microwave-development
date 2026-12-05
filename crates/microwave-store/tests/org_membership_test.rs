@@ -1,3 +1,6 @@
+//! Listing and removing organization memberships.
+
+use microwave_store::Admin;
 use microwave_store::SqliteStore;
 
 #[test]
@@ -13,7 +16,7 @@ fn org_membership_can_be_listed_and_removed() {
             "bcrypt",
             "hash",
             "salt",
-            false,
+            Admin::No,
         )
         .unwrap();
 
@@ -25,7 +28,10 @@ fn org_membership_can_be_listed_and_removed() {
     store
         .remove_user_from_org(&org.id, &user.id, &user.username)
         .unwrap();
-    assert!(store.list_org_users(&org.id).unwrap().is_empty());
+    assert_eq!(
+        store.list_org_users(&org.id).unwrap(),
+        Vec::<microwave_store::User>::new()
+    );
     assert!(store
         .remove_user_from_org(&org.id, &user.id, &user.username)
         .is_err());
@@ -44,7 +50,7 @@ fn removing_an_org_member_also_removes_org_group_membership() {
             "bcrypt",
             "hash",
             "salt",
-            false,
+            Admin::No,
         )
         .unwrap();
     store.associate_user_org(&org.id, &user.id).unwrap();

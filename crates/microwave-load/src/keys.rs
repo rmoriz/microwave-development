@@ -9,6 +9,7 @@ use crate::fixture::{stamp, Fixture, KeyEntry, KeyKind};
 use crate::LoadError;
 use microwave_crypto::{generate_rsa_keypair, public_key_fingerprint};
 use microwave_store::ActorKeyRow;
+use std::fmt::Write as _;
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
@@ -17,7 +18,9 @@ use std::path::{Path, PathBuf};
 /// A generated actor key, in manifest order.
 #[derive(Debug, Clone)]
 pub struct ActorKey {
+    /// The manifest entry the keypair belongs to.
     pub entry: KeyEntry,
+    /// The PEM the manifest's key file is written with.
     pub private_key_pem: String,
 }
 
@@ -29,6 +32,16 @@ pub fn key_dir(manifest: &Path) -> PathBuf {
 }
 
 /// Generate a keypair per fixture entry and fill the `actor_keys` rows.
+///
+/// # Errors
+///
+/// [`LoadError::Crypto`] when a keypair cannot be generated or fingerprinted,
+/// and [`LoadError::Message`] when a keygen thread panicked.
+#[expect(
+    clippy::fn_params_excessive_bools,
+    reason = "public seed entry point; `shared` is the `--shared-key` flag and an enum \
+              would be a breaking change in this phase"
+)]
 pub fn generate(fixture: &mut Fixture, shared: bool) -> Result<Vec<ActorKey>, LoadError> {
     let entries = fixture.entries.clone();
     let pairs = if shared && !entries.is_empty() {
@@ -66,8 +79,7 @@ pub fn generate(fixture: &mut Fixture, shared: bool) -> Result<Vec<ActorKey>, Lo
 /// Generate `count` keypairs on a thread pool bounded by the CPU count.
 fn generate_parallel(count: usize) -> Result<Vec<(String, String)>, LoadError> {
     let workers = std::thread::available_parallelism()
-        .map(|count| count.get())
-        .unwrap_or(1)
+        .map_or(1, std::num::NonZero::get)
         .min(count.max(1));
     let mut slots = vec![None; count];
     let chunk = count.div_ceil(workers).max(1);
@@ -95,6 +107,11 @@ fn generate_parallel(count: usize) -> Result<Vec<(String, String)>, LoadError> {
 }
 
 /// Write the private keys next to `manifest` and the manifest itself `0600`.
+///
+/// # Errors
+///
+/// [`LoadError::Io`] when a directory, a key file or the manifest cannot be
+/// created, written, synced or chmodded.
 pub fn write_manifest(manifest: &Path, actors: &[ActorKey]) -> Result<(), LoadError> {
     if let Some(parent) = manifest
         .parent()
@@ -118,12 +135,13 @@ pub fn write_manifest(manifest: &Path, actors: &[ActorKey]) -> Result<(), LoadEr
         file.write_all(actor.private_key_pem.as_bytes())?;
         file.sync_all()?;
         fs::set_permissions(&path, fs::Permissions::from_mode(0o600))?;
-        lines.push_str(&format!(
-            "{} {} {}\n",
+        let _ = writeln!(
+            lines,
+            "{} {} {}",
             actor.entry.kind.as_str(),
             actor.entry.name,
             path.display()
-        ));
+        );
     }
 
     let mut file = OpenOptions::new()
@@ -141,15 +159,23 @@ pub fn write_manifest(manifest: &Path, actors: &[ActorKey]) -> Result<(), LoadEr
 /// One manifest line with its path and the private key already read.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct KeyFile {
+    /// What the entry stands for.
     pub kind: KeyKind,
+    /// Actor name the request is signed as.
     pub name: String,
     /// The path as the manifest spells it; a hand-written or moved manifest
     /// need not live in [`key_dir`].
     pub path: PathBuf,
+    /// The PEM read from `path`.
     pub private_key: String,
 }
 
 /// Read the manifest [`write_manifest`] produced.
+///
+/// # Errors
+///
+/// [`LoadError::Io`] when the manifest or one of the key files it names cannot
+/// be read, and [`LoadError::Message`] when a line is malformed.
 pub fn read_manifest(manifest: &Path) -> Result<Vec<KeyFile>, LoadError> {
     let text = fs::read_to_string(manifest)?;
     parse_manifest(&text)

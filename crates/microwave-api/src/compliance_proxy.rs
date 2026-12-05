@@ -23,8 +23,6 @@ use futures_util::StreamExt;
 use microwave_store::ActorType;
 use std::time::Duration;
 
-/// Automate profile responses are small JSON documents. Bound the relay so a
-/// misbehaving upstream cannot exhaust server memory.
 /// Streaming response cap for the compliance proxy.
 ///
 /// The body is relayed as a stream, so memory stays constant; the cap only
@@ -32,6 +30,8 @@ use std::time::Duration;
 const MAX_RESPONSE_BYTES: usize = 64 * 1_048_576;
 const DEFAULT_TOKEN_HEADER: &str = "x-data-collector-token";
 
+/// Build the router for the two organization-scoped compliance proxy
+/// spellings.
 pub fn routes() -> Router<AppState> {
     Router::new()
         .route(
@@ -75,7 +75,6 @@ async fn forward_profile(
     forward(state, auth, organization, owner, profile, headers, uri).await
 }
 
-#[allow(clippy::too_many_arguments)]
 async fn forward(
     state: AppState,
     auth: AuthContext,
@@ -329,7 +328,7 @@ fn upstream_url(
     {
         let mut segments = parsed
             .path_segments_mut()
-            .map_err(|_| ApiError::bad_request("invalid compliance proxy base URL"))?;
+            .map_err(|()| ApiError::bad_request("invalid compliance proxy base URL"))?;
         segments.pop_if_empty();
         segments.push("compliance");
         segments.push("profiles");

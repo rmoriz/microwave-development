@@ -24,11 +24,11 @@ pub const BOOKSHELF_SECRET_ACCESS_KEY: &str = "secret_access_key";
 pub const OTEL_SECRET_GROUP: &str = "otel";
 /// Name used for the OTLP header secret.
 pub const OTEL_SECRET_NAME: &str = "headers";
-/// Group used for the optional dedicated WebUI keypair.
+/// Group used for the optional dedicated `WebUI` keypair.
 pub const WEBUI_SECRET_GROUP: &str = "webui";
-/// Private half of the optional dedicated WebUI keypair.
+/// Private half of the optional dedicated `WebUI` keypair.
 pub const WEBUI_PRIVATE_KEY_NAME: &str = "private_key";
-/// Public half of the optional dedicated WebUI keypair.
+/// Public half of the optional dedicated `WebUI` keypair.
 pub const WEBUI_PUBLIC_KEY_NAME: &str = "public_key";
 
 /// Return the raw `kvpair` key for a secret.
@@ -38,11 +38,24 @@ pub fn secret_kv_key(group: &str, name: &str) -> String {
 
 impl SqliteStore {
     /// Read a secret value, if it has been set.
+    ///
+    /// The returned string is the raw secret; callers must not log or forward
+    /// it.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Sqlite`] when the underlying key/value lookup fails.
     pub fn get_secret(&self, group: &str, name: &str) -> Result<Option<String>, StoreError> {
         self.get_kv(&secret_kv_key(group, name))
     }
 
     /// Set or overwrite a secret value.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Invalid`] when `group` or `name` is empty or
+    /// contains a character outside `[A-Za-z0-9_-.]`, or when `value` is empty,
+    /// and [`StoreError::Sqlite`] when the write fails.
     pub fn set_secret(&self, group: &str, name: &str, value: &str) -> Result<(), StoreError> {
         validate_component("secret group", group)?;
         validate_component("secret name", name)?;
@@ -57,6 +70,13 @@ impl SqliteStore {
     /// Returns the value that is stored after the call: `value` when this call
     /// inserted it, or the existing value when another writer won the race.
     /// This makes first-start bootstrap safe across multiple HA replicas.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Invalid`] when `group` or `name` is empty or
+    /// contains a character outside `[A-Za-z0-9_-.]`, when `value` is empty, or
+    /// when the upsert reports no retained value, and [`StoreError::Sqlite`]
+    /// when the write itself fails.
     pub fn set_secret_if_absent(
         &self,
         group: &str,
@@ -96,6 +116,13 @@ impl SqliteStore {
 
     /// Remove a secret. Removing a missing secret is reported as `NotFound` so
     /// callers do not silently claim success.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Invalid`] when `group` or `name` is empty or
+    /// contains a character outside `[A-Za-z0-9_-.]`,
+    /// [`StoreError::NotFound`] when no such secret exists, and
+    /// [`StoreError::Sqlite`] when the delete fails.
     pub fn remove_secret(&self, group: &str, name: &str) -> Result<(), StoreError> {
         validate_component("secret group", group)?;
         validate_component("secret name", name)?;
@@ -112,6 +139,10 @@ impl SqliteStore {
     /// `updated_at` is RFC 3339 to the second, so the lexicographic `MAX` is
     /// also the newest write. `name_prefix` is matched after `secret:`, so
     /// callers pass the group including its colon (`"object_store:"`).
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Sqlite`] when the aggregate query fails.
     pub fn secret_stamp(&self, name_prefix: &str) -> Result<Option<String>, StoreError> {
         let pattern = format!("secret:{name_prefix}%");
         let connection = self.connection();
