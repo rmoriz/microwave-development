@@ -64,15 +64,15 @@ rather than `BestEffort`. These are starting defaults, not a capacity plan:
 | Component | Replicas | CPU request | Memory request | Memory limit | Persistent storage |
 |---|---:|---:|---:|---:|---|
 | Microwave | 3 | 100m | 128Mi | 512Mi | none (`emptyDir`) |
-| PostgreSQL (CNPG) | 3 | 100m | 256Mi | 1Gi | 10Gi each |
-| OpenSearch | 3 | 250m | 768Mi | 1536Mi | 10Gi each |
+| PostgreSQL (CNPG) | 3 | 100m | 256Mi | 2Gi | 10Gi each |
+| OpenSearch | 3 | 250m | 768Mi | 2Gi | 10Gi each |
 | Garage source | 3 | 50m | 128Mi | 1Gi | 10Gi data + 1Gi meta each |
 | Garage backup | 1 | 50m | 128Mi | 1Gi | 20Gi data + 1Gi meta |
 | Caddy | 2 | 25m | 32Mi | 128Mi | none |
 | Bootstrap/migration/pivotal Jobs | transient | 50m | 64Mi | 256Mi | none |
 
 The defaults sum to roughly **1.6 vCPU and 3.9 GiB of requests**, about
-**13.3 GiB of memory limits** (overcommitted) and **114 GiB of PVCs**. The Velero
+**17.75 GiB of memory limits** (burst ceilings, not reservations) and **114 GiB of PVCs**. The Velero
 and CloudNativePG operator subcharts add their own overhead; budget about
 1 vCPU and 1 GiB for them and the Kubernetes system pods, for roughly
 **2.6 vCPU and 5 GiB of requests** in total.

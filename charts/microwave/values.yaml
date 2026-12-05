@@ -84,7 +84,7 @@ postgres:
       cpu: 100m
       memory: 256Mi
     limits:
-      memory: 1Gi
+      memory: 2Gi
   tls:
     mode: verify-full
   sync:
@@ -121,7 +121,7 @@ opensearch:
       cpu: 250m
       memory: 768Mi
     limits:
-      memory: 1536Mi
+      memory: 2Gi
   opensearchJavaOpts: "-Xms512M -Xmx512M"
   securityConfig:
     enabled: false
