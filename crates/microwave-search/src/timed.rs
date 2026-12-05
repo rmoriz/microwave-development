@@ -134,7 +134,7 @@ impl SearchBackend for TimedSearch {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::search::{EmbeddedSearch, IndexKind, SearchQuery};
+    use crate::{EmbeddedSearch, IndexKind, SearchQuery};
 
     /// An empty store is enough: the embedded backend answers from the store.
     /// The guard stays with the caller so the directory outlives the store.

@@ -22,6 +22,7 @@ microwave-mail = { path = "../microwave-mail" }
 microwave-metrics = { path = "../microwave-metrics" }
 microwave-objectstore = { path = "../microwave-objectstore" }
 microwave-oauth = { path = "../microwave-oauth" }
+microwave-search = { path = "../microwave-search" }
 microwave-store = { path = "../microwave-store" }
 http.workspace = true
 http-body.workspace = true

@@ -1,12 +1,9 @@
 //! Search API, query parsing and pluggable search backends.
+//!
+//! The engine lives in `microwave-search`; this module keeps the HTTP
+//! handlers and the `AppState`-aware indexing wrappers.
 
-mod backend;
-mod expand;
-pub(crate) mod index;
-mod opensearch;
-mod query;
-mod reindex;
-mod timed;
+pub mod index;
 
 use crate::helpers::{base_url, container_authz, is_superuser, organization, require_permission};
 use crate::{ApiError, ApiVersion, AppState, AuthContext};
@@ -20,16 +17,14 @@ use serde::Deserialize;
 use serde_json::{json, Map, Value};
 use std::collections::HashMap;
 
-use backend::SearchRequest as BackendSearchRequest;
+use microwave_search::backend::SearchRequest as BackendSearchRequest;
 
-pub use backend::{
-    build_search_backend, EmbeddedSearch, IndexKind, IndexOutcome, SearchBackend, SearchDocument,
-    SearchError, SearchHits, SearchRequest,
+pub use microwave_search::reindex::{reindex, Purge, ReindexReport};
+pub use microwave_search::{
+    build_search_backend, EmbeddedSearch, IndexKind, IndexOutcome, OpenSearchBackend,
+    SearchBackend, SearchDocument, SearchError, SearchHits, SearchProvider, SearchQuery,
+    SearchRequest, TimedSearch,
 };
-pub use opensearch::{OpenSearchBackend, SearchProvider};
-pub use query::Query as SearchQuery;
-pub use reindex::{reindex, Purge, ReindexReport};
-pub use timed::TimedSearch;
 
 /// Backend page size used while walking the index in strict ACL mode.
 const SCAN_PAGE: usize = 1000;
@@ -145,7 +140,7 @@ async fn partial_search(
                 let value = entry
                     .partial_sources
                     .iter()
-                    .find_map(|source| expand::lookup_path(source, path))
+                    .find_map(|source| microwave_search::expand::lookup_path(source, path))
                     .cloned()
                     .unwrap_or(Value::Null);
                 data.insert(name.clone(), value);
@@ -207,7 +202,7 @@ async fn execute_search(
             .search
             .search(&request)
             .await
-            .map_err(crate::error::search_error_to_api)?;
+            .map_err(ApiError::from)?;
         return Ok(ExecutedSearch {
             total: hits.total,
             start,
@@ -241,7 +236,7 @@ async fn strict_search(
             actor_authz_id: None,
         })
         .await
-        .map_err(crate::error::search_error_to_api)?;
+        .map_err(ApiError::from)?;
     if first.ids.is_empty() || rows == 0 {
         return Ok(ExecutedSearch {
             total: first.total,
@@ -303,7 +298,7 @@ async fn strict_search(
                 actor_authz_id: None,
             })
             .await
-            .map_err(crate::error::search_error_to_api)?;
+            .map_err(ApiError::from)?;
     }
 
     Ok(ExecutedSearch {

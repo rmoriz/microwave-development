@@ -646,8 +646,8 @@ impl super::backend::SearchBackend for OpenSearchBackend {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::search::backend::SearchBackend;
-    use crate::search::query::Query;
+    use crate::backend::SearchBackend;
+    use crate::query::Query;
     use axum::extract::{Request, State};
     use axum::http::StatusCode;
     use axum::response::{IntoResponse, Response};

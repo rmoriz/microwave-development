@@ -5,9 +5,9 @@
 //! a remote `OpenSearch` or Elasticsearch cluster and returns matching IDs,
 //! which the API hydrates from the store.
 
-use crate::search::index;
-use crate::search::opensearch::{OpenSearchBackend, SearchProvider};
-use crate::search::query::Query;
+use crate::index;
+use crate::opensearch::{OpenSearchBackend, SearchProvider};
+use crate::query::Query;
 use async_trait::async_trait;
 use microwave_config::{SearchBackend as ConfiguredSearchBackend, SearchConfig};
 use microwave_store::{MetadataStore, Permission};

@@ -1,0 +1,26 @@
+[package]
+name = "microwave-search"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+async-trait.workspace = true
+axum.workspace = true
+microwave-api-types = { path = "../microwave-api-types" }
+microwave-config = { path = "../microwave-config" }
+microwave-metrics = { path = "../microwave-metrics" }
+microwave-store = { path = "../microwave-store" }
+reqwest.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+thiserror.workspace = true
+tokio.workspace = true
+tracing.workspace = true
+
+[dev-dependencies]
+tempfile.workspace = true
+
+[lints]
+workspace = true

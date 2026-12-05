@@ -22,7 +22,7 @@
 
 use super::backend::{IndexKind, SearchBackend, SearchDocument, SearchError};
 use super::index;
-use crate::ApiError;
+use microwave_api_types::ApiError;
 use microwave_store::{MetadataStore, Org};
 
 /// Summary of a completed reindex run.
@@ -222,7 +222,7 @@ fn api_error(error: ApiError) -> SearchError {
 #[cfg(test)]
 mod tests {
     use super::{reindex, Purge, ReindexReport};
-    use crate::search::{
+    use crate::{
         EmbeddedSearch, IndexKind, IndexOutcome, SearchBackend, SearchDocument, SearchError,
         SearchHits,
     };
@@ -291,10 +291,7 @@ mod tests {
             "recording"
         }
 
-        async fn search(
-            &self,
-            _request: &crate::search::SearchRequest,
-        ) -> Result<SearchHits, SearchError> {
+        async fn search(&self, _request: &crate::SearchRequest) -> Result<SearchHits, SearchError> {
             Ok(SearchHits {
                 total: 0,
                 ids: Vec::new(),

@@ -5,7 +5,7 @@
 //! (`child__=__value`). Objects also contribute their child key names as
 //! values under the parent path, matching the upstream expander.
 
-use crate::search::query::Fields;
+use crate::query::Fields;
 use serde_json::{Map, Value};
 
 const ATTRIBUTE_KEYS: [&str; 4] = ["default", "normal", "override", "automatic"];
@@ -138,7 +138,7 @@ pub(super) fn add_run_list_expansions(value: &Value, fields: &mut Fields) {
 }
 
 /// Looks up a dotted path inside a JSON object.
-pub(super) fn lookup_path<'a>(value: &'a Value, path: &[String]) -> Option<&'a Value> {
+pub fn lookup_path<'a>(value: &'a Value, path: &[String]) -> Option<&'a Value> {
     if path.is_empty() {
         return None;
     }
