@@ -377,7 +377,7 @@ Add a short "Crate boundaries" paragraph to `AGENTS.md` naming the four new crat
 
 - [ ] **Step 2: Run the full gates**
 
-Run: `cargo fmt --all --check`, `cargo clippy --workspace --all-targets`, `cargo test --workspace`, `scripts/run-pedant.sh core`.
+Run: `cargo fmt --all --check`, `cargo clippy --workspace --all-targets`, `cargo test --workspace`, `python3 scripts/check-claims.py`, `scripts/run-pedant.sh core`.
 Expected: all green. If `scripts/run-pedant.sh core` needs services not available, record that and run the `microwave-api` integration suites instead; do not skip silently.
 
 - [ ] **Step 3: Re-run every measurement**

@@ -23,7 +23,7 @@ crate still rebuilds its dependent API crate. Splitting the library moved the
 compilation boundaries, not the expensive units.
 
 The reviewability goal did land: `microwave-api/src` fell from 24,979 to 17,313
-lines (about 31% smaller), and the MCP, search and limits internals now live in
+lines (about 31% smaller), and the search, limits and MCP internals now live in
 4,656 / 979 / 2,042-line crates with their own tests and no router or `AppState`
 dependency. `microwave-api` no longer has a direct `rmcp` or `schemars`
 dependency.

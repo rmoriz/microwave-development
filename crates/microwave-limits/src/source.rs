@@ -5,6 +5,7 @@ use axum::extract::Request;
 use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
 
 /// Whether `peer` matches a trusted-proxy entry (address, address:port or CIDR).
+#[doc(hidden)]
 pub fn proxy_matches(peer: SocketAddr, entry: &str) -> bool {
     if let Ok(address) = entry.parse::<SocketAddr>() {
         return address == peer;
@@ -93,6 +94,7 @@ fn peer_is_trusted(peer: SocketAddr, trusted: &[String]) -> bool {
 /// outside `trusted` is the client. For a trusted peer the rightmost untrusted
 /// `X-Forwarded-For` entry wins, so a header a client prepends cannot bypass
 /// the source bucket.
+#[doc(hidden)]
 pub fn client_ip(request: &Request, trusted: &[String]) -> Option<IpAddr> {
     let peer = peer(request)?;
     if !peer_is_trusted(peer, trusted) {

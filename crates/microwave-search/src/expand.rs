@@ -138,6 +138,7 @@ pub(super) fn add_run_list_expansions(value: &Value, fields: &mut Fields) {
 }
 
 /// Looks up a dotted path inside a JSON object.
+#[doc(hidden)]
 pub fn lookup_path<'a>(value: &'a Value, path: &[String]) -> Option<&'a Value> {
     if path.is_empty() {
         return None;

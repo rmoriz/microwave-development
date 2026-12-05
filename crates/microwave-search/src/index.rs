@@ -17,6 +17,7 @@ use std::collections::HashMap;
 /// A fully hydrated search entry. Entries are loaded from the store after the
 /// backend reports matching document IDs.
 #[derive(Debug)]
+#[doc(hidden)]
 pub struct SearchEntry {
     /// Store identifier (GUID) used as the `OpenSearch` `_id`.
     pub id: String,
@@ -74,6 +75,7 @@ pub(crate) async fn load_entries(
 /// # Errors
 ///
 /// Returns the store error wrapped as `500` when a document cannot be loaded.
+#[doc(hidden)]
 pub async fn load_entries_by_ids(
     store: &dyn MetadataStore,
     org_id: &str,
@@ -476,6 +478,7 @@ fn data_bag_item_entry(
 }
 
 /// The `404` error for an unknown search index name.
+#[doc(hidden)]
 pub fn unknown_index(index: &str) -> ApiError {
     ApiError::not_found(format!(
         "I don't know how to search for {index} data objects."
@@ -488,6 +491,7 @@ pub fn unknown_index(index: &str) -> ApiError {
 
 /// Best-effort index update for a node. Indexing failures are logged rather
 /// than failing the write, matching the upstream asynchronous indexer.
+#[doc(hidden)]
 pub async fn index_node(backend: &dyn SearchBackend, org: &Org, node: &StoredNode) {
     match node_document(&org.id, node) {
         Ok(document) => log_error(backend.index(&document).await.map(|_| ()), "node index"),
@@ -496,6 +500,7 @@ pub async fn index_node(backend: &dyn SearchBackend, org: &Org, node: &StoredNod
 }
 
 /// Best-effort index update for a role, environment or data-bag item.
+#[doc(hidden)]
 pub async fn index_object(
     backend: &dyn SearchBackend,
     org: &Org,
@@ -509,6 +514,7 @@ pub async fn index_object(
 }
 
 /// Best-effort index update for a client, loading its default public key.
+#[doc(hidden)]
 pub async fn index_client(
     store: &dyn MetadataStore,
     backend: &dyn SearchBackend,
@@ -530,6 +536,7 @@ pub async fn index_client(
 }
 
 /// Best-effort index update for a data bag item.
+#[doc(hidden)]
 pub async fn index_data_bag_item(backend: &dyn SearchBackend, org: &Org, item: &StoredDataBagItem) {
     match data_bag_item_document(&org.id, item) {
         Ok(document) => log_error(backend.index(&document).await.map(|_| ()), "data bag index"),
@@ -538,11 +545,13 @@ pub async fn index_data_bag_item(backend: &dyn SearchBackend, org: &Org, item: &
 }
 
 /// Best-effort removal of one document from an organization's index.
+#[doc(hidden)]
 pub async fn delete_document(backend: &dyn SearchBackend, org_id: &str, id: &str) {
     log_error(backend.delete(org_id, id).await, "search delete");
 }
 
 /// Best-effort removal of every document for an organization.
+#[doc(hidden)]
 pub async fn delete_organization(backend: &dyn SearchBackend, org_id: &str) {
     log_error(backend.delete_index(org_id).await, "search delete index");
 }

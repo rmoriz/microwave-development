@@ -310,6 +310,8 @@ fn search_error_detail(error: &SearchError) -> String {
         SearchError::BadRequest => "invalid health request".to_string(),
         SearchError::Response(message) => format!("invalid response: {message}"),
         SearchError::Configuration(message) => format!("configuration: {message}"),
+        // `SearchError` is `#[non_exhaustive]` in another crate; keep the
+        // fallback when a new variant is added.
         _ => "search backend error".to_string(),
     }
 }

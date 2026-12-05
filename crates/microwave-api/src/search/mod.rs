@@ -3,7 +3,7 @@
 //! The engine lives in `microwave-search`; this module keeps the HTTP
 //! handlers and the `AppState`-aware indexing wrappers.
 
-pub mod index;
+pub(crate) mod index;
 
 use crate::helpers::{base_url, container_authz, is_superuser, organization, require_permission};
 use crate::{ApiError, ApiVersion, AppState, AuthContext};

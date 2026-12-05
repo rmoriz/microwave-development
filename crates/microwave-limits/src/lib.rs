@@ -76,6 +76,7 @@ impl Drop for LimitPermit {
 
 impl LimitPermit {
     /// A permit that holds no capacity, used when limits are disabled.
+    #[doc(hidden)]
     pub fn empty() -> Self {
         Self {
             _permit: None,

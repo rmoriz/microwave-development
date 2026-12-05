@@ -5,7 +5,7 @@
 //! `rmcp`'s streamable HTTP service. The tools themselves live in
 //! `microwave-mcp`; this module owns the axum route and the request limits.
 
-pub use microwave_mcp::{McpApi, McpContext, McpServer};
+pub use microwave_mcp::{auth, context, McpApi, McpContext, McpServer};
 
 use crate::AppState;
 use axum::body::Body;

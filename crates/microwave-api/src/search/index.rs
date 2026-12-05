@@ -6,7 +6,7 @@ use crate::AppState;
 use microwave_search::IndexKind;
 use microwave_store::{Client, Org, StoredDataBagItem, StoredNode, StoredObject};
 
-pub use microwave_search::index::{load_entries_by_ids, unknown_index, SearchEntry};
+pub(crate) use microwave_search::index::{load_entries_by_ids, unknown_index, SearchEntry};
 
 /// Best-effort index update for a node.
 pub(crate) async fn index_node(state: &AppState, org: &Org, node: &StoredNode) {

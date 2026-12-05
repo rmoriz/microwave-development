@@ -9,4 +9,5 @@ mod tools;
 
 pub use api::McpApi;
 pub use context::McpContext;
+pub use server::service;
 pub use tools::McpServer;
