@@ -603,7 +603,18 @@ async fn authenticate_request(
     next: axum::middleware::Next,
 ) -> Response {
     let path = request.uri().path().to_string();
-    let mut response = authenticate_path(&path, state, request, next).await;
+    let headers = request.headers().clone();
+    let mut response = authenticate_path(&path, state.clone(), request, next).await;
+    // Upstream emits the deprecated API-info header from erchef, never from the
+    // nginx-served landing page or static assets.
+    if state.config.server.include_x_ops_api_info
+        && !is_static_asset_path(&path)
+        && !serves_landing_page(&path, &headers)
+    {
+        if let Ok(value) = HeaderValue::from_str(API_INFO_HEADER) {
+            response.headers_mut().insert("x-ops-api-info", value);
+        }
+    }
     // The same path may answer the page or the JSON API depending on the client
     // headers, so a shared cache has to key on them for the API branch as well
     // as for the page. Paths with their own upstream `location` never serve the
@@ -1581,6 +1592,16 @@ fn version_error(requested: &str) -> Response {
         "-1",
     )
 }
+
+/// Add the deprecated `X-Ops-API-Info` header when configured.
+///
+/// The landing page and static assets are served from nginx upstream, so they
+/// never carry erchef's header. Everything else, including authentication
+/// failures, does.
+const API_INFO_HEADER: &str = concat!(
+    "flavor=cs;version=12.0.0;microwave-server=",
+    env!("CARGO_PKG_VERSION")
+);
 
 fn with_version_header(
     mut response: Response,

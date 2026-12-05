@@ -1202,13 +1202,13 @@ verify = { kind = "file", path = "crates/microwave-api/src/groups.rs" }
 
 [[claim]]
 id = "gap-x-ops-api-info"
-summary = "The optional include_x_ops_api_info X-Ops-API-Info response header is not implemented."
+summary = "The deprecated X-Ops-API-Info response header is emitted when server.include_x_ops_api_info is enabled."
 area = "auth"
-status = "gap"
+status = "verified"
 surfaces = [
   { path = "TODO.md", needle = "X-Ops-API-Info" },
 ]
-verify = { kind = "file", path = "crates/microwave-api/src/middleware.rs" }
+verify = { kind = "grep", path = "crates/microwave-api/src/middleware.rs", pattern = "API_INFO_HEADER" }
 
 [[claim]]
 id = "gap-tantivy-backend"

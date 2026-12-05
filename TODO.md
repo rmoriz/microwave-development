@@ -83,7 +83,7 @@ This document tracks the end-to-end engineering checklist for reimplementing the
   - [x] Default to `0` when header omitted. <!-- verified: crates/microwave-api/src/middleware.rs:1335 -->
   - [x] Return `406 Not Acceptable` with `{"error":"invalid-x-ops-server-api-version","message":...,"min_version":0,"max_version":2}` when out of range `0..=2` or malformed. <!-- verified: crates/microwave-api/src/middleware.rs:1335 -->
   - [x] Attach `X-Ops-Server-API-Version` JSON header to all responses. <!-- verified: crates/microwave-api/src/middleware.rs:1359 -->
-- [x] Implement `X-Ops-API-Info` header support when configured (`include_x_ops_api_info`). <!-- claim:gap-x-ops-api-info -->
+- [x] Implement `X-Ops-API-Info` header support when configured (`include_x_ops_api_info`). <!-- verified: cargo test -p microwave-api --test api_info_header_test -->
 - [x] Implement multi-host `X-Forwarded-Host`, `X-Forwarded-For`, `X-Forwarded-Server` handling (`chef_wm_util:base_uri` parity). <!-- verified: crates/microwave-api/src/middleware.rs:107 -->
 - [x] Implement maintenance mode middleware (`503 Service Unavailable` when active, bypassing `/_status` and `/_stats`).
 - [x] Verify against `oc-chef-pedant/spec/api/header_spec.rb` and `server_api_version_spec.rb`. <!-- verified: docs/pedant-report.md:8 -->

@@ -2,7 +2,7 @@
 
 # Remaining work
 
-Open gaps: 18 (migration: 7, mail: 1, search: 3, ha: 2, auth: 2, tooling: 3)
+Open gaps: 17 (migration: 7, mail: 1, search: 3, ha: 2, auth: 1, tooling: 3)
 
 <a id="area-migration"></a>
 
@@ -111,12 +111,6 @@ Open gaps: 18 (migration: 7, mail: 1, search: 3, ha: 2, auth: 2, tooling: 3)
 **gap-ldap-fips** — No LDAP/AD bind and no FIPS-validated crypto mode.
 
 - `website/homepage/src/components/KnownGaps.astro`
-
-<a id="gap-x-ops-api-info"></a>
-
-**gap-x-ops-api-info** — The optional include_x_ops_api_info X-Ops-API-Info response header is not implemented.
-
-- `TODO.md`
 
 <a id="area-tooling"></a>
 

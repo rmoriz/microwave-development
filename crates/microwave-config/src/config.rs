@@ -1044,6 +1044,10 @@ pub struct ServerConfig {
     /// this populated when the listener is reachable solely through those
     /// proxies.
     pub trusted_proxies: Vec<String>,
+    /// Emit the deprecated `X-Ops-API-Info` response header with the server
+    /// flavor, API version and package version. Off by default; upstream only
+    /// sends it when `include_x_ops_api_info` is enabled.
+    pub include_x_ops_api_info: bool,
     /// Public origin clients use to reach this server, for example
     /// `https://chef.example.com`. Required when mail is enabled so
     /// password-reset links never depend on the unauthenticated `Host` header.
@@ -1060,6 +1064,7 @@ impl Default for ServerConfig {
             worker_threads: 0,
             default_orgname: None,
             trusted_proxies: Vec::new(),
+            include_x_ops_api_info: false,
             public_url: None,
             tls: TlsConfig::default(),
         }

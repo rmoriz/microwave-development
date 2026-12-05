@@ -132,6 +132,7 @@ tell it.
 | `server.public_url`<br/>`MW_SERVER__PUBLIC_URL` | Unset by default. Public origin used to build password-reset links and, with the local object store, `/bookshelf` blob links, e.g. `https://chef.example.com`. Required when mail is enabled. Must be an absolute origin with no credentials, path, query, or fragment. `https` is required except for loopback hosts, which may use `http`. |
 | `server.default_orgname`<br/>`MW_SERVER__DEFAULT_ORGNAME` | Unset by default. Rewrite upstream short paths (`/nodes`, `/search`, `/cookbooks`, …) to this organization. Signature verification still uses the client's original path. |
 | `server.trusted_proxies`<br/>`MW_SERVER__TRUSTED_PROXIES` | Empty by default. Comma-separated IPs/CIDRs/socket addresses allowed to set `X-Forwarded-Host`/`X-Forwarded-Proto`. Untrusted peers fall back to `Host`. |
+| `server.include_x_ops_api_info`<br/>`MW_SERVER__INCLUDE_X_OPS_API_INFO` | Default `false`. Emit the deprecated `X-Ops-API-Info` header (`flavor=cs;version=12.0.0;microwave-server=<package version>`) on API responses. Nginx-served static pages never carry it. |
 
 #### TLS
 

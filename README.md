@@ -87,7 +87,7 @@ model, and the dual-backend suites are described in the [parity page](https://rm
 The open inventory below is generated from `docs/claims.toml` and includes the three above:
 
 <!-- generated:remaining-work:start -->
-Open gaps: 18 (migration: 7, mail: 1, search: 3, ha: 2, auth: 2, tooling: 3). By area: [migration](docs/remaining-work.md#area-migration), [mail](docs/remaining-work.md#area-mail), [search](docs/remaining-work.md#area-search), [ha](docs/remaining-work.md#area-ha), [auth](docs/remaining-work.md#area-auth), [tooling](docs/remaining-work.md#area-tooling).
+Open gaps: 17 (migration: 7, mail: 1, search: 3, ha: 2, auth: 1, tooling: 3). By area: [migration](docs/remaining-work.md#area-migration), [mail](docs/remaining-work.md#area-mail), [search](docs/remaining-work.md#area-search), [ha](docs/remaining-work.md#area-ha), [auth](docs/remaining-work.md#area-auth), [tooling](docs/remaining-work.md#area-tooling).
 <!-- generated:remaining-work:end -->
 
 ## Migrate from Chef Infra Server
