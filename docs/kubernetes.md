@@ -66,19 +66,19 @@ rather than `BestEffort`. These are starting defaults, not a capacity plan:
 | Component | Replicas | CPU request | Memory request | Memory limit | Persistent storage |
 |---|---:|---:|---:|---:|---|
 | Microwave | 3 | 100m | 128Mi | 512Mi | none (`emptyDir`) |
-| PostgreSQL (CNPG) | 3 | 100m | 256Mi | 2Gi | 10Gi each |
-| OpenSearch | 3 | 250m | 768Mi | 2Gi | 10Gi each |
-| Garage source | 3 | 50m | 128Mi | 1Gi | 10Gi data + 1Gi meta each |
-| Garage backup | 1 | 50m | 128Mi | 1Gi | 20Gi data + 1Gi meta |
-| Envoy Gateway controller | 2 | 100m | 256Mi | 1Gi | none |
+| PostgreSQL (CNPG) | 3 | 100m | 128Mi | 2Gi | 10Gi each |
+| OpenSearch | 3 | 250m | 512Mi | 2Gi | 10Gi each |
+| Garage source | 3 | 50m | 64Mi | 1Gi | 10Gi data + 1Gi meta each |
+| Garage backup | 1 | 50m | 64Mi | 1Gi | 20Gi data + 1Gi meta |
+| Envoy Gateway controller | 1 | 100m | 256Mi | 1Gi | none |
 | Envoy proxy (Gateway) | 2 | 50m | 64Mi | 256Mi | none |
 | Bootstrap/migration/pivotal Jobs | transient | 50m | 64Mi | 256Mi | none |
 
-The defaults sum to roughly **1.9 vCPU and 4.5 GiB of requests**, about
-**20.25 GiB of memory limits** (burst ceilings, not reservations) and **114 GiB of PVCs**. The Velero
+The defaults sum to roughly **1.75 vCPU and 2.9 GiB of requests**, about
+**19 GiB of memory limits** (burst ceilings, not reservations) and **114 GiB of PVCs**. The Velero
 and CloudNativePG operator subcharts add their own overhead; budget about
 1 vCPU and 1 GiB for them and the Kubernetes system pods, for roughly
-**2.9 vCPU and 5.5 GiB of requests** in total.
+**2.75 vCPU and 3.9 GiB of requests** in total.
 
 - **Production HA minimum:** three worker nodes, each 4 vCPU / 8 GiB
   (12 vCPU / 24 GiB total) and roughly 130 GiB of storage for the default PVCs.

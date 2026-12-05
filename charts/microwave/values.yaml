@@ -82,7 +82,7 @@ postgres:
   resources:
     requests:
       cpu: 100m
-      memory: 256Mi
+      memory: 128Mi
     limits:
       memory: 2Gi
   tls:
@@ -119,7 +119,7 @@ opensearch:
   resources:
     requests:
       cpu: 250m
-      memory: 768Mi
+      memory: 512Mi
     limits:
       memory: 2Gi
   opensearchJavaOpts: "-Xms512M -Xmx512M"
@@ -169,7 +169,7 @@ garage:
   resources:
     requests:
       cpu: 50m
-      memory: 128Mi
+      memory: 64Mi
     limits:
       memory: 1Gi
   environment:
@@ -213,7 +213,7 @@ garagebackup:
   resources:
     requests:
       cpu: 50m
-      memory: 128Mi
+      memory: 64Mi
     limits:
       memory: 1Gi
   environment:
@@ -269,8 +269,10 @@ envoyGateway:
 gateway-helm:
   crds:
     enabled: true
+  # The Envoy Gateway controller is a control plane; one replica is enough
+  # unless you want controller-level HA. The Envoy proxies scale separately.
   deployment:
-    replicas: 2
+    replicas: 1
 
 certManager:
   enabled: false
