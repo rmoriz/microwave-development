@@ -200,14 +200,14 @@ This document tracks the end-to-end engineering checklist for reimplementing the
 ## Phase 4: Search & Indexing Subsystem (`microwave-search`)
 
 ### 4.1 Document Expansion (port of upstream `chef_index_expand`)
-- [x] Implement upstream attribute deep-merge (`chef_deep_merge.erl` parity) for node attribute precedence (`default` < `normal` < `override` < `automatic`). <!-- verified: crates/microwave-api/src/search/expand.rs:82 -->
-- [x] Implement JSON flattening/expansion into `content` tokens (`parent_child__=__value` + leaf `child__=__value`) with exact character escaping and word-break behavior. <!-- verified: crates/microwave-api/src/search/expand.rs:4 -->
-- [x] Implement special field expansion for nodes (`recipe`, `recipes`, `role`, `roles`, `run_list`, `chef_environment`, `policy_name`, `policy_group`), roles, environments, clients, and data bag items. <!-- verified: crates/microwave-api/src/search/index.rs -->
-- [x] Add metadata fields `X_CHEF_id_CHEF_X`, `X_CHEF_database_CHEF_X` (`chef_{org_id}`), `X_CHEF_type_CHEF_X`, and `data_bag`. <!-- verified: crates/microwave-api/src/search/index.rs:123 -->
+- [x] Implement upstream attribute deep-merge (`chef_deep_merge.erl` parity) for node attribute precedence (`default` < `normal` < `override` < `automatic`). <!-- verified: crates/microwave-search/src/expand.rs:82 -->
+- [x] Implement JSON flattening/expansion into `content` tokens (`parent_child__=__value` + leaf `child__=__value`) with exact character escaping and word-break behavior. <!-- verified: crates/microwave-search/src/expand.rs:4 -->
+- [x] Implement special field expansion for nodes (`recipe`, `recipes`, `role`, `roles`, `run_list`, `chef_environment`, `policy_name`, `policy_group`), roles, environments, clients, and data bag items. <!-- verified: crates/microwave-search/src/index.rs -->
+- [x] Add metadata fields `X_CHEF_id_CHEF_X`, `X_CHEF_database_CHEF_X` (`chef_{org_id}`), `X_CHEF_type_CHEF_X`, and `data_bag`. <!-- verified: crates/microwave-search/src/index.rs:123 -->
 - [x] Port all EUnit tests from `src/oc_erchef/apps/chef_index/test/chef_index_expand_tests.erl`. <!-- verified: cargo test -p microwave-api --test search_grammar_test --test search_test -->
 
 ### 4.2 Lucene Query Parser & Rewriter (port of upstream `chef_lucene.peg`)
-- [x] Implement PEG grammar matching `chef_lucene.peg`: <!-- verified: crates/microwave-api/src/search/query.rs:648 -->
+- [x] Implement PEG grammar matching `chef_lucene.peg`: <!-- verified: crates/microwave-search/src/query.rs:648 -->
   - [x] `*:*`, field queries `field:term`, phrase queries `field:"foo bar"`, range queries `field:[a TO b]` / `field:{a TO b}` (including `*` bounds rewritten to `\ufff0`), wildcards `*` and `?`, fuzzy `~`, boost `^`, boolean `AND`/`&&`/`OR`/`||`/`NOT`/`!`/`+`/`-`, nested parentheses. <!-- verified: cargo test -p microwave-api --test search_grammar_test -->
 - [x] Implement URI percent-decoding and query parameter validation (`start` >= 0, `rows` >= 0, empty `q=""` -> `400 Bad Request`). <!-- verified: crates/microwave-api/src/search/mod.rs:189 -->
 - [x] Port all EUnit tests from `src/oc_erchef/apps/chef_index/test/chef_lucene_tests.erl` and `chef_index_query_tests.erl`. <!-- verified: cargo test -p microwave-api --test search_grammar_test -->
@@ -218,7 +218,7 @@ This document tracks the end-to-end engineering checklist for reimplementing the
   - [x] Query AST to Tantivy query compiler (Term, Phrase, Wildcard/Regex, Range, Boolean, Boost). <!-- claim:gap-tantivy-backend -->
   - [x] Deterministic sorting by `X_CHEF_id_CHEF_X asc` and pagination (`start`, `rows`). <!-- claim:gap-tantivy-backend -->
 - [x] Implement **OpenSearch / Elasticsearch Backend**: <!-- verified: cargo test -p microwave-api --test opensearch_test --test opensearch_mapping_test -->
-  - [x] `/_bulk` indexing/deletion and `/_search` query execution matching `chef_opensearch.erl`. <!-- verified: crates/microwave-api/src/search/opensearch.rs -->
+  - [x] `/_bulk` indexing/deletion and `/_search` query execution matching `chef_opensearch.erl`. <!-- verified: crates/microwave-search/src/opensearch.rs -->
 - [x] Implement `inline` and `batch` indexing queue modes (`search_queue_mode`). <!-- claim:gap-search-queue-mode -->
 - [x] Implement `GET /organizations/:org/search` (list built-in indexes `client`, `environment`, `node`, `role` + all `data_bag` names in org). <!-- verified: cargo test -p microwave-api --test search_test -->
 - [x] Implement `GET /organizations/:org/search/:index` and `POST /organizations/:org/search/:index` (partial search extracting attribute path arrays from hydrated objects; return `404` if searching non-existent data bag). <!-- verified: cargo test -p microwave-api --test search_test -->

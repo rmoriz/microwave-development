@@ -1221,7 +1221,7 @@ surfaces = [
   { path = "TODO.md", needle = "Query AST to Tantivy" },
   { path = "TODO.md", needle = "Deterministic sorting" },
 ]
-verify = { kind = "file", path = "crates/microwave-api/src/search/backend.rs" }
+verify = { kind = "file", path = "crates/microwave-search/src/backend.rs" }
 
 [[claim]]
 id = "gap-search-queue-mode"
@@ -1231,7 +1231,7 @@ status = "gap"
 surfaces = [
   { path = "TODO.md", needle = "search_queue_mode" },
 ]
-verify = { kind = "file", path = "crates/microwave-api/src/search/index.rs" }
+verify = { kind = "file", path = "crates/microwave-search/src/index.rs" }
 
 [[claim]]
 id = "gap-knife-oauth-applications"
@@ -1564,7 +1564,7 @@ summary = "The MCP endpoint exposes 11 read and 8 write tools per organization."
 area = "deployment"
 status = "verified"
 surfaces = [ { path = "docs/deployment.md", needle = "11 read tools and 8 write tools" } ]
-verify = { kind = "file", path = "crates/microwave-api/src/mcp/tools.rs" }
+verify = { kind = "file", path = "crates/microwave-mcp/src/tools.rs" }
 
 [[claim]]
 id = "deploy-container-uid"
@@ -1775,7 +1775,7 @@ summary = "MCP requests are stateless JSON responses with no session id."
 area = "tooling"
 status = "verified"
 surfaces = [ { path = "docs/mcp.md", needle = "with_legacy_session_mode(false)" } ]
-verify = { kind = "grep", path = "crates/microwave-api/src/mcp/mod.rs", pattern = "with_legacy_session_mode\\(false\\)" }
+verify = { kind = "grep", path = "crates/microwave-mcp/src/server.rs", pattern = "with_legacy_session_mode\\(false\\)" }
 
 [[claim]]
 id = "mcp-guide-signature-bypass"
@@ -1791,7 +1791,7 @@ summary = "An inline configuration token wins over the mcp secret group."
 area = "tooling"
 status = "verified"
 surfaces = [ { path = "docs/mcp.md", needle = "Inline bearer token; wins over the secret." } ]
-verify = { kind = "grep", path = "crates/microwave-api/src/mcp/auth.rs", pattern = "entry.token" }
+verify = { kind = "grep", path = "crates/microwave-mcp/src/auth.rs", pattern = "entry.token" }
 
 [[claim]]
 id = "mcp-guide-401-challenge"
@@ -1799,7 +1799,7 @@ summary = "Missing or wrong MCP credentials return 401 with a Bearer challenge."
 area = "tooling"
 status = "verified"
 surfaces = [ { path = "docs/mcp.md", needle = "`WWW-Authenticate: Bearer`" } ]
-verify = { kind = "grep", path = "crates/microwave-api/src/mcp/auth.rs", pattern = "WWW_AUTHENTICATE" }
+verify = { kind = "grep", path = "crates/microwave-api/src/mcp/mod.rs", pattern = "WWW_AUTHENTICATE" }
 
 [[claim]]
 id = "mcp-guide-principal-errors"
@@ -1807,7 +1807,7 @@ summary = "A missing principal or a non-member principal returns 500 with a gene
 area = "tooling"
 status = "verified"
 surfaces = [ { path = "docs/mcp.md", needle = "exist returns `500`" } ]
-verify = { kind = "grep", path = "crates/microwave-api/src/mcp/auth.rs", pattern = "mcp principal does not exist" }
+verify = { kind = "grep", path = "crates/microwave-mcp/src/auth.rs", pattern = "mcp principal does not exist" }
 
 [[claim]]
 id = "mcp-guide-file-cap"
@@ -1815,7 +1815,7 @@ summary = "A cookbook upload call accepts at most 100 files."
 area = "tooling"
 status = "verified"
 surfaces = [ { path = "docs/mcp.md", needle = "At most 100 files per call." } ]
-verify = { kind = "grep", path = "crates/microwave-api/src/mcp/cookbook_upload.rs", pattern = "MAX_FILES: usize = 100" }
+verify = { kind = "grep", path = "crates/microwave-mcp/src/cookbook_upload.rs", pattern = "MAX_FILES: usize = 100" }
 
 [[claim]]
 id = "mcp-guide-result-cap"
@@ -1823,7 +1823,7 @@ summary = "Oversized MCP results fail with result exceeds max_result_bytes."
 area = "tooling"
 status = "verified"
 surfaces = [ { path = "docs/mcp.md", needle = "result exceeds\nmax_result_bytes`" } ]
-verify = { kind = "grep", path = "crates/microwave-api/src/mcp/tools.rs", pattern = "result exceeds max_result_bytes" }
+verify = { kind = "grep", path = "crates/microwave-mcp/src/tools.rs", pattern = "result exceeds max_result_bytes" }
 
 [[claim]]
 id = "mcp-guide-body-cap"
@@ -1831,7 +1831,7 @@ summary = "The HTTP body cap is derived from max_upload_bytes."
 area = "tooling"
 status = "verified"
 surfaces = [ { path = "docs/mcp.md", needle = "max_upload_bytes * 4 / 3 + 1 MiB" } ]
-verify = { kind = "grep", path = "crates/microwave-api/src/mcp/mod.rs", pattern = "max_upload_bytes.saturating_mul\\(4\\) / 3" }
+verify = { kind = "grep", path = "crates/microwave-mcp/src/server.rs", pattern = "max_upload_bytes.saturating_mul\\(4\\) / 3" }
 
 [[claim]]
 id = "mcp-guide-no-stdio"
@@ -1839,7 +1839,7 @@ summary = "Only Streamable HTTP is implemented; there is no stdio transport."
 area = "tooling"
 status = "verified"
 surfaces = [ { path = "docs/mcp.md", needle = "No stdio transport." } ]
-verify = { kind = "file", path = "crates/microwave-api/src/mcp/mod.rs" }
+verify = { kind = "file", path = "crates/microwave-mcp/src/server.rs" }
 
 [[claim]]
 id = "mcp-guide-secret-group"
@@ -1855,7 +1855,7 @@ summary = "writes = false removes the write tools from tools/list."
 area = "tooling"
 status = "verified"
 surfaces = [ { path = "docs/mcp.md", needle = "absent from `tools/list`" } ]
-verify = { kind = "grep", path = "crates/microwave-api/src/mcp/tools.rs", pattern = "if ctx.writes" }
+verify = { kind = "grep", path = "crates/microwave-mcp/src/tools.rs", pattern = "if ctx.writes" }
 
 [[claim]]
 id = "deb-pkg-build-script"
@@ -2396,7 +2396,7 @@ summary = "The limiter is process-local and replicas share no counter."
 area = "docs"
 status = "verified"
 surfaces = [ { path = "docs/request-limits.md", needle = "There is no shared counter" } ]
-verify = { kind = "grep", path = "crates/microwave-api/src/limits/mod.rs", pattern = "deliberately process-local" }
+verify = { kind = "grep", path = "crates/microwave-limits/src/lib.rs", pattern = "deliberately process-local" }
 
 [[claim]]
 id = "limits-guide-503-retry-after"
@@ -2412,7 +2412,7 @@ summary = "Retry-After is derived from the refill rate and is at least one secon
 area = "docs"
 status = "verified"
 surfaces = [ { path = "docs/request-limits.md", needle = "`ceil((1 - tokens) / rate_per_second)`" } ]
-verify = { kind = "grep", path = "crates/microwave-api/src/limits/bucket.rs", pattern = "\\(1.0 - self.tokens\\) / rate_per_second" }
+verify = { kind = "grep", path = "crates/microwave-limits/src/bucket.rs", pattern = "\\(1.0 - self.tokens\\) / rate_per_second" }
 
 [[claim]]
 id = "limits-guide-exemptions"
@@ -2428,7 +2428,7 @@ summary = "IPv6 clients are bucketed by their /64 and IPv4-mapped addresses fold
 area = "docs"
 status = "verified"
 surfaces = [ { path = "docs/request-limits.md", needle = "bucketed by their `/64`" } ]
-verify = { kind = "grep", path = "crates/microwave-api/src/limits/source.rs", pattern = ">> 64" }
+verify = { kind = "grep", path = "crates/microwave-limits/src/source.rs", pattern = ">> 64" }
 
 [[claim]]
 id = "limits-guide-forwarded-for"
@@ -2436,7 +2436,7 @@ summary = "A trusted peer is resolved from the rightmost untrusted X-Forwarded-F
 area = "docs"
 status = "verified"
 surfaces = [ { path = "docs/request-limits.md", needle = "read from the right" } ]
-verify = { kind = "grep", path = "crates/microwave-api/src/limits/source.rs", pattern = "forwarded.rsplit" }
+verify = { kind = "grep", path = "crates/microwave-limits/src/source.rs", pattern = "forwarded.rsplit" }
 
 [[claim]]
 id = "limits-guide-max-entries-floor"
