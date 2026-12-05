@@ -63,7 +63,7 @@ This document tracks the end-to-end engineering checklist for reimplementing the
 - [x] Implement transitive permission check (`actor_has_permission_on` and bulk permission check `actor_has_bulk_permission_on`) using `WITH RECURSIVE` CTEs. <!-- verified: cargo test -p microwave-store --test acl_test -->
 - [x] Implement default ACL inheritance when creating an object inside a container (copy container ACL + grant all 5 permissions to creator). <!-- verified: cargo test -p microwave-authz --test org_test -->
 - [x] Implement group membership management (`add_actor`, `remove_actor`, `add_group`, `remove_group`) with recursive cycle detection (`forbid_group_cycles`). <!-- verified: cargo test -p microwave-store --test acl_test -->
-- [x] Implement transitive group membership check (`/groups/:id/transitive_member/actors/:actor_id` semantics). <!-- claim:gap-transitive-member -->
+- [x] Implement transitive group membership check (`/groups/:id/transitive_member/actors/:actor_id` semantics). <!-- verified: cargo test -p microwave-api --test organization_auth_test transitive_group_membership_reaches_nested_groups -->
 - [x] Implement `DEFAULT_EC_EXPANDED_ORG` organization bootstrap policy in a single transaction: <!-- verified: crates/microwave-authz/src/org.rs:31 -->
   - [x] Create 12 default containers (`clients`, `containers`, `cookbooks`, `data`, `environments`, `groups`, `nodes`, `roles`, `sandboxes`, `policies`, `policy_groups`, `cookbook_artifacts`). <!-- verified: crates/microwave-authz/src/org.rs:8 -->
   - [x] Create default groups (`admins`, `billing-admins`, `clients`, `users`, `public_key_read_access`, `::{org}_read_access_group`, `::{org}_global_admins`). <!-- verified: crates/microwave-authz/src/org.rs:22 -->

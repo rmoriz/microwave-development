@@ -1192,13 +1192,13 @@ verify = { kind = "grep", path = "docs/deployment.md", pattern = "CHEF_SECRETS_D
 
 [[claim]]
 id = "gap-transitive-member"
-summary = "The /groups/:id/transitive_member endpoint is not implemented."
+summary = "The recursive transitive group-membership check is implemented in the store; the Bifrost-only /groups/:id/transitive_member route is not part of the chef-server API."
 area = "tooling"
-status = "gap"
+status = "verified"
 surfaces = [
   { path = "TODO.md", needle = "transitive_member" },
 ]
-verify = { kind = "file", path = "crates/microwave-api/src/groups.rs" }
+verify = { kind = "grep", path = "crates/microwave-store/src/membership.rs", pattern = "WITH RECURSIVE members" }
 
 [[claim]]
 id = "gap-x-ops-api-info"

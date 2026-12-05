@@ -146,3 +146,43 @@ async fn organization_routes_enforce_authorization() {
     let (status, _) = send(&app, "POST", "/organizations", body, "pivotal").await;
     assert_eq!(status, StatusCode::CREATED, "the superuser may create orgs");
 }
+
+/// The `/groups/:id/transitive_member` semantics are implemented as a
+/// recursive store check; nesting a group must reach its members.
+#[tokio::test]
+async fn transitive_group_membership_reaches_nested_groups() {
+    let state = support::state_with_pivotal();
+    let bob = support::add_user(&state, "bob", "bob@example.com", false);
+    let org = support::add_org(&state, "acme").await;
+    let users = state
+        .sqlite()
+        .find_group(&org.id, "users")
+        .unwrap()
+        .expect("the organization has a users group");
+    let child = state
+        .sqlite()
+        .create_group_for_org(&org.id, "child")
+        .unwrap();
+    let parent = state
+        .sqlite()
+        .create_group_for_org(&org.id, "parent")
+        .unwrap();
+
+    state
+        .sqlite()
+        .add_group_member(&child.authz_id, &bob.authz_id)
+        .unwrap();
+    state
+        .sqlite()
+        .add_group_child(&parent.authz_id, &child.authz_id)
+        .unwrap();
+
+    assert!(state
+        .sqlite()
+        .user_in_group(&parent.authz_id, &bob.authz_id)
+        .unwrap());
+    assert!(!state
+        .sqlite()
+        .user_in_group(&users.authz_id, &bob.authz_id)
+        .unwrap());
+}

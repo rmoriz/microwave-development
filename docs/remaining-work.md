@@ -2,7 +2,7 @@
 
 # Remaining work
 
-Open gaps: 17 (migration: 7, mail: 1, search: 3, ha: 2, auth: 1, tooling: 3)
+Open gaps: 16 (migration: 7, mail: 1, search: 3, ha: 2, auth: 1, tooling: 2)
 
 <a id="area-migration"></a>
 
@@ -127,12 +127,6 @@ Open gaps: 17 (migration: 7, mail: 1, search: 3, ha: 2, auth: 1, tooling: 3)
 **gap-mcp-audit** — MCP is experimental: no durable audit table, per-tool scopes, or token expiry.
 
 - `website/homepage/src/components/KnownGaps.astro`
-
-<a id="gap-transitive-member"></a>
-
-**gap-transitive-member** — The /groups/:id/transitive_member endpoint is not implemented.
-
-- `TODO.md`
 
 <!-- end of generated remaining work -->
 
