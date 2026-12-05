@@ -908,7 +908,7 @@ mod tests {
     /// Returns the base URL and the CA certificate in PEM form, so a test can
     /// install the CA in the platform trust store.
     #[cfg(all(unix, not(target_vendor = "apple")))]
-    async fn tls_bucket_server(status: u16) -> (String, String) {
+    fn tls_bucket_server(status: u16) -> (String, String) {
         use axum::http::StatusCode;
         use axum::Router;
         use rcgen::{
@@ -970,7 +970,7 @@ mod tests {
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn health_check_trusts_a_private_ca_from_the_platform_store() {
         let _network = NETWORK_TEST_LOCK.lock().await;
-        let (base_url, ca_pem) = tls_bucket_server(200).await;
+        let (base_url, ca_pem) = tls_bucket_server(200);
         let dir = tempfile::tempdir().unwrap();
         let ca_path = dir.path().join("ca.pem");
         std::fs::write(&ca_path, ca_pem).unwrap();

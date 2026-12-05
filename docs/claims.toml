@@ -1724,7 +1724,7 @@ summary = "reindex leaves stale documents unless --purge is passed."
 area = "deployment"
 status = "verified"
 surfaces = [ { path = "docs/deployment.md", needle = "Pass `--purge` to delete each visited organization" } ]
-verify = { kind = "grep", path = "crates/microwave-ctl/src/commands.rs", pattern = "pub fn reindex" }
+verify = { kind = "grep", path = "crates/microwave-ctl/src/commands.rs", pattern = "fn reindex" }
 
 [[claim]]
 id = "deploy-shutdown-grace"
