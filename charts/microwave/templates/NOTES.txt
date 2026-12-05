@@ -1,18 +1,28 @@
 Microwave Server installed.
 
-API endpoint: {{ include "microwave.scheme" . }}://{{ .Values.caddy.hosts.api }}
-S3 endpoint:  {{ include "microwave.scheme" . }}://{{ .Values.caddy.hosts.s3 }} (path-style)
-{{- if eq .Values.caddy.tls.mode "secret" }}
-TLS Secret:   {{ default (printf "%s-tls" (include "microwave.caddyName" .)) .Values.caddy.tls.secretName }} (must cover both hosts)
-{{- else if eq .Values.caddy.tls.mode "internal" }}
-TLS:          Caddy internal CA (self-signed)
+API endpoint: {{ include "microwave.scheme" . }}://{{ .Values.edge.hosts.api }}
+S3 endpoint:  {{ include "microwave.scheme" . }}://{{ .Values.edge.hosts.s3 }} (path-style)
+{{- if eq .Values.edge.tls.mode "secret" }}
+TLS Secret:   {{ include "microwave.edgeTLSSecretName" . }} (must cover both hosts)
+{{- else if eq .Values.edge.tls.mode "certManager" }}
+TLS:          cert-manager Certificate {{ include "microwave.edgeName" . }} -> {{ include "microwave.edgeTLSSecretName" . }}
 {{- end }}
+
+Gateway:
+  kubectl -n {{ .Release.Namespace }} get gateway {{ include "microwave.edgeName" . }}
+  kubectl -n {{ .Release.Namespace }} get httproute
 
 PostgreSQL cluster:
   kubectl -n {{ .Release.Namespace }} get cluster {{ include "microwave.postgresName" . }}
 
 Pivotal superuser material is in Secret {{ include "microwave.pivotalSecretName" . }} and is
 reconciled into the metadata store by the post-install/post-upgrade Job.
+
+{{- if not .Values.envoyGateway.install }}
+Note: envoyGateway.install=false. The Gateway API CRDs and the Envoy Gateway
+controller must already be installed, and the GatewayClass
+"{{ .Values.edge.gatewayClassName }}" must exist.
+{{- end }}
 
 GitOps warning: `helm template` cannot use `lookup`, so set
   secrets.mode=existing
@@ -23,23 +33,14 @@ charts/microwave/README.md. `secrets.mode=generate` is for `helm install` and
 Uninstall leaves the Garage, CloudNativePG and Velero CRDs behind; remove them
 with `kubectl delete crd` if you mean to remove the operators.
 
-{{- if eq .Values.caddy.tls.mode "internal" }}
-WARNING: caddy.tls.mode=internal; the edge serves a self-signed certificate.
-Set caddy.tls.mode=secret (with caddy.tls.secretName) or caddy.tls.mode=certManager
-for production.
-{{- end }}
-{{- if eq .Values.caddy.tls.mode "disabled" }}
-WARNING: caddy.tls.mode=disabled; the edge serves plain HTTP. This is for local
-or isolated development clusters only.
+{{- if eq .Values.edge.tls.mode "disabled" }}
+WARNING: edge.tls.mode=disabled; the Gateway serves plain HTTP. This is for
+local or isolated development clusters only.
 {{- end }}
 
-{{- if and (not .Values.velero.enabled) .Values.backup.velero.enabled }}
-Note: velero.enabled=false with backup.velero.enabled=true renders a Schedule for
-an existing Velero. Its CRDs must already be installed. Set
-backup.velero.enabled=false when no Velero exists at all.
-{{- end }}
-
-{{- if and .Values.garage.enabled .Values.caddy.enabled }}
-Source Garage is reachable at {{ include "microwave.scheme" . }}://{{ .Values.caddy.hosts.s3 }}. If pods cannot
-hairpin to the LoadBalancer, set microwave.hostAliases to the Caddy Service IP.
+{{- if and .Values.garage.enabled .Values.edge.enabled (not .Values.external.objectStore.enabled) }}
+The source Garage is reachable through the Gateway at
+{{ include "microwave.scheme" . }}://{{ .Values.edge.hosts.s3 }}. The hostname must resolve to
+the Envoy proxy Service; on a local cluster set microwave.hostAliases to that
+Service IP if DNS does not cover it.
 {{- end }}

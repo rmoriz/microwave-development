@@ -1,6 +1,6 @@
 apiVersion: v2
 name: microwave
-description: HA Microwave Server with CloudNativePG, OpenSearch, Garage, Caddy and Velero
+description: HA Microwave Server with CloudNativePG, OpenSearch, Garage, Envoy Gateway and Velero
 type: application
 version: 0.1.0
 appVersion: "0.8.0"
@@ -18,6 +18,10 @@ dependencies:
     version: 0.10.7
     repository: https://garagehq.deuxfleurs.fr/_helm
     condition: garagebackup.enabled
+  - name: gateway-helm
+    version: 1.10.0
+    repository: oci://docker.io/envoyproxy
+    condition: envoyGateway.install
   - name: opensearch
     version: 3.11.0
     repository: https://opensearch-project.github.io/helm-charts/

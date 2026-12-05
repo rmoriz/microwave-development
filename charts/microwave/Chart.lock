@@ -8,11 +8,14 @@ dependencies:
 - name: garage
   repository: https://garagehq.deuxfleurs.fr/_helm
   version: 0.10.7
+- name: gateway-helm
+  repository: oci://docker.io/envoyproxy
+  version: 1.10.0
 - name: opensearch
   repository: https://opensearch-project.github.io/helm-charts/
   version: 3.11.0
 - name: velero
   repository: https://vmware-tanzu.github.io/helm-charts
   version: 12.2.5
-digest: sha256:ecd799f14565fc38c43d4ee9ba14885ad3fe3611865765d8045f56846657c6a1
-generated: "2026-12-04T20:13:33.327235+01:00"
+digest: sha256:ea2f94ba402c914727da7d60415c93411c417b9cce996fedeb091c752990ddad
+generated: "2026-12-05T18:03:05.678573+01:00"

@@ -70,7 +70,7 @@ microwave-garage-credentials
 {{- end }}
 
 {{- define "microwave.scheme" -}}
-{{- if eq .Values.caddy.tls.mode "disabled" }}http{{ else }}https{{ end }}
+{{- if eq .Values.edge.tls.mode "disabled" }}http{{ else }}https{{ end }}
 {{- end }}
 
 {{- define "microwave.opensearchURL" -}}
@@ -85,7 +85,7 @@ microwave-garage-credentials
 {{- if .Values.external.objectStore.enabled }}
 {{- required "external.objectStore.endpoint is required when external.objectStore.enabled=true" .Values.external.objectStore.endpoint }}
 {{- else }}
-{{- printf "%s://%s" (include "microwave.scheme" .) .Values.caddy.hosts.s3 }}
+{{- printf "%s://%s" (include "microwave.scheme" .) .Values.edge.hosts.s3 }}
 {{- end }}
 {{- end }}
 
@@ -101,8 +101,12 @@ microwave-garage-credentials
 {{- printf "%s-config" (include "microwave.fullname" .) }}
 {{- end }}
 
-{{- define "microwave.caddyName" -}}
-{{- printf "%s-caddy" (include "microwave.fullname" .) }}
+{{- define "microwave.edgeName" -}}
+{{- printf "%s-edge" (include "microwave.fullname" .) | trunc 63 | trimSuffix "-" }}
+{{- end }}
+
+{{- define "microwave.edgeTLSSecretName" -}}
+{{- default (printf "%s-tls" (include "microwave.edgeName" .)) .Values.edge.tls.secretName }}
 {{- end }}
 
 {{- define "microwave.serviceAccountName" -}}
@@ -116,8 +120,8 @@ data_dir = {{ .Values.microwave.dataDir | quote }}
 [server]
 bind = "0.0.0.0:8000"
 worker_threads = {{ .Values.config.server.workerThreads }}
-public_url = {{ default (printf "%s://%s" (include "microwave.scheme" .) .Values.caddy.hosts.api) .Values.config.server.publicUrl | quote }}
-trusted_proxies = {{ .Values.caddy.trustedProxyCIDRs | toJson }}
+public_url = {{ default (printf "%s://%s" (include "microwave.scheme" .) .Values.edge.hosts.api) .Values.config.server.publicUrl | quote }}
+trusted_proxies = {{ .Values.edge.trustedProxyCIDRs | toJson }}
 {{- with .Values.config.server.defaultOrgname }}
 default_orgname = {{ . | quote }}
 {{- end }}

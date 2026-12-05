@@ -1453,7 +1453,7 @@ operator step. The object keys are identical, so the copy is a straight move.
 ### Kubernetes (Helm)
 
 `charts/microwave` installs the topology above with CloudNativePG, OpenSearch,
-Garage and Caddy, plus a Velero backup plane. It is the Kubernetes counterpart
+Garage and Envoy Gateway (Gateway API), plus a Velero backup plane. It is the Kubernetes counterpart
 to `examples/docker-postgres-opensearch-garage`.
 
 - Three Microwave replicas over one CNPG cluster. A `pre-upgrade` hook applies
@@ -1463,7 +1463,7 @@ to `examples/docker-postgres-opensearch-garage`.
   a Job; the server's own bootstrap remains the install path.
 - OpenSearch runs with the security plugin disabled (the server has no auth or
   CA setting) behind a default-deny NetworkPolicy, and is never exposed.
-- The source Garage S3 endpoint is the public Caddy host, because it appears in
+- The source Garage S3 endpoint is the public Gateway host, because it appears in
   presigned `/bookshelf` URLs. The chart README covers LB hairpin and
   `hostAliases`.
 - Multi-replica Microwave is still the experimental HA topology described in

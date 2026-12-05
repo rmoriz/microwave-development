@@ -100,33 +100,31 @@ test_pivotal_reconcile() {  render default
   assert_has sync 'name: test-microwave-pivotal-sync'
 }
 
-test_caddy() {
+test_edge_gateway() {
   render default
-  render_only caddy templates/caddy/deployment.yaml
-  render_only caddycfg templates/caddy/configmap.yaml
-  render_only caddysvc templates/caddy/service.yaml
-  render_only caddypdb templates/caddy/pdb.yaml
-  assert_count caddy 'replicas: 2' 1
-  assert_has caddy 'name: test-microwave-caddy'
-  assert_has caddy 'checksum/caddyfile'
-  assert_has caddycfg 'reverse_proxy test-microwave:8000'
-  assert_has caddycfg 'reverse_proxy microwave-garage:3900'
-  assert_has caddycfg 'X-Forwarded-Proto'
-  assert_has caddycfg 'X-Forwarded-Host'
-  assert_has caddycfg 'tls internal'
-  assert_has caddysvc 'type: LoadBalancer'
-  assert_has caddysvc 'externalTrafficPolicy: Cluster'
-  assert_has caddypdb 'maxUnavailable: 1'
+  render_only edge templates/edge/gateway.yaml
+  render_only api templates/edge/httproute-api.yaml
+  render_only s3 templates/edge/httproute-s3.yaml
+  assert_has edge 'kind: Gateway'
+  assert_has edge 'kind: EnvoyProxy'
+  assert_has edge 'gatewayClassName: eg'
+  assert_has edge 'replicas: 2'
+  assert_has edge 'port: 443'
+  assert_has edge 'certificateRefs:'
+  assert_has edge 'name: test-microwave-edge-tls'
+  assert_has api 'sectionName: api'
+  assert_has api 'name: test-microwave'
+  assert_has s3 'sectionName: s3'
+  assert_has s3 'name: microwave-garage'
+  assert_has default 'https://s3.example.com'
 }
 
-test_caddy_disabled() {
-  render plain --set caddy.tls.mode=disabled --set caddy.service.type=NodePort
-  render_only plaincfg templates/caddy/configmap.yaml --set caddy.tls.mode=disabled
-  render_only plainsvc templates/caddy/service.yaml --set caddy.tls.mode=disabled --set caddy.service.type=NodePort
-  assert_has plaincfg 'http://chef.example.com:8080'
-  assert_not plaincfg 'tls /etc/caddy/tls'
-  assert_not plaincfg 'tls internal'
-  assert_not plainsvc 'port: 443'
+test_edge_http() {
+  render plain --set edge.tls.mode=disabled --set edge.service.type=NodePort
+  render_only edgeplain templates/edge/gateway.yaml --set edge.tls.mode=disabled --set edge.service.type=NodePort
+  assert_has edgeplain 'port: 80'
+  assert_has edgeplain 'protocol: HTTP'
+  assert_not edgeplain 'certificateRefs'
   assert_has plain 'http://s3.example.com'
   assert_has plain 'MW_OBJECT_STORE__ENDPOINT'
 }
@@ -295,7 +293,7 @@ test_matrix() {
   render nonet --set networkPolicy.enabled=false
   assert_not nonet 'kind: NetworkPolicy'
 
-  render certmanager --set caddy.tls.mode=certManager --set certManager.enabled=true
+  render certmanager --set edge.tls.mode=certManager --set certManager.enabled=true
   assert_has certmanager 'kind: Certificate'
 
   render sync --set pivotal.sync.enabled=true

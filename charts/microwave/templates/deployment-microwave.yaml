@@ -107,7 +107,7 @@ spec:
             - name: MW_CONFIG
               value: {{ .Values.microwave.configPath }}
             - name: MW_SERVER__TRUSTED_PROXIES
-              value: {{ join "," .Values.caddy.trustedProxyCIDRs | quote }}
+              value: {{ join "," .Values.edge.trustedProxyCIDRs | quote }}
             - name: MW_DATABASE__BASE_URL
               valueFrom:
                 secretKeyRef:

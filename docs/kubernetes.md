@@ -3,8 +3,8 @@
 The [`charts/microwave`](https://github.com/rmoriz/microwave-development/blob/main/charts/microwave/README.md)
 chart is the Kubernetes form of the shared-backend topology in
 [Deployment](./deployment.md#9-ha-layout): stateless Microwave replicas in
-front of CloudNativePG, OpenSearch and Garage, with Caddy as the edge and a
-Velero backup plane.
+front of CloudNativePG, OpenSearch and Garage, with Envoy Gateway (Gateway API)
+as the edge and a Velero backup plane.
 
 The chart is opinionated and self-contained. One release installs the
 server, its three backends, the edge, the backup Garage, the operators it uses
@@ -18,9 +18,9 @@ has not been load-validated. The chart does not change that caveat; see
 ## How it works
 
 ```text
-clients ──TLS──> Caddy ×2 ──> Microwave ×3 ──> PostgreSQL ×3 (CNPG)
-                    │              ├─────────> OpenSearch ×3
-                    └──> Garage ×3 │
+clients ──TLS──> Envoy Gateway ──> Microwave ×3 ──> PostgreSQL ×3 (CNPG)
+                       (Gateway API)       ├─────────> OpenSearch ×3
+                    └──> Garage ×3          │
                                    └─────────> Garage backup ×1  <── Velero,
                                                           CNPG Barman, rclone
 ```
@@ -35,13 +35,15 @@ clients ──TLS──> Caddy ×2 ──> Microwave ×3 ──> PostgreSQL ×3 
   lock, so replicas can start concurrently.
 - **OpenSearch** is a derived three-node index. The security plugin is disabled
   because the server has no search-auth configuration; the cluster is not routed
-  by Caddy and a NetworkPolicy allows 9200 only from Microwave.
+  by the Gateway and a NetworkPolicy allows 9200 only from Microwave.
 - **Garage** is the source S3 store: three nodes, one zone per pod,
   `replication_factor = 3`. The bootstrap Job waits for the nodes, assigns the
-  layout through the admin API and creates the bucket and keys. Caddy exposes the
-  S3 API because the endpoint appears in presigned `/bookshelf` URLs.
-- **Caddy** is the only public component and forwards `Host`,
-  `X-Forwarded-Host`, `X-Forwarded-Proto` and `X-Forwarded-For`.
+  layout through the admin API and creates the bucket and keys. The Gateway
+  exposes the S3 API because the endpoint appears in presigned `/bookshelf` URLs.
+- **Envoy Gateway** is the only public component. The chart renders a Gateway
+  API `Gateway` with API/S3 listeners, two `HTTPRoute`s and an `EnvoyProxy`
+  with two proxy replicas. It preserves `Host` and sets the `X-Forwarded-*`
+  headers; the TLS Secret is reloaded by Envoy Gateway's SDS.
 - **Backups**: Velero backs up Kubernetes objects; CloudNativePG archives WAL
   and base backups to a second, single-node Garage; an `rclone` CronJob mirrors
   the cookbook bucket; OpenSearch is rebuilt with `microwave-ctl reindex`.
@@ -68,14 +70,15 @@ rather than `BestEffort`. These are starting defaults, not a capacity plan:
 | OpenSearch | 3 | 250m | 768Mi | 2Gi | 10Gi each |
 | Garage source | 3 | 50m | 128Mi | 1Gi | 10Gi data + 1Gi meta each |
 | Garage backup | 1 | 50m | 128Mi | 1Gi | 20Gi data + 1Gi meta |
-| Caddy | 2 | 25m | 32Mi | 128Mi | none |
+| Envoy Gateway controller | 2 | 100m | 256Mi | 1Gi | none |
+| Envoy proxy (Gateway) | 2 | 50m | 64Mi | 256Mi | none |
 | Bootstrap/migration/pivotal Jobs | transient | 50m | 64Mi | 256Mi | none |
 
-The defaults sum to roughly **1.6 vCPU and 3.9 GiB of requests**, about
-**17.75 GiB of memory limits** (burst ceilings, not reservations) and **114 GiB of PVCs**. The Velero
+The defaults sum to roughly **1.9 vCPU and 4.5 GiB of requests**, about
+**20.25 GiB of memory limits** (burst ceilings, not reservations) and **114 GiB of PVCs**. The Velero
 and CloudNativePG operator subcharts add their own overhead; budget about
 1 vCPU and 1 GiB for them and the Kubernetes system pods, for roughly
-**2.6 vCPU and 5 GiB of requests** in total.
+**2.9 vCPU and 5.5 GiB of requests** in total.
 
 - **Production HA minimum:** three worker nodes, each 2 vCPU / 4 GiB
   (6 vCPU / 12 GiB total) and roughly 130 GiB of storage for the default PVCs.
@@ -97,15 +100,15 @@ that per-node figure, not three times it.
 Prerequisites: Kubernetes 1.29+, Helm 3.14+/4.x, a StorageClass, a TLS
 certificate covering both hostnames (or cert-manager), and three or more nodes
 for failure tolerance. Pods must be able to reach the S3 LoadBalancer address
-(hairpin) or `microwave.hostAliases` must map it to the Caddy Service.
+(hairpin) or `microwave.hostAliases` must map it to the Envoy proxy Service.
 
 ```sh
 helm dependency build charts/microwave
 helm install microwave charts/microwave -n microwave --create-namespace \
-  --set caddy.tls.mode=secret \
-  --set caddy.hosts.api=chef.example.com \
-  --set caddy.hosts.s3=s3.example.com \
-  --set caddy.tls.secretName=chef-example-tls \
+  --set edge.tls.mode=secret \
+  --set edge.hosts.api=chef.example.com \
+  --set edge.hosts.s3=s3.example.com \
+  --set edge.tls.secretName=chef-example-tls \
   --atomic --wait --timeout 15m
 ```
 
@@ -119,7 +122,7 @@ Verify:
 kubectl -n microwave get pods
 kubectl -n microwave get cluster microwave-microwave-postgres
 kubectl -n microwave get backupstoragelocation default       # Available
-kubectl -n microwave port-forward svc/microwave-microwave-caddy 8080:80
+kubectl -n microwave get svc -l gateway.envoyproxy.io/owning-gateway-name=microwave-microwave-edge
 curl -H 'Host: chef.example.com' http://127.0.0.1:8080/_status
 ```
 
@@ -146,9 +149,9 @@ regular resources.
 For Docker Desktop or kind, use plain HTTP on the edge and reduced storage:
 
 ```yaml
-caddy:
+edge:
   service: {type: NodePort}
-  hosts: {api: localhost, s3: mw-microwave-caddy}
+  hosts: {api: localhost, s3: s3.local}
   tls: {mode: disabled}
 postgres: {instances: 3, storage: {size: 2Gi}}
 opensearch: {singleNode: false, replicas: 3, persistence: {size: 2Gi}}
@@ -161,9 +164,9 @@ garagebackup:
 objectStore: {capacityBytes: 1610612736}
 ```
 
-The S3 host must be the Caddy Service name (`<release>-microwave-caddy`) so the
-server reaches it through the ClusterIP. Use 4 vCPU and 8 GiB; `tls.mode=disabled`
-is for local clusters only.
+The S3 host must resolve to the Envoy proxy Service. Map `s3.local` to its
+ClusterIP with `microwave.hostAliases` after install (the chart README shows the
+commands). Use 4 vCPU and 8 GiB; `tls.mode=disabled` is for local clusters only.
 
 ## Limits worth knowing
 
@@ -172,6 +175,7 @@ is for local clusters only.
 - OpenSearch runs without authentication and is internal-only; do not expose it.
 - The backup Garage is a single node in the same cluster. Copy it off-site for
   real disaster recovery.
-- `helm uninstall` leaves the Garage, CNPG and Velero CRDs behind.
+- `helm uninstall` leaves the Garage, CNPG, Velero, Gateway API and Envoy Gateway
+CRDs behind.
 - Readiness requires PostgreSQL and the object store, not OpenSearch: a search
   outage degrades search but keeps the API serving.

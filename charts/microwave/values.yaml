@@ -248,37 +248,35 @@ external:
   # Object-store credentials for external.* are read from this Secret.
   existingSecret: ""
 
+edge:
+  enabled: true
+  gatewayClassName: eg
+  hosts:
+    api: chef.example.com
+    s3: s3.example.com
+  tls:
+    mode: secret                  # secret | certManager | disabled
+    secretName: ""
+  replicas: 2
+  service:
+    type: LoadBalancer
+    annotations: {}
+  trustedProxyCIDRs: ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"]
+
+envoyGateway:
+  install: true                   # false = use an existing Envoy Gateway
+
+gateway-helm:
+  crds:
+    enabled: true
+  deployment:
+    replicas: 2
+
 certManager:
   enabled: false
   issuerRef:
     name: letsencrypt
     kind: ClusterIssuer
-
-caddy:
-  enabled: true
-  replicas: 2
-  image:
-    repository: caddy
-    tag: "2.10-alpine"
-    pullPolicy: IfNotPresent
-  hosts:
-    api: chef.example.com
-    s3: s3.example.com
-  tls:
-    mode: internal
-    secretName: ""
-    email: ""
-  trustedProxyCIDRs: ["10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"]
-  service:
-    type: LoadBalancer
-    externalTrafficPolicy: Cluster
-    annotations: {}
-  resources:
-    requests:
-      cpu: 25m
-      memory: 32Mi
-    limits:
-      memory: 128Mi
 
 jobs:
   resources:

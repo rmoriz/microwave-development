@@ -6,7 +6,7 @@ Status: proposed
 ## Intent
 
 Deliver one Helm chart, `charts/microwave`, that installs a production-shaped
-Microwave Server deployment with PostgreSQL, OpenSearch, Garage, a Caddy edge,
+Microwave Server deployment with PostgreSQL, OpenSearch, Garage, an Envoy Gateway edge,
 and a backup plane (Velero plus a dedicated non-HA Garage), with every
 application tier able to lose a replica. The chart is the Kubernetes counterpart
 to `examples/docker-postgres-opensearch-garage` and follows the topology in
@@ -16,14 +16,14 @@ The request came with three decisions already made:
 
 1. Backends provisioned operator-style (CloudNativePG) rather than hand-rolled
    PostgreSQL clustering.
-2. Caddy as the bundled reverse proxy, not an Ingress controller.
+2. Envoy Gateway + Gateway API as the edge, not an Ingress controller.
 3. Velero does not need to be HA; backups land in a **second, non-HA Garage**.
 
 ## Goals
 
 - One `helm install` produces a working stack: 3 Microwave replicas, CNPG
   PostgreSQL (3 instances), OpenSearch (3 nodes), source Garage (3 nodes),
-  Caddy (2 replicas), backup Garage (1 node), Velero (1 server), backup CRs.
+  Envoy Gateway (Gateway API; two proxy replicas), backup Garage (1 node), Velero (1 server), backup CRs.
 - The `pivotal` superuser's key and password are identical on every replica,
   created once, reconciled into the metadata store, and rotatable.
 - Every stateful component has a restore path that is documented and wired:
@@ -42,8 +42,8 @@ The request came with three decisions already made:
 - Multi-tenant object-store buckets (`object_store.organizations`); the chart
   sets one bucket per installation.
 - Upstream Chef Server migration. `microwave-migrate` remains an operator step.
-- A chart for the Cinc Console / WebUI. Caddy only fronts the Microwave API and
-  the Garage S3 endpoint.
+- A chart for the Cinc Console / WebUI. The Gateway only routes the Microwave
+  API and the Garage S3 endpoint.
 
 ## Anti-goals
 
@@ -92,14 +92,19 @@ These are facts the design must respect; each was verified in the repository.
 
 **Edge proxy**
 
-- **Bundled Caddy (chosen):** two replicas behind one `LoadBalancer` Service,
-  one Caddyfile, two hostnames. Self-contained, no cluster-wide install, easy
-  `X-Forwarded-*` control. TLS comes from an existing Secret or an optional
-  cert-manager `Certificate`.
-- **Ingress resources for an existing ingress-nginx:** more idiomatic in
-  clusters that already run a controller, but the chart then cannot be
-  installed standalone and the controller is an undeclared prerequisite.
-  Rejected as the default; the values leave room to add an Ingress mode later.
+- **Envoy Gateway + Gateway API (chosen):** the chart installs Envoy Gateway
+  (`gateway-helm`) or uses an existing controller, then renders a `Gateway`
+  with API/S3 listeners, two `HTTPRoute`s and an `EnvoyProxy` with two proxy
+  replicas. TLS Secrets are reloaded by Envoy Gateway's SDS; `Host` is
+  preserved for S3 SigV4; large uploads stream. It is heavier than a bundled
+  Caddyfile but removes the certificate-reload gap and is the standard
+  Gateway API path.
+- **Bundled Caddy:** one Caddyfile and two replicas; simplest and self-contained,
+  but file-based certificates are not hot-reloaded and the S3 proxy needs a
+  custom body limit. Rejected after the Gateway API decision.
+- **Ingress resources for an existing ingress-nginx:** controller-specific S3
+  annotations (body size, buffering) and an undeclared controller prerequisite.
+  Not chosen.
 
 **Backup plane**
 
@@ -118,8 +123,8 @@ These are facts the design must respect; each was verified in the repository.
                                    │  HTTPS
                                    ▼
                         ┌─────────────────────┐
-                        │  Caddy ×2 (LB svc)  │  api.example.com
-                        │                     │  s3.example.com (path-style)
+                        │ Envoy Gateway       │  api.example.com
+                        │ (Gateway API)       │  s3.example.com (path-style)
                         └─────────┬───────────┘
                      ┌────────────┴─────────────┐
                      ▼                          ▼
@@ -170,11 +175,11 @@ chart dependencies.
   hard to validate, and would make `values.schema.json` meaningless. Secrets
   arrive through `MW_*` environment variables (`MW_DATABASE__URL`,
   `MW_OBJECT_STORE__*`), never through the ConfigMap.
-- `MW_SERVER__TRUSTED_PROXIES` is rendered from `caddy.trustedProxyCIDRs`,
+- `MW_SERVER__TRUSTED_PROXIES` is rendered from `edge.trustedProxyCIDRs`,
   default `10.0.0.0/8,172.16.0.0/12,192.168.0.0/16`. The Microwave port is
-  reachable only from Caddy (NetworkPolicy), so the default does not expose
+  reachable only from the Envoy proxy (NetworkPolicy), so the default does not expose
   header spoofing to the internet, and operators can narrow it.
-  `server.public_url` is set to `https://<caddy.hosts.api>` unless overridden.
+  `server.public_url` is set to `<scheme>://<edge.hosts.api>` unless overridden.
 - Probes: **liveness is an exec probe on `/version`**, never `/_status`, so a
   database or search outage cannot crashloop the whole Deployment. **Readiness
   and startup are exec probes that parse `/_status` and require
@@ -411,7 +416,7 @@ lists them.
   HA footprint. `discovery.seed_hosts` via the chart's headless Service.
 - `plugins.security.disabled: true` because of C8; `DISABLE_SECURITY_PLUGIN`
   and `DISABLE_INSTALL_DEMO_CONFIG` equivalent settings.
-- OpenSearch is **not** exposed by Caddy. A `NetworkPolicy` allows ingress only
+- OpenSearch is **not** exposed by the Gateway. A `NetworkPolicy` allows ingress only
   from the Microwave pods, the reindex Job and the OpenSearch pods themselves.
   This is the compensating control for the disabled security plugin; the README
   says so in one sentence.
@@ -428,7 +433,7 @@ lists them.
 
 - Dependency: the official `garage` chart (`garage/garage` 0.10.7, app v2.6.0),
   installed as the source instance with a **static `fullnameOverride`**
-  (`microwave-garage`) because the parent templates and Caddy need a
+  (`microwave-garage`) because the parent templates and the Gateway need a
   deterministic Service name; one release per namespace is the documented
   constraint.
 - `deployment.replicaCount: 3`, `garage.replicationFactor: "3"`,
@@ -473,15 +478,15 @@ lists them.
   anyway).
 - Health: the admin API's `GET /health` for readiness (bearer token from the
   Secret) and TCP 3900 for liveness.
-- A real S3 client-facing certificate is required (C6). Caddy terminates TLS;
+- A real S3 client-facing certificate is required (C6). The Gateway terminates TLS;
   in-cluster Microwave reaches Garage over plain HTTP at the ClusterIP and uses
   the public `https://s3.example.com` endpoint for presigned URLs. This means
-  server-side S3 calls also traverse Caddy (documented; it keeps one endpoint
+  server-side S3 calls also traverse the Gateway (documented; it keeps one endpoint
   everywhere, which is what presigned URLs demand).
 - That last point needs a working path from a pod to the LoadBalancer. The
   default is `externalTrafficPolicy: Cluster` (not `Local`) plus reliance on LB
   hairpin, which works on the common cloud LBs. Where hairpin is unavailable,
-  `microwave.hostAliases` maps `s3.<host>` to the Caddy Service IP, and the
+  `microwave.hostAliases` maps `s3.<host>` to the Envoy proxy Service IP, and the
   README shows the two-line values change. `externalTrafficPolicy: Local` is
   offered but documented as incompatible with the hairpin default. Egress to
   the LoadBalancer is allowed by the NetworkPolicy explicitly.
@@ -497,7 +502,7 @@ lists them.
 - It reuses the parent chart's `garagenodes` CRD with
   `kubernetesSkipCrd: true` and `noClusterRole: true`; the namespaced Role is
   granted per instance by the subchart.
-- Not exposed outside the cluster; Caddy has no route to it. Only Velero, CNPG,
+- Not exposed outside the cluster; the Gateway has no route to it. Only Velero, CNPG,
   the OpenSearch snapshot repo (if enabled) and the rclone CronJob reach it.
 - `nodeSelector`/`nodeAffinity` value so operators can pin it to a different
   node (and ideally a different storage class) than the source Garage. Default
@@ -510,31 +515,27 @@ lists them.
   cluster. Off-site export is an operator step (rclone to external S3 or
   Garage's own replication to a second site).
 
-### Caddy (edge)
+### Envoy Gateway (edge)
 
-- `Deployment` with `replicas: 2`, `PodDisruptionBudget: minAvailable: 1`,
-  hostname spread, one `LoadBalancer` Service on 80/443.
-  `externalTrafficPolicy: Cluster` is the default because the pods themselves
-  must reach the S3 hostname through the LB; `Local` is a values opt-in and the
-  README states that it needs a `hostAliases` fallback.
-- Caddyfile rendered from values:
-  - `{$API_HOST}` → `reverse_proxy microwave:8000` with
-    `header_up X-Forwarded-Host {host}`, `X-Forwarded-Proto {scheme}`,
-    `X-Forwarded-For {remote_host}`, and `Host` preserved.
-  - `{$S3_HOST}` → `reverse_proxy garage:3900`, only when the bundled source
-    Garage is enabled (an external object store is not proxied).
-  - `encode`, request-body limits, and access logs to stdout.
-- TLS: `caddy.tls.mode: secret` (default) mounts an existing TLS Secret for both
-  hostnames; `caddy.tls.mode: certManager` renders an optional
-  `cert-manager.io/v1 Certificate` (`certManager.enabled`), which requires the
-  operator to have cert-manager; `caddy.tls.mode: internal` uses Caddy's local CA
-  for tests only (clients will not trust it, and presigned URLs break without a
-  trusted cert).
+- Dependency: `gateway-helm` 1.10.0 installs Envoy Gateway and the Gateway API
+  CRDs when `envoyGateway.install=true`; otherwise the cluster must already run
+  a compatible controller and the `eg` GatewayClass. One Envoy Gateway per
+  cluster.
+- `Gateway` with two listeners (API and S3) and `HTTPRoute`s to the Microwave
+  Service 8000 and Garage 3900. The S3 listener/route render only when the
+  bundled source Garage is enabled (an external object store is not proxied).
+- `EnvoyProxy` CR with `replicas: 2` and a Service whose type comes from
+  `edge.service.type`; the proxy gets explicit CPU/memory requests.
+- TLS: `edge.tls.mode: secret` references an existing Secret for both hostnames;
+  `certManager` renders a `cert-manager.io/v1 Certificate`; `disabled` serves
+  plain HTTP for local clusters. Envoy Gateway watches the Secret and reloads
+  the certificate through SDS, so no pod restart is needed.
+- The Gateway preserves `Host` (S3 SigV4) and sets `X-Forwarded-*`;
+  `edge.trustedProxyCIDRs` is rendered into `server.trusted_proxies`.
 - No session affinity; Microwave is stateless (C1).
-- The Deployment carries a `checksum/caddyfile` annotation, so a Caddyfile change
-  rolls the pods; no admin/reload endpoint is exposed.
-- Readiness: `GET /` with `Host: <api host>` expecting a 2xx/3xx from the
-  landing page or API, depending on `caddy.healthHost`; liveness: TCP 443.
+- The Envoy proxy runs in the same namespace as the `Gateway` by default; the
+  Microwave and Garage NetworkPolicies allow its `gateway.envoyproxy.io/
+  owning-gateway-*` labels.
 
 ### Velero (backup plane)
 
@@ -581,8 +582,8 @@ timestamp, wait for the primary, then start Microwave, then reindex.
 ### NetworkPolicy
 
 - Default-deny ingress per component, with explicit allows:
-  Caddy ← anywhere (80/443); Microwave ← Caddy only (8000) plus
-  kubelet probes; Garage source ← Caddy (3900), Microwave (3900), bootstrap Job,
+  Envoy proxy ← anywhere (80/443); Microwave ← Envoy proxy only (8000) plus
+  kubelet probes; Garage source ← Envoy proxy (3900), Microwave (3900), bootstrap Job,
   rclone (3900), peers (3901); Garage backup ← Velero, CNPG, bootstrap, rclone;
   OpenSearch ← Microwave, reindex Job, peers; PostgreSQL ← Microwave, Jobs,
   CNPG peers. Egress default-allow in phase 1, tightened in phase 3 only where
@@ -652,14 +653,18 @@ garagebackup:                    # second instance, official chart values
   deployment: {replicaCount: 1}
   garage: {replicationFactor: "1", singleNode: true, kubernetesSkipCrd: true, noClusterRole: true}
   persistence: {meta: {}, data: {}}
-caddy:
-  replicas: 2
+edge:
+  enabled: true
+  gatewayClassName: eg
   hosts: {api, s3}
-  tls: {mode, secretName, email}
+  tls: {mode: secret|certManager|disabled, secretName}
   trustedProxyCIDRs: [10.0.0.0/8, 172.16.0.0/12, 192.168.0.0/16]
-  service: {type: LoadBalancer, externalTrafficPolicy: Cluster, annotations}
+  replicas: 2
+  service: {type: LoadBalancer, annotations}
+envoyGateway: {install: true}
+gateway-helm: {crds: {enabled: true}, deployment: {replicas: 2}}
 microwave:
-  hostAliases: []                # e.g. [{ip: <caddy svc IP>, hostnames: [s3.example.com]}]
+  hostAliases: []                # e.g. [{ip: <envoy proxy svc IP>, hostnames: [s3.local]}]
 backup:
   velero: {enabled: true, schedule: "0 1 * * *", ttl: "720h"}
   sourceGarage: {enabled: true, schedule: "0 * * * *", image}
@@ -674,7 +679,7 @@ networkPolicy: {enabled}
 
 ```
 charts/microwave/
-  Chart.yaml            # deps: cnpg (alias), garage, garagebackup (alias), opensearch, velero
+  Chart.yaml            # deps: cloudnative-pg, garage, garagebackup, gateway-helm, opensearch, velero
   Chart.lock
   crds/garagenodes.deuxfleurs.fr.yaml   # installed once; both Garage instances skip it
   values.yaml
@@ -692,7 +697,7 @@ charts/microwave/
     service-microwave.yaml
     pdb-*.yaml
     networkpolicy-*.yaml
-    caddy/{configmap,deployment,service,pdb}.yaml
+    edge/{gateway,httproute-api,httproute-s3}.yaml
     postgres/cluster.yaml
     backup/{schedule,rclone-cronjob}.yaml   # BSL comes from the velero subchart
     jobs/{migrate-config,migrate,pivotal-reconcile}.yaml   # migrate* are pre-upgrade hooks
@@ -702,7 +707,8 @@ charts/microwave/
 ```
 
 Dependencies are pinned: `cloudnative-pg` 0.29.2 (operator 1.30.2), `garage`
-0.10.7 (app v2.6.0), `opensearch` 3.11.0 (app 3.10.1), `velero` 12.2.5
+0.10.7 (app v2.6.0), `gateway-helm` 1.10.0, `opensearch` 3.11.0 (app 3.10.1),
+`velero` 12.2.5
 (app 1.18.2). `charts/microwave/charts/` is git-ignored; `Chart.lock` is
 committed and CI runs `helm dependency build`.
 
@@ -757,13 +763,13 @@ rendering and by targeted unit checks:
 | OpenSearch security disabled is a deliberate weakness. | No ingress route, default-deny NetworkPolicy, and a README warning. The long-term fix is a server config for TLS/auth (out of scope). |
 | CNPG/OpenSearch/Velero chart value shapes change between versions. | Dependencies pinned in `Chart.lock`; a single `values.yaml` surface isolates upstream keys; CI renders on every chart change. |
 | `lookup`-based generation is wrong under GitOps. | `secrets.mode: existing` is the documented path, and the README opens with the distinction. |
-| Chart installs CRDs (CNPG, Velero) that outlive `helm uninstall`. | README documents the leftover CRDs and the `kubectl delete crd` list; `NOTES.txt` repeats it. |
+| Chart installs CRDs (CNPG, Velero, Gateway API, Envoy Gateway) that outlive `helm uninstall`. | README documents the leftover CRDs and the `kubectl delete crd` list; `NOTES.txt` repeats it. |
 | 3 Microwave replicas + Jobs can exceed PostgreSQL `max_connections`. | `max_connections` computed from `replicas × pool_size` with headroom and surfaced in values; a template check fails render when the product exceeds the configured limit. |
 
 ## Phasing
 
 1. **Skeleton + stateless tier:** Chart.yaml/values/schema, helpers, credential
-   policy, Microwave Deployment (init gate)/Service/ConfigMap/PDB, Caddy, the
+   policy, Microwave Deployment (init gate)/Service/ConfigMap/PDB, Envoy Gateway, the
    pivotal Secret + reconcile Job, the migrate hook plus its revision ConfigMap,
    CNPG `Cluster`, NetworkPolicy basics. Render + lint green.
 2. **Garage tier:** source and backup StatefulSets, per-pod config rendering,

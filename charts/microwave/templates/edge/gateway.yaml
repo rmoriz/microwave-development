@@ -1,0 +1,110 @@
+{{- if .Values.edge.enabled }}
+apiVersion: gateway.envoyproxy.io/v1alpha1
+kind: EnvoyProxy
+metadata:
+  name: {{ include "microwave.edgeName" . }}
+  namespace: {{ .Release.Namespace }}
+  labels:
+    {{- include "microwave.labels" . | nindent 4 }}
+    app.kubernetes.io/component: edge
+spec:
+  provider:
+    type: Kubernetes
+    kubernetes:
+      envoyDeployment:
+        replicas: {{ .Values.edge.replicas }}
+        container:
+          resources:
+            requests:
+              cpu: 50m
+              memory: 64Mi
+            limits:
+              memory: 256Mi
+      envoyService:
+        type: {{ .Values.edge.service.type }}
+        {{- with .Values.edge.service.annotations }}
+        annotations:
+          {{- toYaml . | nindent 10 }}
+        {{- end }}
+---
+{{- if and .Values.certManager.enabled (eq .Values.edge.tls.mode "certManager") }}
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: {{ include "microwave.edgeName" . }}
+  labels:
+    {{- include "microwave.labels" . | nindent 4 }}
+    app.kubernetes.io/component: edge
+spec:
+  secretName: {{ include "microwave.edgeTLSSecretName" . }}
+  dnsNames:
+    - {{ .Values.edge.hosts.api | quote }}
+    - {{ .Values.edge.hosts.s3 | quote }}
+  issuerRef:
+    name: {{ .Values.certManager.issuerRef.name | quote }}
+    kind: {{ .Values.certManager.issuerRef.kind | quote }}
+---
+{{- end }}
+apiVersion: gateway.networking.k8s.io/v1
+kind: Gateway
+metadata:
+  name: {{ include "microwave.edgeName" . }}
+  labels:
+    {{- include "microwave.labels" . | nindent 4 }}
+    app.kubernetes.io/component: edge
+spec:
+  gatewayClassName: {{ .Values.edge.gatewayClassName }}
+  infrastructure:
+    parametersRef:
+      group: gateway.envoyproxy.io
+      kind: EnvoyProxy
+      name: {{ include "microwave.edgeName" . }}
+  listeners:
+    {{- if eq .Values.edge.tls.mode "disabled" }}
+    - name: api
+      hostname: {{ .Values.edge.hosts.api | quote }}
+      port: 80
+      protocol: HTTP
+      allowedRoutes:
+        namespaces:
+          from: Same
+    {{- if and .Values.garage.enabled (not .Values.external.objectStore.enabled) }}
+    - name: s3
+      hostname: {{ .Values.edge.hosts.s3 | quote }}
+      port: 80
+      protocol: HTTP
+      allowedRoutes:
+        namespaces:
+          from: Same
+    {{- end }}
+    {{- else }}
+    - name: api
+      hostname: {{ .Values.edge.hosts.api | quote }}
+      port: 443
+      protocol: HTTPS
+      tls:
+        mode: Terminate
+        certificateRefs:
+          - group: ""
+            kind: Secret
+            name: {{ include "microwave.edgeTLSSecretName" . }}
+      allowedRoutes:
+        namespaces:
+          from: Same
+    {{- if and .Values.garage.enabled (not .Values.external.objectStore.enabled) }}
+    - name: s3
+      hostname: {{ .Values.edge.hosts.s3 | quote }}
+      port: 443
+      protocol: HTTPS
+      tls:
+        mode: Terminate
+        certificateRefs:
+          - group: ""
+            kind: Secret
+            name: {{ include "microwave.edgeTLSSecretName" . }}
+      allowedRoutes:
+        namespaces:
+          from: Same
+    {{- end }}
+    {{- end }}
+{{- end }}

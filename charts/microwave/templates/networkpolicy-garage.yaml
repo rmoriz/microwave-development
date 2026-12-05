@@ -16,10 +16,11 @@ spec:
     - Ingress
   ingress:
     - from:
-        - podSelector:
+        - namespaceSelector: {}
+          podSelector:
             matchLabels:
-              app.kubernetes.io/name: caddy
-              app.kubernetes.io/instance: {{ .Release.Name }}
+              gateway.envoyproxy.io/owning-gateway-name: {{ include "microwave.edgeName" . }}
+              gateway.envoyproxy.io/owning-gateway-namespace: {{ .Release.Namespace }}
         - podSelector:
             matchLabels:
               app.kubernetes.io/name: microwave
