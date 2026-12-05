@@ -1659,6 +1659,7 @@ dependencies = [
  "microwave-depsolver",
  "microwave-limits",
  "microwave-mail",
+ "microwave-mcp",
  "microwave-metrics",
  "microwave-oauth",
  "microwave-objectstore",
@@ -1840,6 +1841,22 @@ dependencies = [
  "tokio",
  "tracing",
  "tracing-subscriber",
+]
+
+[[package]]
+name = "microwave-mcp"
+version = "0.8.0"
+dependencies = [
+ "async-trait",
+ "http",
+ "microwave-api-types",
+ "microwave-config",
+ "microwave-metrics",
+ "microwave-objectstore",
+ "microwave-store",
+ "serde_json",
+ "subtle",
+ "tracing",
 ]
 
 [[package]]

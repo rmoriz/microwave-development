@@ -1,0 +1,21 @@
+[package]
+name = "microwave-mcp"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+async-trait.workspace = true
+http.workspace = true
+microwave-api-types = { path = "../microwave-api-types" }
+microwave-config = { path = "../microwave-config" }
+microwave-metrics = { path = "../microwave-metrics" }
+microwave-objectstore = { path = "../microwave-objectstore" }
+microwave-store = { path = "../microwave-store" }
+serde_json.workspace = true
+subtle.workspace = true
+tracing.workspace = true
+
+[lints]
+workspace = true

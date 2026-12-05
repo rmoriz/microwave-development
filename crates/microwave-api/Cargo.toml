@@ -20,6 +20,7 @@ microwave-crypto = { path = "../microwave-crypto" }
 microwave-depsolver = { path = "../microwave-depsolver" }
 microwave-limits = { path = "../microwave-limits" }
 microwave-mail = { path = "../microwave-mail" }
+microwave-mcp = { path = "../microwave-mcp" }
 microwave-metrics = { path = "../microwave-metrics" }
 microwave-objectstore = { path = "../microwave-objectstore" }
 microwave-oauth = { path = "../microwave-oauth" }
