@@ -28,9 +28,7 @@ microwave-search = { path = "../microwave-search" }
 microwave-store = { path = "../microwave-store" }
 http.workspace = true
 http-body.workspace = true
-rmcp.workspace = true
 reqwest.workspace = true
-schemars.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 subtle.workspace = true

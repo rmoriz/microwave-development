@@ -1,10 +1,10 @@
 //! The MCP tool implementations exposed over the organization endpoint.
-use crate::cookbooks::{render_manifest, resolve_version, sort_versions_descending};
-use crate::mcp::context::McpContext;
-use crate::mcp::cookbook_upload::{build_manifest, UploadCookbookArgs};
-use crate::ApiError;
-use axum::http::StatusCode;
+use crate::context::McpContext;
+use crate::cookbook_upload::{build_manifest, UploadCookbookArgs};
 use chrono::DateTime;
+use http::StatusCode;
+use microwave_api_types::cookbook::sort_versions_descending;
+use microwave_api_types::ApiError;
 use microwave_store::{
     NodeRunFilter, NodeRunSummary, StoredCookbookVersion, StoredNode, StoredNodeRun,
 };
@@ -480,7 +480,7 @@ impl McpServer {
             object.insert("policy_group".into(), json!(policy_group));
         }
         let auth = ctx.auth_context();
-        let node = crate::nodes::create_node_object(&ctx.state, &auth, &ctx.org, &mut body).await?;
+        let node = ctx.api.create_node(&auth, &ctx.org, &mut body).await?;
         Ok(self.json_result(&node_summary(&node)))
     }
 
@@ -488,17 +488,17 @@ impl McpServer {
         let ctx = &self.ctx;
         let auth = ctx.auth_context();
         let mut body = args.node;
-        let node =
-            crate::nodes::update_node_object(&ctx.state, &auth, &ctx.org, &args.name, &mut body)
-                .await?;
+        let node = ctx
+            .api
+            .update_node(&auth, &ctx.org, &args.name, &mut body)
+            .await?;
         Ok(self.json_result(&node_summary(&node)))
     }
 
     async fn delete_node_inner(&self, args: DeleteNodeArgs) -> Result<CallToolResult, ApiError> {
         let ctx = &self.ctx;
         let auth = ctx.auth_context();
-        let node =
-            crate::nodes::delete_node_object(&ctx.state, &auth, &ctx.org, &args.name).await?;
+        let node = ctx.api.delete_node(&auth, &ctx.org, &args.name).await?;
         Ok(self.json_result(&json!({ "name": node.name, "deleted": true })))
     }
 
@@ -521,9 +521,10 @@ impl McpServer {
             object.insert("cookbook_versions".into(), cookbook_versions);
         }
         let auth = ctx.auth_context();
-        let environment =
-            crate::environments::create_environment_object(&ctx.state, &auth, &ctx.org, &mut body)
-                .await?;
+        let environment = ctx
+            .api
+            .create_environment(&auth, &ctx.org, &mut body)
+            .await?;
         Ok(self.json_result(&json!({
             "name": environment.name,
             "updated_at": environment.updated_at,
@@ -545,10 +546,10 @@ impl McpServer {
             }
         }
         let auth = ctx.auth_context();
-        let (environment, renamed) = crate::environments::update_environment_object(
-            &ctx.state, &auth, &ctx.org, &args.name, &mut body,
-        )
-        .await?;
+        let (environment, renamed) = ctx
+            .api
+            .update_environment(&auth, &ctx.org, &args.name, &mut body)
+            .await?;
         Ok(self.json_result(&json!({
             "name": environment.name,
             "updated_at": environment.updated_at,
@@ -562,9 +563,10 @@ impl McpServer {
     ) -> Result<CallToolResult, ApiError> {
         let ctx = &self.ctx;
         let auth = ctx.auth_context();
-        let environment =
-            crate::environments::delete_environment_object(&ctx.state, &auth, &ctx.org, &args.name)
-                .await?;
+        let environment = ctx
+            .api
+            .delete_environment(&auth, &ctx.org, &args.name)
+            .await?;
         Ok(self.json_result(&json!({ "name": environment.name, "deleted": true })))
     }
 
@@ -583,15 +585,15 @@ impl McpServer {
         checksums.sort();
         checksums.dedup();
         if !checksums.is_empty() {
-            ctx.state
-                .store
+            ctx.api
+                .store()
                 .ensure_checksums(&ctx.org.id, &checksums)
                 .await
                 .map_err(ApiError::from)?;
         }
         for (checksum, bytes) in &blobs {
-            ctx.state
-                .object_store
+            ctx.api
+                .object_store()
                 .put(&ctx.org.id, checksum, bytes)
                 .map_err(|error| {
                     tracing::error!(%error, "mcp cookbook upload blob write failed");
@@ -600,21 +602,18 @@ impl McpServer {
         }
 
         let auth = ctx.auth_context();
-        let (_, response) = crate::cookbooks::put_cookbook_version_object(
-            &ctx.state,
-            &auth,
-            &ctx.org,
-            &args.name,
-            &args.version,
-            &manifest,
-            2,
-            if args.force {
-                crate::cookbooks::Overwrite::Allowed
-            } else {
-                crate::cookbooks::Overwrite::Rejected
-            },
-        )
-        .await?;
+        let (_, response) = ctx
+            .api
+            .put_cookbook_version(
+                &auth,
+                &ctx.org,
+                &args.name,
+                &args.version,
+                &manifest,
+                2,
+                args.force,
+            )
+            .await?;
         let frozen = response
             .get("frozen?")
             .and_then(Value::as_bool)
@@ -632,15 +631,10 @@ impl McpServer {
     ) -> Result<CallToolResult, ApiError> {
         let ctx = &self.ctx;
         let auth = ctx.auth_context();
-        let deleted = crate::cookbooks::delete_cookbook_version_object(
-            &ctx.state,
-            &auth,
-            &ctx.org,
-            &args.name,
-            &args.version,
-            2,
-        )
-        .await?;
+        let deleted = ctx
+            .api
+            .delete_cookbook_version(&auth, &ctx.org, &args.name, &args.version, 2)
+            .await?;
         let name = deleted
             .get("cookbook_name")
             .and_then(Value::as_str)
@@ -668,8 +662,8 @@ impl McpServer {
     async fn list_nodes_inner(&self, args: ListNodesArgs) -> Result<CallToolResult, ApiError> {
         let ctx = &self.ctx;
         let mut nodes = ctx
-            .state
-            .store
+            .api
+            .store()
             .list_nodes(&ctx.org.id)
             .await
             .map_err(ApiError::from)?;
@@ -722,8 +716,8 @@ impl McpServer {
     async fn get_node_inner(&self, args: GetNodeArgs) -> Result<CallToolResult, ApiError> {
         let ctx = &self.ctx;
         let node = ctx
-            .state
-            .store
+            .api
+            .store()
             .find_node(&ctx.org.id, &args.name)
             .await
             .map_err(ApiError::from)?
@@ -741,16 +735,16 @@ impl McpServer {
         let ctx = &self.ctx;
         let limit = ctx.clamped_limit(args.limit);
         let names = ctx
-            .state
-            .store
+            .api
+            .store()
             .list_environment_names(&ctx.org.id)
             .await
             .map_err(ApiError::from)?;
         let mut candidates = Vec::new();
         for name in names {
             if let Some(environment) = ctx
-                .state
-                .store
+                .api
+                .store()
                 .find_environment(&ctx.org.id, &name)
                 .await
                 .map_err(ApiError::from)?
@@ -791,8 +785,8 @@ impl McpServer {
     ) -> Result<CallToolResult, ApiError> {
         let ctx = &self.ctx;
         let environment = ctx
-            .state
-            .store
+            .api
+            .store()
             .find_environment(&ctx.org.id, &args.name)
             .await
             .map_err(ApiError::from)?
@@ -810,8 +804,8 @@ impl McpServer {
         let ctx = &self.ctx;
         let query = args.query.map(|query| query.to_lowercase());
         let versions = ctx
-            .state
-            .store
+            .api
+            .store()
             .list_cookbook_versions(&ctx.org.id)
             .await
             .map_err(ApiError::from)?;
@@ -875,8 +869,8 @@ impl McpServer {
     ) -> Result<CallToolResult, ApiError> {
         let ctx = &self.ctx;
         let versions = ctx
-            .state
-            .store
+            .api
+            .store()
             .list_cookbook_versions(&ctx.org.id)
             .await
             .map_err(ApiError::from)?;
@@ -914,7 +908,9 @@ impl McpServer {
         args: CookbookVersionArgs,
     ) -> Result<CallToolResult, ApiError> {
         let ctx = &self.ctx;
-        let cookbook = resolve_version(&ctx.state, &ctx.org, &args.name, &args.version)
+        let cookbook = ctx
+            .api
+            .resolve_cookbook_version(&ctx.org, &args.name, &args.version)
             .await?
             .ok_or_else(|| {
                 ApiError::not_found(format!(
@@ -923,7 +919,9 @@ impl McpServer {
                 ))
             })?;
         ctx.require_read(&cookbook.authz_id).await?;
-        let manifest = render_manifest(&cookbook.manifest, 2, Some(&ctx.state), &ctx.org.id)?;
+        let manifest = ctx
+            .api
+            .render_manifest(&cookbook.manifest, 2, &ctx.org.id)?;
         Ok(self.json_result(&manifest))
     }
 
@@ -944,8 +942,8 @@ impl McpServer {
     async fn latest_run_inner(&self, args: LatestRunArgs) -> Result<CallToolResult, ApiError> {
         let ctx = &self.ctx;
         let run = ctx
-            .state
-            .store
+            .api
+            .store()
             .latest_node_run(&ctx.org.id, &args.node_name)
             .await
             .map_err(ApiError::from)?
@@ -960,8 +958,8 @@ impl McpServer {
     async fn get_run_inner(&self, args: GetRunArgs) -> Result<CallToolResult, ApiError> {
         let ctx = &self.ctx;
         let run = ctx
-            .state
-            .store
+            .api
+            .store()
             .find_node_run(&ctx.org.id, &args.node_name, &args.run_id)
             .await
             .map_err(ApiError::from)?
@@ -1020,8 +1018,8 @@ impl McpServer {
             .await?;
         let runs = self
             .ctx
-            .state
-            .store
+            .api
+            .store()
             .list_node_runs(&self.ctx.org.id, &filter)
             .await
             .map_err(ApiError::from)?;
@@ -1052,8 +1050,8 @@ impl McpServer {
             .await?;
         let runs = self
             .ctx
-            .state
-            .store
+            .api
+            .store()
             .list_node_run_summaries(&self.ctx.org.id, &filter)
             .await
             .map_err(ApiError::from)?;
@@ -1103,8 +1101,8 @@ impl McpServer {
         for row in &rows {
             let authz_id = self
                 .ctx
-                .state
-                .store
+                .api
+                .store()
                 .find_node(&self.ctx.org.id, row.node_name())
                 .await
                 .map_err(ApiError::from)?
@@ -1312,8 +1310,8 @@ where
     let error = result.is_error == Some(true);
     let result_count = result_count(&result);
     let outcome = if error { "error" } else { "ok" };
-    ctx.state
-        .metrics
+    ctx.api
+        .metrics()
         .record_mcp_tool(tool, &ctx.org.name, outcome, elapsed);
     if let Some(target) = target {
         tracing::info!(

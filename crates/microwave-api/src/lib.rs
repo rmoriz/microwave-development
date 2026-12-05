@@ -22,6 +22,7 @@ pub mod keys;
 pub mod landing;
 pub mod limits;
 pub mod mcp;
+mod mcp_api;
 pub mod membership;
 pub mod middleware;
 pub mod nodes;

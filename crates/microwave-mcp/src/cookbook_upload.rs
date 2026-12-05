@@ -5,10 +5,10 @@
 //! the v2 manifest is assembled, and the shared cookbook service performs the
 //! validation, ACL, frozen, and checksum checks.
 
-use crate::cookbooks;
-use crate::mcp::context::McpContext;
+use crate::context::McpContext;
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine;
+use microwave_api_types::cookbook::{validate_cookbook_name, validate_version};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
@@ -43,8 +43,8 @@ pub(crate) async fn build_manifest(
     ctx: &McpContext,
     args: &UploadCookbookArgs,
 ) -> Result<(Value, Vec<(String, Vec<u8>)>), String> {
-    cookbooks::validate_cookbook_name(&args.name).map_err(|error| error.message)?;
-    cookbooks::validate_version(&args.version).map_err(|error| error.message)?;
+    validate_cookbook_name(&args.name).map_err(|error| error.message)?;
+    validate_version(&args.version).map_err(|error| error.message)?;
     if args.files.len() > MAX_FILES {
         return Err(format!(
             "A cookbook version may contain at most {MAX_FILES} files"
@@ -87,8 +87,8 @@ pub(crate) async fn build_manifest(
                 ));
             }
             if !ctx
-                .state
-                .store
+                .api
+                .store()
                 .checksum_exists(&ctx.org.id, &checksum)
                 .await
                 .map_err(|error| {

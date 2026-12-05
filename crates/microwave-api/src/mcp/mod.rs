@@ -2,24 +2,20 @@
 //!
 //! The endpoint authenticates with a per-organization bearer token (or the
 //! operator-managed `mcp` secret) and then delegates the JSON-RPC request to
-//! `rmcp`'s streamable HTTP service.
+//! `rmcp`'s streamable HTTP service. The tools themselves live in
+//! `microwave-mcp`; this module owns the axum route and the request limits.
 
-pub mod auth;
-pub mod context;
-pub mod cookbook_upload;
-pub mod tools;
+pub use microwave_mcp::{McpApi, McpContext, McpServer};
 
 use crate::AppState;
 use axum::body::Body;
 use axum::extract::{Path, State};
-use axum::http::HeaderMap;
-use axum::response::Response;
+use axum::http::header::{HeaderValue, WWW_AUTHENTICATE};
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::{IntoResponse, Response};
 use axum::routing::any;
 use axum::Router;
-use rmcp::transport::streamable_http_server::session::local::LocalSessionManager;
-use rmcp::transport::streamable_http_server::{StreamableHttpServerConfig, StreamableHttpService};
 use std::sync::Arc;
-use tools::McpServer;
 use tower::ServiceExt;
 
 /// Build the router for the organization MCP endpoint.
@@ -33,9 +29,18 @@ async fn handle(
     headers: HeaderMap,
     request: axum::extract::Request,
 ) -> Response {
-    let ctx = match auth::authenticate(&state, &organization, &headers).await {
+    let api: Arc<dyn McpApi> = Arc::new(state.clone());
+    let ctx = match microwave_mcp::auth::authenticate(api, &organization, &headers).await {
         Ok(ctx) => ctx,
-        Err(response) => return response,
+        Err(error) => {
+            let mut response = error.into_response();
+            if response.status() == StatusCode::UNAUTHORIZED {
+                response
+                    .headers_mut()
+                    .insert(WWW_AUTHENTICATE, HeaderValue::from_static("Bearer"));
+            }
+            return response;
+        }
     };
     // Org and principal stay bounded even on the MCP surface. The permits are
     // moved into the response body below, so they cover the whole call and not
@@ -52,38 +57,11 @@ async fn handle(
         Ok(permits) => permits,
         Err(response) => return response,
     };
-    let config = server_config(&state);
-    let service: StreamableHttpService<McpServer, LocalSessionManager> = StreamableHttpService::new(
-        move || Ok(McpServer::new(ctx.clone())),
-        Arc::default(),
-        config,
-    );
+    let service = microwave_mcp::server::service(ctx, &state.config);
     let response = service
         .oneshot(request)
         .await
         .expect("rmcp service is infallible")
         .map(Body::new);
     crate::limits::layer::hold_until_body_ends(response, vec![org_permit, principal_permit])
-}
-
-fn server_config(state: &AppState) -> StreamableHttpServerConfig {
-    let mut config = StreamableHttpServerConfig::default()
-        .with_json_response(true)
-        .with_legacy_session_mode(false)
-        .with_sse_keep_alive(None)
-        .with_max_request_body_bytes(
-            state.config.mcp.max_upload_bytes.saturating_mul(4) / 3 + 1024 * 1024,
-        );
-
-    let hosts = state
-        .config
-        .mcp
-        .effective_allowed_hosts(state.config.server.public_url.as_deref());
-    if !hosts.is_empty() {
-        config = config.with_allowed_hosts(hosts);
-    }
-    if !state.config.mcp.allowed_origins.is_empty() {
-        config = config.with_allowed_origins(state.config.mcp.allowed_origins.clone());
-    }
-    config
 }
