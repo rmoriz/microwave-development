@@ -74,32 +74,34 @@ plan: cookbook count, search volume and request rate decide the real sizing.
 
 | Component | Replicas | CPU request | Memory request | Memory limit | Persistent storage |
 |---|---:|---:|---:|---:|---|
-| Microwave | 3 | 250m | 256Mi | 1Gi | none (`emptyDir`) |
-| PostgreSQL (CNPG) | 3 | 250m | 512Mi | 2Gi | 10Gi each |
-| OpenSearch | 3 | 500m | 1Gi | 2Gi | 10Gi each |
-| Garage source | 3 | 100m | 256Mi | 1Gi | 10Gi data + 1Gi meta each |
-| Garage backup | 1 | 100m | 256Mi | 1Gi | 20Gi data + 1Gi meta |
-| Caddy | 2 | 50m | 64Mi | 256Mi | none |
-| Bootstrap/migration/pivotal Jobs | transient | 100m | 128Mi | 512Mi | none |
+| Microwave | 3 | 100m | 128Mi | 512Mi | none (`emptyDir`) |
+| PostgreSQL (CNPG) | 3 | 100m | 256Mi | 1Gi | 10Gi each |
+| OpenSearch | 3 | 250m | 768Mi | 1536Mi | 10Gi each |
+| Garage source | 3 | 50m | 128Mi | 1Gi | 10Gi data + 1Gi meta each |
+| Garage backup | 1 | 50m | 128Mi | 1Gi | 20Gi data + 1Gi meta |
+| Caddy | 2 | 25m | 32Mi | 128Mi | none |
+| Bootstrap/migration/pivotal Jobs | transient | 50m | 64Mi | 256Mi | none |
 
-Summed over the defaults: **~3.5 vCPU and ~6.4 GiB of requests**, ~19.5 GiB of
+Summed over the defaults: **~1.6 vCPU and ~3.9 GiB of requests**, ~13.3 GiB of
 memory limits (overcommitted, not a guarantee), and **~114 GiB of PVCs**.
 The Velero and CloudNativePG operator subcharts default to no requests; budget
-another ~1 vCPU and ~1 GiB for them and for the Kubernetes system pods.
+another ~1 vCPU and ~1 GiB for them and for the Kubernetes system pods, so
+plan for roughly **2.6 vCPU and 5 GiB of requests** in total.
 
 Sizing recommendations:
 
-- **Production HA:** at least **3 worker nodes**, each **4 vCPU / 16 GiB**
-  (12 vCPU / 48 GiB total) and a StorageClass with **~130 GiB** free for the
-  default PVCs. The anti-affinity in the chart is preferred; set a required
+- **Production HA minimum:** three worker nodes, each **2 vCPU / 4 GiB**
+  (6 vCPU / 12 GiB total) and a StorageClass with **~130 GiB** free for the
+  default PVCs. For headroom and a real node-loss margin, use **4 vCPU / 8 GiB**
+  per node. The anti-affinity in the chart is preferred; set a required
   anti-affinity through the component values if replicas must never share a node.
   Reduce `postgres.storage.size`, `opensearch.persistence.size`,
   `garage.persistence.*` and `garagebackup.persistence.*` to fit a smaller
   volume, or point the object store at external S3.
-- **Single-node demo (Docker Desktop, kind):** **6 vCPU and 10 GiB** with the
-  reduced storage in the local profile below. A 4 vCPU node leaves too little
-  CPU for the third PostgreSQL replica and makes the OpenSearch cluster slow to
-  form. One node is not HA: all replicas share the same failure domain.
+- **Single-node demo (Docker Desktop, kind):** **4 vCPU and 8 GiB** with the
+  reduced storage in the local profile below. The 3/3/3 topology fits these
+  requests; below 4 vCPU / 4 GiB the third PostgreSQL replica stays `Pending`.
+  One node is not HA: all replicas share the same failure domain.
 - The defaults allocate 8 GiB of layout capacity per source Garage node to a
   10 GiB data PVC. With `replication_factor = 3` every object is stored on all
   three nodes, so the cluster's usable cookbook capacity is about 8 GiB, not
@@ -172,7 +174,7 @@ Garage bootstrap Jobs must be `Completed`.
 
 ### Local profile (Docker Desktop, kind)
 
-The full topology fits on a single node with **6 vCPU and 10 GiB** if storage is
+The full topology fits on a single node with **4 vCPU and 8 GiB** if storage is
 reduced and the edge uses plain HTTP. The server cannot trust Caddy's internal
 CA for the S3 endpoint, so `caddy.tls.mode=disabled` is the supported local
 mode. The S3 host must be the Caddy Service name, not a public DNS name:
@@ -202,17 +204,13 @@ garagebackup:
     meta: {size: 512Mi}
     data: {size: 2Gi}
 objectStore: {capacityBytes: 1610612736}
-microwave:
-  resources:
-    requests: {cpu: 100m, memory: 128Mi}
-    limits: {memory: 512Mi}
 ```
 
 Install with `-f values-dev.yaml`. Access the API with
 `kubectl port-forward -n mw-ha svc/mw-microwave-caddy 8080:80` and
-`curl -H 'Host: localhost' http://127.0.0.1:8080/_status`. A 4 vCPU Docker VM
-is not enough for the full 3/3/3 topology: the third PostgreSQL replica stays
-`Pending` with `Insufficient cpu`.
+`curl -H 'Host: localhost' http://127.0.0.1:8080/_status`. The 3/3/3 topology
+fits a 4 vCPU / 8 GiB single node with these requests; below that, the third
+PostgreSQL replica stays `Pending` with `Insufficient cpu`.
 
 ### GitOps (Argo CD, Flux)
 

@@ -63,27 +63,29 @@ rather than `BestEffort`. These are starting defaults, not a capacity plan:
 
 | Component | Replicas | CPU request | Memory request | Memory limit | Persistent storage |
 |---|---:|---:|---:|---:|---|
-| Microwave | 3 | 250m | 256Mi | 1Gi | none (`emptyDir`) |
-| PostgreSQL (CNPG) | 3 | 250m | 512Mi | 2Gi | 10Gi each |
-| OpenSearch | 3 | 500m | 1Gi | 2Gi | 10Gi each |
-| Garage source | 3 | 100m | 256Mi | 1Gi | 10Gi data + 1Gi meta each |
-| Garage backup | 1 | 100m | 256Mi | 1Gi | 20Gi data + 1Gi meta |
-| Caddy | 2 | 50m | 64Mi | 256Mi | none |
-| Bootstrap/migration/pivotal Jobs | transient | 100m | 128Mi | 512Mi | none |
+| Microwave | 3 | 100m | 128Mi | 512Mi | none (`emptyDir`) |
+| PostgreSQL (CNPG) | 3 | 100m | 256Mi | 1Gi | 10Gi each |
+| OpenSearch | 3 | 250m | 768Mi | 1536Mi | 10Gi each |
+| Garage source | 3 | 50m | 128Mi | 1Gi | 10Gi data + 1Gi meta each |
+| Garage backup | 1 | 50m | 128Mi | 1Gi | 20Gi data + 1Gi meta |
+| Caddy | 2 | 25m | 32Mi | 128Mi | none |
+| Bootstrap/migration/pivotal Jobs | transient | 50m | 64Mi | 256Mi | none |
 
-The defaults sum to roughly **3.5 vCPU and 6.4 GiB of requests**, about
-**19.5 GiB of memory limits** (overcommitted) and **114 GiB of PVCs**. The Velero
+The defaults sum to roughly **1.6 vCPU and 3.9 GiB of requests**, about
+**13.3 GiB of memory limits** (overcommitted) and **114 GiB of PVCs**. The Velero
 and CloudNativePG operator subcharts add their own overhead; budget about
-1 vCPU and 1 GiB for them and the Kubernetes system pods.
+1 vCPU and 1 GiB for them and the Kubernetes system pods, for roughly
+**2.6 vCPU and 5 GiB of requests** in total.
 
-- **Production HA:** at least three worker nodes, each 4 vCPU / 16 GiB
-  (12 vCPU / 48 GiB total) and roughly 130 GiB of storage for the default PVCs.
+- **Production HA minimum:** three worker nodes, each 2 vCPU / 4 GiB
+  (6 vCPU / 12 GiB total) and roughly 130 GiB of storage for the default PVCs.
+  Use 4 vCPU / 8 GiB per node for headroom and a real node-loss margin.
   The chart's anti-affinity is preferred; make it required if replicas must not
   share a node. Reduce the `*.storage.size` values or use external S3 for a
   smaller volume.
-- **Single-node demo:** 6 vCPU and 10 GiB with reduced storage. Four vCPU is not
-  enough for the 3/3/3 topology; the third PostgreSQL replica stays `Pending`.
-  One node is not HA.
+- **Single-node demo:** 4 vCPU and 8 GiB with reduced storage. The 3/3/3
+  topology fits these requests; below 4 vCPU / 4 GiB the third PostgreSQL replica
+  stays `Pending`. One node is not HA.
 
 `objectStore.capacityBytes` (8 GiB by default) is the layout capacity assigned
 to each source Garage node. Keep it below the data PVC. Because the source
@@ -160,7 +162,7 @@ objectStore: {capacityBytes: 1610612736}
 ```
 
 The S3 host must be the Caddy Service name (`<release>-microwave-caddy`) so the
-server reaches it through the ClusterIP. Use 6 vCPU and 10 GiB; `tls.mode=disabled`
+server reaches it through the ClusterIP. Use 4 vCPU and 8 GiB; `tls.mode=disabled`
 is for local clusters only.
 
 ## Limits worth knowing

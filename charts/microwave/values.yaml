@@ -51,10 +51,10 @@ microwave:
   hostAliases: []
   resources:
     requests:
-      cpu: 250m
-      memory: 256Mi
+      cpu: 100m
+      memory: 128Mi
     limits:
-      memory: 1Gi
+      memory: 512Mi
   podAnnotations: {}
   priorityClassName: ""
   nodeSelector: {}
@@ -81,10 +81,10 @@ postgres:
     storageClass: ""
   resources:
     requests:
-      cpu: 250m
-      memory: 512Mi
+      cpu: 100m
+      memory: 256Mi
     limits:
-      memory: 2Gi
+      memory: 1Gi
   tls:
     mode: verify-full
   sync:
@@ -118,10 +118,10 @@ opensearch:
     storageClass: ""
   resources:
     requests:
-      cpu: 500m
-      memory: 1Gi
+      cpu: 250m
+      memory: 768Mi
     limits:
-      memory: 2Gi
+      memory: 1536Mi
   opensearchJavaOpts: "-Xms512M -Xmx512M"
   securityConfig:
     enabled: false
@@ -168,8 +168,8 @@ garage:
       enabled: false
   resources:
     requests:
-      cpu: 100m
-      memory: 256Mi
+      cpu: 50m
+      memory: 128Mi
     limits:
       memory: 1Gi
   environment:
@@ -212,8 +212,8 @@ garagebackup:
       enabled: false
   resources:
     requests:
-      cpu: 100m
-      memory: 256Mi
+      cpu: 50m
+      memory: 128Mi
     limits:
       memory: 1Gi
   environment:
@@ -275,18 +275,18 @@ caddy:
     annotations: {}
   resources:
     requests:
-      cpu: 50m
-      memory: 64Mi
+      cpu: 25m
+      memory: 32Mi
     limits:
-      memory: 256Mi
+      memory: 128Mi
 
 jobs:
   resources:
     requests:
-      cpu: 100m
-      memory: 128Mi
+      cpu: 50m
+      memory: 64Mi
     limits:
-      memory: 512Mi
+      memory: 256Mi
 
 backup:
   velero:
