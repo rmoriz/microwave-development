@@ -13,6 +13,7 @@ base64.workspace = true
 chrono.workspace = true
 flate2.workspace = true
 futures-util.workspace = true
+microwave-api-types = { path = "../microwave-api-types" }
 microwave-authz = { path = "../microwave-authz" }
 microwave-config = { path = "../microwave-config" }
 microwave-crypto = { path = "../microwave-crypto" }

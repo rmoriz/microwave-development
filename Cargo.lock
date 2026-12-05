@@ -1652,6 +1652,7 @@ dependencies = [
  "http",
  "http-body",
  "libc",
+ "microwave-api-types",
  "microwave-authz",
  "microwave-config",
  "microwave-crypto",
@@ -1675,6 +1676,18 @@ dependencies = [
  "tracing",
  "tracing-subscriber",
  "uuid",
+]
+
+[[package]]
+name = "microwave-api-types"
+version = "0.8.0"
+dependencies = [
+ "axum",
+ "microwave-objectstore",
+ "microwave-store",
+ "serde_json",
+ "tracing",
+ "tracing-subscriber",
 ]
 
 [[package]]

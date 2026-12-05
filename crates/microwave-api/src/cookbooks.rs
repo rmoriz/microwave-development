@@ -9,6 +9,10 @@ use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::routing::get;
 use axum::{Extension, Json, Router};
+use microwave_api_types::cookbook::{parse_version_value, valid_object_name, version_key};
+pub(crate) use microwave_api_types::cookbook::{
+    sort_versions_descending, validate_cookbook_name, validate_version,
+};
 use microwave_objectstore::ObjectStoreError;
 use microwave_store::{Frozen, Org, Permission, StoredCookbookVersion};
 use serde_json::{json, Map, Value};
@@ -857,41 +861,6 @@ pub(crate) fn parse_num_versions(
 
 fn invalid_num_versions() -> ApiError {
     ApiError::bad_request("You have requested an invalid number of versions (x >= 0 || 'all')")
-}
-
-pub(crate) fn sort_versions_descending(versions: &mut [StoredCookbookVersion]) {
-    versions.sort_by_key(|version| std::cmp::Reverse(version_key(&version.version)));
-}
-
-fn version_key(version: &str) -> (i64, i64, i64) {
-    microwave_store::parse_version(version).unwrap_or((0, 0, 0))
-}
-
-pub(crate) fn validate_cookbook_name(name: &str) -> Result<(), ApiError> {
-    if valid_object_name(name) {
-        Ok(())
-    } else {
-        Err(ApiError::bad_request(format!(
-            "Invalid cookbook name '{name}' using regex: 'Malformed cookbook name. Must only contain A-Z, a-z, 0-9, _, . or -'."
-        )))
-    }
-}
-
-pub(crate) fn validate_version(version: &str) -> Result<(), ApiError> {
-    parse_version_value(version)
-        .map(|_| ())
-        .map_err(|()| ApiError::bad_request(format!("Invalid cookbook version '{version}'.")))
-}
-
-fn parse_version_value(version: &str) -> Result<(i64, i64, i64), ()> {
-    microwave_store::parse_version(version).map_err(|_| ())
-}
-
-fn valid_object_name(name: &str) -> bool {
-    !name.is_empty()
-        && name.chars().all(|character| {
-            character.is_ascii_alphanumeric() || matches!(character, '_' | '.' | '-')
-        })
 }
 
 fn set_default(document: &mut Map<String, Value>, key: &str, value: Value) {

@@ -207,7 +207,7 @@ async fn execute_search(
             .search
             .search(&request)
             .await
-            .map_err(ApiError::from)?;
+            .map_err(crate::error::search_error_to_api)?;
         return Ok(ExecutedSearch {
             total: hits.total,
             start,
@@ -241,7 +241,7 @@ async fn strict_search(
             actor_authz_id: None,
         })
         .await
-        .map_err(ApiError::from)?;
+        .map_err(crate::error::search_error_to_api)?;
     if first.ids.is_empty() || rows == 0 {
         return Ok(ExecutedSearch {
             total: first.total,
@@ -303,7 +303,7 @@ async fn strict_search(
                 actor_authz_id: None,
             })
             .await
-            .map_err(ApiError::from)?;
+            .map_err(crate::error::search_error_to_api)?;
     }
 
     Ok(ExecutedSearch {

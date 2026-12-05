@@ -9,6 +9,7 @@ members = [
     "crates/microwave-store-postgres",
     "crates/microwave-authz",
     "crates/microwave-api",
+    "crates/microwave-api-types",
     "crates/microwave-oauth",
     "crates/microwave-objectstore",
     "crates/microwave-tls",
