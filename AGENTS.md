@@ -3,6 +3,11 @@
 ## Layout
 
 - `crates/`, `bin/`: the Rust workspace (server, API, store backends, CLI).
+  The API stack is split into `microwave-api-types` (shared errors, auth
+  context and stateless helpers), `microwave-search` (query, indexing and
+  backends), `microwave-limits` (the limiter engine) and `microwave-mcp`
+  (tools and rmcp service); `microwave-api` keeps routers, middleware,
+  `AppState`, actions, health and the domain handlers.
 - `crates/microwave-api/assets/`: the landing page, the favicon and the fonts.
   Embedded into the binary and shared with the homepage and the docs site;
   verified by `cargo test --workspace`.
