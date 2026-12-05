@@ -21,7 +21,6 @@
 #
 # Usage: pedant-solr-stub.rb PORT SERVER_URL SUPERUSER_KEY [ORG]
 
-require "cgi"
 require "json"
 require "net/http"
 require "openssl"
@@ -63,6 +62,14 @@ def search(index, query)
   http.verify_mode = OpenSSL::SSL::VERIFY_NONE
   response = http.request(Net::HTTP::Get.new(uri.request_uri, headers))
   [response.code.to_i, JSON.parse(response.body)]
+end
+
+# Parse a query string into the `{ key => [values] }` shape the stub expects.
+# `CGI.parse` was removed in Ruby 4.0; `URI.decode_www_form` is the replacement.
+def parse_query(query)
+  URI.decode_www_form(query.to_s).each_with_object({}) do |(key, value), params|
+    (params[key] ||= []) << value
+  end
 end
 
 # Pedant's only direct query is `content:name__=__<exact name>`.  Its filter
@@ -120,7 +127,7 @@ loop do
         status = 200
         body = '{"responseHeader":{"status":0}}'
       elsif method == "GET" && uri.path == "/select"
-        status, payload = solr_select(CGI.parse(uri.query.to_s))
+        status, payload = solr_select(parse_query(uri.query))
         body = JSON.generate(payload)
       else
         status = 404
