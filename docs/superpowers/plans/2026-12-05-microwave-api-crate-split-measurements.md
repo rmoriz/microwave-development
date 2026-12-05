@@ -29,5 +29,14 @@ dependency. `microwave-api` no longer has a direct `rmcp` or `schemars`
 dependency.
 
 Recommendation: keep the split for the review and dependency story, and do not
-add more crates for build speed. The next build-time lever, if it is worth one,
-is splitting the 35k-line integration-test target, not the library.
+add more crates for build speed.
+
+A follow-up measurement of `cargo test -p microwave-api --no-run --timings`
+shows why splitting `tests/` would not help either: Cargo already compiles each
+of the 69 test files as its own binary. In that run the API library took 11.1 s,
+its lib-test unit 13.5 s, and the test binaries 4.9–7.6 s each, mostly in
+parallel. Moving test files into more binaries adds per-binary link work; it
+does not remove the shared lib and per-binary monomorphization cost. The real
+lever, if build time matters later, is reducing what each test binary links
+(a smaller shared support crate or fewer dev-dependencies), not reorganizing
+the files.
