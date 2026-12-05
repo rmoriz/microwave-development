@@ -1,8 +1,56 @@
 //! Client address resolution for the per-source rate bucket.
-use crate::middleware::proxy_matches;
+
 use axum::extract::connect_info::ConnectInfo;
 use axum::extract::Request;
-use std::net::{IpAddr, SocketAddr};
+use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+
+/// Whether `peer` matches a trusted-proxy entry (address, address:port or CIDR).
+pub fn proxy_matches(peer: SocketAddr, entry: &str) -> bool {
+    if let Ok(address) = entry.parse::<SocketAddr>() {
+        return address == peer;
+    }
+    if let Ok(address) = entry.parse::<IpAddr>() {
+        return address == peer.ip();
+    }
+    let Some((network, prefix)) = entry.split_once('/') else {
+        return false;
+    };
+    let (Ok(network), Ok(prefix)) = (
+        network.trim().parse::<IpAddr>(),
+        prefix.trim().parse::<u8>(),
+    ) else {
+        return false;
+    };
+    match (network, peer.ip()) {
+        (IpAddr::V4(network), IpAddr::V4(peer)) => ipv4_matches(network, peer, prefix),
+        (IpAddr::V6(network), IpAddr::V6(peer)) => ipv6_matches(network, peer, prefix),
+        _ => false,
+    }
+}
+
+fn ipv4_matches(network: Ipv4Addr, peer: Ipv4Addr, prefix: u8) -> bool {
+    if prefix > 32 {
+        return false;
+    }
+    let mask = if prefix == 0 {
+        0
+    } else {
+        u32::MAX << (32 - u32::from(prefix))
+    };
+    (u32::from(network) & mask) == (u32::from(peer) & mask)
+}
+
+fn ipv6_matches(network: Ipv6Addr, peer: Ipv6Addr, prefix: u8) -> bool {
+    if prefix > 128 {
+        return false;
+    }
+    let mask = if prefix == 0 {
+        0
+    } else {
+        u128::MAX << (128 - u32::from(prefix))
+    };
+    (u128::from(network) & mask) == (u128::from(peer) & mask)
+}
 
 /// Hashable form of a client address. IPv4 stays exact; IPv6 collapses to its
 /// /64 prefix so one client cannot rotate through its subnet.
@@ -45,7 +93,7 @@ fn peer_is_trusted(peer: SocketAddr, trusted: &[String]) -> bool {
 /// outside `trusted` is the client. For a trusted peer the rightmost untrusted
 /// `X-Forwarded-For` entry wins, so a header a client prepends cannot bypass
 /// the source bucket.
-pub(crate) fn client_ip(request: &Request, trusted: &[String]) -> Option<IpAddr> {
+pub fn client_ip(request: &Request, trusted: &[String]) -> Option<IpAddr> {
     let peer = peer(request)?;
     if !peer_is_trusted(peer, trusted) {
         return Some(peer.ip());

@@ -1,0 +1,16 @@
+[package]
+name = "microwave-limits"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+rust-version.workspace = true
+
+[dependencies]
+axum.workspace = true
+microwave-config = { path = "../microwave-config" }
+microwave-metrics = { path = "../microwave-metrics" }
+microwave-store = { path = "../microwave-store" }
+tokio.workspace = true
+
+[lints]
+workspace = true

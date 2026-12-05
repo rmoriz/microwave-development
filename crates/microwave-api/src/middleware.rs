@@ -13,11 +13,12 @@ use axum::http::{HeaderMap, HeaderValue, Method, StatusCode};
 use axum::response::{IntoResponse, Response};
 use flate2::write::{GzEncoder, ZlibEncoder};
 use flate2::Compression;
+use microwave_limits::proxy_matches;
 use microwave_metrics::{metrics_route, organization_label};
 use microwave_store::ActorType;
 use serde_json::json;
 use std::io::Write;
-use std::net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr};
+use std::net::SocketAddr;
 use std::time::Instant;
 use uuid::Uuid;
 
@@ -233,53 +234,6 @@ fn peer_is_trusted(request: &axum::extract::Request, trusted: &[String]) -> bool
         .map(|entry| entry.trim())
         .filter(|entry| !entry.is_empty())
         .any(|entry| proxy_matches(peer, entry))
-}
-
-pub(crate) fn proxy_matches(peer: SocketAddr, entry: &str) -> bool {
-    if let Ok(address) = entry.parse::<SocketAddr>() {
-        return address == peer;
-    }
-    if let Ok(address) = entry.parse::<IpAddr>() {
-        return address == peer.ip();
-    }
-    let Some((network, prefix)) = entry.split_once('/') else {
-        return false;
-    };
-    let (Ok(network), Ok(prefix)) = (
-        network.trim().parse::<IpAddr>(),
-        prefix.trim().parse::<u8>(),
-    ) else {
-        return false;
-    };
-    match (network, peer.ip()) {
-        (IpAddr::V4(network), IpAddr::V4(peer)) => ipv4_matches(network, peer, prefix),
-        (IpAddr::V6(network), IpAddr::V6(peer)) => ipv6_matches(network, peer, prefix),
-        _ => false,
-    }
-}
-
-fn ipv4_matches(network: Ipv4Addr, peer: Ipv4Addr, prefix: u8) -> bool {
-    if prefix > 32 {
-        return false;
-    }
-    let mask = if prefix == 0 {
-        0
-    } else {
-        u32::MAX << (32 - u32::from(prefix))
-    };
-    (u32::from(network) & mask) == (u32::from(peer) & mask)
-}
-
-fn ipv6_matches(network: Ipv6Addr, peer: Ipv6Addr, prefix: u8) -> bool {
-    if prefix > 128 {
-        return false;
-    }
-    let mask = if prefix == 0 {
-        0
-    } else {
-        u128::MAX << (128 - u32::from(prefix))
-    };
-    (u128::from(network) & mask) == (u128::from(peer) & mask)
 }
 
 /// Compress JSON/text responses when the client accepts gzip or deflate.
@@ -1672,11 +1626,12 @@ mod tests {
     use super::{
         compression_candidate, first_header_value, is_compliance_proxy_path,
         is_compressible_content_type, organization_name_from_path, preferred_encoding,
-        proxy_matches, valid_request_id, ResponseEncoding,
+        valid_request_id, ResponseEncoding,
     };
     use axum::body::Body;
     use axum::http::{header, HeaderMap, HeaderValue, Method, StatusCode};
     use axum::response::Response;
+    use microwave_limits::proxy_matches;
     use std::net::SocketAddr;
 
     #[test]

@@ -1657,6 +1657,7 @@ dependencies = [
  "microwave-config",
  "microwave-crypto",
  "microwave-depsolver",
+ "microwave-limits",
  "microwave-mail",
  "microwave-metrics",
  "microwave-oauth",
@@ -1779,6 +1780,17 @@ dependencies = [
 [[package]]
 name = "microwave-depsolver"
 version = "0.8.0"
+
+[[package]]
+name = "microwave-limits"
+version = "0.8.0"
+dependencies = [
+ "axum",
+ "microwave-config",
+ "microwave-metrics",
+ "microwave-store",
+ "tokio",
+]
 
 [[package]]
 name = "microwave-load"
