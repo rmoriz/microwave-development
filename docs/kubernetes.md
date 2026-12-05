@@ -80,15 +80,17 @@ and CloudNativePG operator subcharts add their own overhead; budget about
 1 vCPU and 1 GiB for them and the Kubernetes system pods, for roughly
 **2.9 vCPU and 5.5 GiB of requests** in total.
 
-- **Production HA minimum:** three worker nodes, each 2 vCPU / 4 GiB
-  (6 vCPU / 12 GiB total) and roughly 130 GiB of storage for the default PVCs.
-  Use 4 vCPU / 8 GiB per node for headroom and a real node-loss margin.
+- **Production HA minimum:** three worker nodes, each 4 vCPU / 8 GiB
+  (12 vCPU / 24 GiB total) and roughly 130 GiB of storage for the default PVCs.
+  Use 4 vCPU / 16 GiB per node for headroom and a real node-loss margin. The
+  table lists requests; actual memory use is higher, especially for OpenSearch
+  and the Envoy proxies.
   The chart's anti-affinity is preferred; make it required if replicas must not
   share a node. Reduce the `*.storage.size` values or use external S3 for a
   smaller volume.
-- **Single-node demo:** 4 vCPU and 8 GiB with reduced storage. The 3/3/3
-  topology fits these requests; below 4 vCPU / 4 GiB the third PostgreSQL replica
-  stays `Pending`. One node is not HA.
+- **Single-node demo:** 4 vCPU and 8 GiB with the slim profile (one of each
+  backend). The full 3/3/3 topology with Envoy Gateway needs about 12 GiB of
+  actual memory on one node. One node is not HA.
 
 `objectStore.capacityBytes` (8 GiB by default) is the layout capacity assigned
 to each source Garage node. Keep it below the data PVC. Because the source
@@ -153,11 +155,11 @@ edge:
   service: {type: NodePort}
   hosts: {api: localhost, s3: s3.local}
   tls: {mode: disabled}
-postgres: {instances: 3, storage: {size: 2Gi}}
-opensearch: {singleNode: false, replicas: 3, persistence: {size: 2Gi}}
+postgres: {instances: 1, storage: {size: 2Gi}}
+opensearch: {singleNode: true, replicas: 1, persistence: {size: 2Gi}}
 garage:
-  deployment: {replicaCount: 3}
-  garage: {replicationFactor: "3"}
+  deployment: {replicaCount: 1}
+  garage: {replicationFactor: "1"}
   persistence: {meta: {size: 512Mi}, data: {size: 2Gi}}
 garagebackup:
   persistence: {meta: {size: 512Mi}, data: {size: 2Gi}}
@@ -166,7 +168,8 @@ objectStore: {capacityBytes: 1610612736}
 
 The S3 host must resolve to the Envoy proxy Service. Map `s3.local` to its
 ClusterIP with `microwave.hostAliases` after install (the chart README shows the
-commands). Use 4 vCPU and 8 GiB; `tls.mode=disabled` is for local clusters only.
+commands). Use 4 vCPU and 8 GiB for the slim profile; `tls.mode=disabled` is for
+local clusters only.
 
 ## Limits worth knowing
 

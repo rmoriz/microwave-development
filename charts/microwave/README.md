@@ -93,18 +93,19 @@ plan for roughly **2.9 vCPU and 5.5 GiB of requests** in total.
 
 Sizing recommendations:
 
-- **Production HA minimum:** three worker nodes, each **2 vCPU / 4 GiB**
-  (6 vCPU / 12 GiB total) and a StorageClass with **~130 GiB** free for the
-  default PVCs. For headroom and a real node-loss margin, use **4 vCPU / 8 GiB**
-  per node. The anti-affinity in the chart is preferred; set a required
+- **Production HA minimum:** three worker nodes, each **4 vCPU / 8 GiB**
+  (12 vCPU / 24 GiB total) and a StorageClass with **~130 GiB** free for the
+  default PVCs. For headroom and a real node-loss margin, use **4 vCPU / 16 GiB**
+  per node. The numbers in the table are requests; actual memory use is higher,
+  especially for OpenSearch and the Envoy proxies. The anti-affinity in the chart is preferred; set a required
   anti-affinity through the component values if replicas must never share a node.
   Reduce `postgres.storage.size`, `opensearch.persistence.size`,
   `garage.persistence.*` and `garagebackup.persistence.*` to fit a smaller
   volume, or point the object store at external S3.
 - **Single-node demo (Docker Desktop, kind):** **4 vCPU and 8 GiB** with the
-  reduced storage in the local profile below. The 3/3/3 topology fits these
-  requests; below 4 vCPU / 4 GiB the third PostgreSQL replica stays `Pending`.
-  One node is not HA: all replicas share the same failure domain.
+  slim profile below (one of each backend). The full 3/3/3 topology with Envoy
+  Gateway needs about **12 GiB** of actual memory on one node and is not HA:
+  all replicas share the same failure domain.
 - The defaults allocate 8 GiB of layout capacity per source Garage node to a
   10 GiB data PVC. With `replication_factor = 3` every object is stored on all
   three nodes, so the cluster's usable cookbook capacity is about 8 GiB, not
@@ -186,9 +187,10 @@ hostname. The pivotal reconcile Job and both Garage bootstrap Jobs must be
 
 ### Local profile (Docker Desktop, kind)
 
-The full topology fits on a single node with **4 vCPU and 8 GiB** if storage is
-reduced and the edge uses plain HTTP. `edge.tls.mode=disabled` is the supported
-local mode. Use a hostname for the S3 listener and map it to the Envoy proxy
+The slim topology (one PostgreSQL, one OpenSearch, one source Garage, three
+Microwave replicas) fits on a single node with **4 vCPU and 8 GiB** if storage
+is reduced and the edge uses plain HTTP. `edge.tls.mode=disabled` is the
+supported local mode. Use a hostname for the S3 listener and map it to the Envoy proxy
 Service in the Microwave pods:
 
 ```yaml
@@ -199,15 +201,15 @@ edge:
     s3: s3.local
   tls: {mode: disabled}
 postgres:
-  instances: 3
+  instances: 1
   storage: {size: 2Gi}
 opensearch:
-  singleNode: false
-  replicas: 3
+  singleNode: true
+  replicas: 1
   persistence: {size: 2Gi}
 garage:
-  deployment: {replicaCount: 3}
-  garage: {replicationFactor: "3"}
+  deployment: {replicaCount: 1}
+  garage: {replicationFactor: "1"}
   persistence:
     meta: {size: 512Mi}
     data: {size: 2Gi}
@@ -229,9 +231,9 @@ helm upgrade mw charts/microwave -n mw-ha -f values-dev.yaml   --set microwave.h
 
 Access the API with
 `kubectl -n mw-ha port-forward svc/$PROXY 8080:80` and
-`curl -H 'Host: localhost' http://127.0.0.1:8080/_status`. The 3/3/3 topology
-fits a 4 vCPU / 8 GiB single node with these requests; below that, the third
-PostgreSQL replica stays `Pending` with `Insufficient cpu`.
+`curl -H 'Host: localhost' http://127.0.0.1:8080/_status`. The slim profile fits
+a 4 vCPU / 8 GiB single node; the full 3/3/3 stack needs about 12 GiB of actual
+memory and 6+ vCPU on one node.
 
 ### GitOps (Argo CD, Flux)
 

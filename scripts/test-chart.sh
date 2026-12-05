@@ -105,6 +105,7 @@ test_edge_gateway() {
   render_only edge templates/edge/gateway.yaml
   render_only api templates/edge/httproute-api.yaml
   render_only s3 templates/edge/httproute-s3.yaml
+  assert_has edge 'kind: GatewayClass'
   assert_has edge 'kind: Gateway'
   assert_has edge 'kind: EnvoyProxy'
   assert_has edge 'gatewayClassName: eg'

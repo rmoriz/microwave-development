@@ -521,6 +521,8 @@ lists them.
   CRDs when `envoyGateway.install=true`; otherwise the cluster must already run
   a compatible controller and the `eg` GatewayClass. One Envoy Gateway per
   cluster.
+- When `envoyGateway.install=true` the chart also creates the cluster-scoped
+  `GatewayClass` `eg`; one Envoy Gateway per cluster.
 - `Gateway` with two listeners (API and S3) and `HTTPRoute`s to the Microwave
   Service 8000 and Garage 3900. The S3 listener/route render only when the
   bundled source Garage is enabled (an external object store is not proxied).
