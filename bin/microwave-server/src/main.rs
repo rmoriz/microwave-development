@@ -62,6 +62,18 @@ enum Command {
     },
 }
 
+/// Serve every allocation from mimalloc's per-thread heaps.
+///
+/// glibc serialises a free that lands on a different thread than the
+/// allocation once its per-thread cache (seven chunks per size class) is full,
+/// and a Tokio service does that constantly: work stealing moves a task
+/// between workers across `.await`, and the response path hands buffers to
+/// `spawn_blocking` and takes them back. mimalloc keeps a heap per thread and
+/// returns memory without a shared arena lock, which removes that contention
+/// from the JSON-heavy request path.
+#[global_allocator]
+static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 #[tokio::main]
 #[expect(
     clippy::print_stdout,
