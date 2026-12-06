@@ -1,16 +1,21 @@
-//! Chef-shaped JSON extraction.
+//! Chef-shaped JSON extraction and stored-document responses.
 //!
 //! Axum's built-in `Json` extractor rejects malformed payloads with a
 //! plain-text body. Erchef (via `chef_wm_util:create_from_json/3`) always
 //! answers with the EJSON error envelope, so the API uses this thin wrapper
 //! wherever a request body is a JSON document.
+//!
+//! Responses that return a document the backend already stores as JSON text go
+//! through [`stored_json`] instead, so the read path never re-encodes them.
 
 use crate::ApiError;
+use axum::body::Body;
 use axum::extract::rejection::JsonRejection;
 use axum::extract::{FromRequest, Request};
-use axum::http::{header, HeaderMap};
+use axum::http::{header, HeaderMap, HeaderValue};
+use axum::response::Response;
 use axum::Json;
-use serde::de::DeserializeOwned;
+use serde::de::{DeserializeOwned, IgnoredAny};
 
 /// A JSON body extractor whose rejections use the Chef error envelope.
 #[derive(Debug)]
@@ -137,4 +142,32 @@ fn is_json_content_type(headers: &HeaderMap) -> bool {
         .trim()
         .to_ascii_lowercase();
     media_type == "application/json" || media_type.ends_with("+json")
+}
+
+/// A response that serves a JSON document exactly as the backend stores it.
+///
+/// Documents are written by [`serde_json::to_string`], so they are already
+/// valid, canonical JSON. Parsing one into a [`serde_json::Value`] and
+/// serializing it again allocates for every key and value on the way out and
+/// rewrites the bytes (key order, spacing, escapes); the stored text can go
+/// straight into the body instead.
+pub(crate) fn stored_json(document: String) -> Response {
+    let mut response = Response::new(Body::from(document));
+    response.headers_mut().insert(
+        header::CONTENT_TYPE,
+        HeaderValue::from_static("application/json"),
+    );
+    response
+}
+
+/// Reject a stored document that is not valid JSON.
+///
+/// Only for the places that must know the document is readable before an
+/// irreversible step runs, such as a delete: the response path uses
+/// [`stored_json`] and does not scan the document. The scan builds no value,
+/// so it costs a linear pass and allocates nothing.
+pub(crate) fn validate_stored_json(document: &str) -> Result<(), ApiError> {
+    serde_json::from_str::<IgnoredAny>(document)
+        .map(|_| ())
+        .map_err(|_| ApiError::internal())
 }

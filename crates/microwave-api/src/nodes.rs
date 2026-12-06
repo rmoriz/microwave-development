@@ -1,11 +1,12 @@
 //! Organization node endpoints.
-use crate::chef_json::ChefJson;
+use crate::chef_json::{stored_json, ChefJson};
 use crate::helpers::{
     base_url, container_authz, location_headers, organization, require_permission,
 };
 use crate::{ApiError, AppState, AuthContext};
 use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode};
+use axum::response::Response;
 use axum::routing::get;
 use axum::{Extension, Json, Router};
 use microwave_store::{NewNode, Org, Permission, StoredNode};
@@ -176,7 +177,7 @@ async fn get_node(
     State(state): State<AppState>,
     Extension(auth): Extension<AuthContext>,
     Path((_organization, name)): Path<(String, String)>,
-) -> Result<Json<Value>, ApiError> {
+) -> Result<Response, ApiError> {
     let org = organization(&auth)?;
     let node = state
         .store
@@ -185,7 +186,7 @@ async fn get_node(
         .map_err(ApiError::from)?
         .ok_or_else(|| node_not_found(&name))?;
     require_permission(&state, &auth, &node.authz_id, Permission::Read).await?;
-    serialized_body(&node.serialized_object)
+    Ok(stored_json(node.serialized_object))
 }
 
 async fn update_node(
@@ -193,10 +194,10 @@ async fn update_node(
     Extension(auth): Extension<AuthContext>,
     Path((_organization, name)): Path<(String, String)>,
     ChefJson(mut body): ChefJson<Value>,
-) -> Result<Json<Value>, ApiError> {
+) -> Result<Response, ApiError> {
     let org = organization(&auth)?;
     let node = update_node_object(&state, &auth, org, &name, &mut body).await?;
-    serialized_body(&node.serialized_object)
+    Ok(stored_json(node.serialized_object))
 }
 
 /// Update a node through the shared mutation path used by HTTP and MCP.
@@ -236,10 +237,10 @@ async fn delete_node(
     State(state): State<AppState>,
     Extension(auth): Extension<AuthContext>,
     Path((_organization, name)): Path<(String, String)>,
-) -> Result<Json<Value>, ApiError> {
+) -> Result<Response, ApiError> {
     let org = organization(&auth)?;
     let node = delete_node_object(&state, &auth, org, &name).await?;
-    serialized_body(&node.serialized_object)
+    Ok(stored_json(node.serialized_object))
 }
 
 /// Delete a node through the shared mutation path used by HTTP and MCP.
@@ -267,11 +268,6 @@ pub(crate) async fn delete_node_object(
 
 fn node_not_found(name: &str) -> ApiError {
     ApiError::not_found(format!("node '{name}' not found"))
-}
-
-fn serialized_body(serialized: &str) -> Result<Json<Value>, ApiError> {
-    let value = serde_json::from_str(serialized).map_err(|_| ApiError::internal())?;
-    Ok(Json(value))
 }
 
 pub(crate) struct NormalizedNode {

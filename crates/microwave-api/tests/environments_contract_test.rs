@@ -533,3 +533,36 @@ async fn stores_cookbook_constraints_so_solves_apply_them() {
     assert_eq!(status, StatusCode::OK);
     assert_eq!(body["app"]["version"], "1.0.0");
 }
+
+/// A document read from the backend is served exactly as it was stored; see
+/// `nodes_test::stored_node_document_is_served_verbatim` for the rationale.
+#[tokio::test]
+async fn stored_environment_document_is_served_verbatim() {
+    let state = support::state_with_pivotal();
+    let org = support::add_org(&state, "acme").await;
+    let creator = state
+        .sqlite()
+        .find_user("pivotal")
+        .expect("look up pivotal")
+        .expect("pivotal exists");
+    let stored = r#"{"z": 1, "name": "production", "json_class": "Chef::Environment", "chef_type": "environment"}"#;
+    state
+        .sqlite()
+        .create_environment(&org.id, "production", stored, &creator.authz_id)
+        .expect("seed the environment");
+    let app = support::app(state);
+
+    let response = request(
+        &app,
+        "GET",
+        "/organizations/acme/environments/production",
+        b"",
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        support::response_bytes(response).await,
+        stored.as_bytes(),
+        "GET must return the stored document without re-encoding it"
+    );
+}

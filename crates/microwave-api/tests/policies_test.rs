@@ -833,3 +833,40 @@ async fn deleting_a_policy_group_returns_its_associations() {
         })
     );
 }
+
+/// A document read from the backend is served exactly as it was stored; see
+/// `nodes_test::stored_node_document_is_served_verbatim` for the rationale.
+#[tokio::test]
+async fn stored_policy_revision_document_is_served_verbatim_on_delete() {
+    let state = support::state_with_pivotal();
+    let org = support::add_org(&state, "acme").await;
+    let creator = state
+        .sqlite()
+        .find_user("pivotal")
+        .expect("look up pivotal")
+        .expect("pivotal exists");
+    let stored = r#"{"z": 1, "name": "app", "revision_id": "rev1", "run_list": []}"#;
+    state
+        .sqlite()
+        .create_policy_revision(&org.id, "app", "rev1", stored, &creator.authz_id)
+        .expect("seed the policy revision");
+    let app = support::app(state);
+
+    let response = app
+        .clone()
+        .oneshot(support::signed_request(
+            "DELETE",
+            "/organizations/acme/policies/app/revisions/rev1",
+            b"",
+            SignVersion::V1_3,
+            "pivotal",
+        ))
+        .await
+        .expect("router accepts the signed request");
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        support::response_bytes(response).await,
+        stored.as_bytes(),
+        "DELETE must echo the stored document without re-encoding it"
+    );
+}

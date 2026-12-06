@@ -538,3 +538,44 @@ async fn method_not_allowed_allow_headers_match_upstream() {
     assert_eq!(response.status(), StatusCode::METHOD_NOT_ALLOWED);
     assert_eq!(response.headers()["allow"], "GET, PUT, DELETE");
 }
+
+/// A document read from the backend is served exactly as it was stored; see
+/// `nodes_test::stored_node_document_is_served_verbatim` for the rationale.
+#[tokio::test]
+async fn stored_data_bag_item_document_is_served_verbatim() {
+    let state = support::state_with_pivotal();
+    let org = support::add_org(&state, "acme").await;
+    let creator = state
+        .sqlite()
+        .find_user("pivotal")
+        .expect("look up pivotal")
+        .expect("pivotal exists");
+    state
+        .sqlite()
+        .create_data_bag(&org.id, "secrets", &creator.authz_id)
+        .expect("seed the data bag");
+    let stored = r#"{"z": 1, "id": "database", "password": "one"}"#;
+    state
+        .sqlite()
+        .create_data_bag_item(&org.id, "secrets", "database", stored)
+        .expect("seed the data bag item");
+    let app = support::app(state);
+
+    let response = app
+        .clone()
+        .oneshot(support::signed_request(
+            "GET",
+            "/organizations/acme/data/secrets/database",
+            b"",
+            SignVersion::V1_3,
+            "pivotal",
+        ))
+        .await
+        .expect("router accepts the signed request");
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        support::response_bytes(response).await,
+        stored.as_bytes(),
+        "GET must return the stored document without re-encoding it"
+    );
+}

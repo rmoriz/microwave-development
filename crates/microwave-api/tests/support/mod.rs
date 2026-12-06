@@ -330,6 +330,15 @@ fn signed_request_with_key_api_version_and_signed_path(
         .expect("build test request")
 }
 
+/// Read a response body without interpreting it, for tests that care about the
+/// exact bytes the server sends.
+pub(crate) async fn response_bytes(response: axum::response::Response) -> Vec<u8> {
+    axum::body::to_bytes(response.into_body(), usize::MAX)
+        .await
+        .expect("read response body")
+        .to_vec()
+}
+
 pub(crate) async fn response_json(response: axum::response::Response) -> serde_json::Value {
     let body = axum::body::to_bytes(response.into_body(), usize::MAX)
         .await

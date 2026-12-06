@@ -1,5 +1,5 @@
 //! Organization environments and their cookbook version constraints.
-use crate::chef_json::NegotiatedChefJson;
+use crate::chef_json::{stored_json, validate_stored_json, NegotiatedChefJson};
 use crate::cookbooks::{parse_num_versions, sort_versions_descending, NumVersions};
 use crate::helpers::{
     base_url, container_authz, location_headers, organization, require_permission,
@@ -143,7 +143,7 @@ async fn get_environment(
     State(state): State<AppState>,
     Extension(auth): Extension<AuthContext>,
     Path((_organization, name)): Path<(String, String)>,
-) -> Result<Json<Value>, ApiError> {
+) -> Result<Response, ApiError> {
     let org = organization(&auth)?;
     let environment = state
         .store
@@ -152,9 +152,7 @@ async fn get_environment(
         .map_err(ApiError::from)?
         .ok_or_else(|| ApiError::not_found(format!("Cannot load environment {name}")))?;
     require_permission(&state, &auth, &environment.authz_id, Permission::Read).await?;
-    let value =
-        serde_json::from_str(&environment.serialized_object).map_err(|_| ApiError::internal())?;
-    Ok(Json(value))
+    Ok(stored_json(environment.serialized_object))
 }
 
 async fn update_environment(
@@ -170,16 +168,16 @@ async fn update_environment(
             Ok(result) => result,
             Err(error) => return Ok(default_environment_error_response(error)),
         };
-    let document = serialized_body(&updated.serialized_object)?;
+    let document = updated.serialized_object;
     if !renamed {
-        return Ok(Json(document).into_response());
+        return Ok(stored_json(document));
     }
     let base = base_url(&headers, &state);
     let uri = format!(
         "{base}/organizations/{}/environments/{}",
         org.name, updated.name
     );
-    let mut response = (StatusCode::CREATED, Json(document)).into_response();
+    let mut response = (StatusCode::CREATED, stored_json(document)).into_response();
     response.headers_mut().extend(location_headers(&uri)?);
     Ok(response)
 }
@@ -238,7 +236,7 @@ async fn delete_environment(
         Ok(environment) => environment,
         Err(error) => return Ok(default_environment_error_response(error)),
     };
-    Ok(Json(serialized_body(&environment.serialized_object)?).into_response())
+    Ok(stored_json(environment.serialized_object))
 }
 
 /// Delete an environment through the shared mutation path used by HTTP and MCP.
@@ -259,8 +257,8 @@ pub(crate) async fn delete_environment_object(
         .ok_or_else(|| ApiError::not_found(format!("Cannot load environment {name}")))?;
     require_permission(state, auth, &environment.authz_id, Permission::Delete).await?;
     // Keep the original ordering: a corrupt stored document fails before the
-    // delete instead of after it.
-    serialized_body(&environment.serialized_object)?;
+    // delete instead of after it. The response itself is served verbatim.
+    validate_stored_json(&environment.serialized_object)?;
     state
         .store
         .delete_environment(&org.id, name)
@@ -497,10 +495,6 @@ fn default_environment_error_response(error: ApiError) -> Response {
             .insert(header::ALLOW, HeaderValue::from_static("GET"));
     }
     response
-}
-
-fn serialized_body(serialized: &str) -> Result<Value, ApiError> {
-    serde_json::from_str(serialized).map_err(|_| ApiError::internal())
 }
 
 /// Validates and normalizes an environment payload following

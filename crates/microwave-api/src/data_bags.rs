@@ -1,11 +1,12 @@
 //! Organization data bags and their items.
-use crate::chef_json::ChefJson;
+use crate::chef_json::{stored_json, ChefJson};
 use crate::helpers::{
     base_url, container_authz, location_headers, organization, require_permission,
 };
 use crate::{ApiError, AppState, AuthContext};
 use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode};
+use axum::response::Response;
 use axum::routing::get;
 use axum::{Extension, Json, Router};
 use microwave_store::Permission;
@@ -262,7 +263,7 @@ async fn get_data_bag_item(
     State(state): State<AppState>,
     Extension(auth): Extension<AuthContext>,
     Path((_organization, bag_name, item_name)): Path<(String, String, String)>,
-) -> Result<Json<Value>, ApiError> {
+) -> Result<Response, ApiError> {
     let org = organization(&auth)?;
     let bag = state
         .store
@@ -278,8 +279,7 @@ async fn get_data_bag_item(
         .await
         .map_err(ApiError::from)?
         .ok_or_else(|| item_not_found(&bag_name, &item_name))?;
-    let value = serde_json::from_str(&item.serialized_object).map_err(|_| ApiError::internal())?;
-    Ok(Json(value))
+    Ok(stored_json(item.serialized_object))
 }
 
 async fn update_data_bag_item(

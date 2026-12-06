@@ -1,11 +1,12 @@
 //! Policy revisions, policy groups and their associations.
-use crate::chef_json::ChefJson;
+use crate::chef_json::{stored_json, validate_stored_json, ChefJson};
 use crate::helpers::{
     base_url, container_authz, location_headers, organization, require_permission,
 };
 use crate::{ApiError, AppState, AuthContext};
 use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode};
+use axum::response::Response;
 use axum::routing::get;
 use axum::{Extension, Json, Router};
 use microwave_store::{Permission, StoredPolicyGroupAssociation, StoredPolicyRevision};
@@ -240,7 +241,7 @@ async fn delete_policy_revision(
     State(state): State<AppState>,
     Extension(auth): Extension<AuthContext>,
     Path((_organization, name, revision)): Path<(String, String, String)>,
-) -> Result<Json<Value>, ApiError> {
+) -> Result<Response, ApiError> {
     let org = organization(&auth)?;
     let found = state
         .store
@@ -249,14 +250,15 @@ async fn delete_policy_revision(
         .map_err(ApiError::from)?
         .ok_or_else(|| ApiError::not_found(format!("policy {name} revision {revision}")))?;
     require_permission(&state, &auth, &found.policy_authz_id, Permission::Delete).await?;
-    let body: Value =
-        serde_json::from_str(&found.serialized_object).map_err(|_| ApiError::internal())?;
+    // Keep the original ordering: a corrupt stored document fails before the
+    // delete instead of after it. The response itself is served verbatim.
+    validate_stored_json(&found.serialized_object)?;
     state
         .store
         .delete_policy_revision(&org.id, &name, &revision)
         .await
         .map_err(ApiError::from)?;
-    Ok(Json(body))
+    Ok(stored_json(found.serialized_object))
 }
 
 async fn list_policy_groups(
@@ -389,7 +391,7 @@ async fn get_policy_group_association(
     State(state): State<AppState>,
     Extension(auth): Extension<AuthContext>,
     Path((_organization, group, policy)): Path<(String, String, String)>,
-) -> Result<Json<Value>, ApiError> {
+) -> Result<Response, ApiError> {
     let org = organization(&auth)?;
     require_policy_and_group(&state, &auth, org, &policy, &group, Permission::Read).await?;
     let association = state
@@ -402,9 +404,7 @@ async fn get_policy_group_association(
                 "Cannot load policy {policy} in policy group {group}"
             ))
         })?;
-    let body: Value =
-        serde_json::from_str(&association.serialized_object).map_err(|_| ApiError::internal())?;
-    Ok(Json(body))
+    Ok(stored_json(association.serialized_object))
 }
 
 async fn put_policy_group_association(
@@ -478,7 +478,7 @@ async fn delete_policy_group_association(
     State(state): State<AppState>,
     Extension(auth): Extension<AuthContext>,
     Path((_organization, group, policy)): Path<(String, String, String)>,
-) -> Result<Json<Value>, ApiError> {
+) -> Result<Response, ApiError> {
     let org = organization(&auth)?;
     require_policy_and_group(&state, &auth, org, &policy, &group, Permission::Delete).await?;
     let association = state
@@ -491,14 +491,15 @@ async fn delete_policy_group_association(
                 "Cannot load policy {policy} in policy group {group}"
             ))
         })?;
-    let body: Value =
-        serde_json::from_str(&association.serialized_object).map_err(|_| ApiError::internal())?;
+    // Keep the original ordering: a corrupt stored document fails before the
+    // delete instead of after it. The response itself is served verbatim.
+    validate_stored_json(&association.serialized_object)?;
     state
         .store
         .delete_policy_group_association(&org.id, &group, &policy)
         .await
         .map_err(ApiError::from)?;
-    Ok(Json(body))
+    Ok(stored_json(association.serialized_object))
 }
 
 async fn require_create_revision_permission(

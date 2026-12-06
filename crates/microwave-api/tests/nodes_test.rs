@@ -2,9 +2,10 @@
 
 mod support;
 
-use axum::http::StatusCode;
+use axum::http::{header, StatusCode};
 use axum::response::Response;
 use microwave_crypto::SignVersion;
+use microwave_store::NewNode;
 use serde_json::json;
 use tower::ServiceExt;
 
@@ -473,4 +474,53 @@ async fn lists_nodes_scoped_to_an_environment() {
         "Cannot load environment 'missing'",
     )
     .await;
+}
+
+/// A document read from the backend is served exactly as it was stored.
+///
+/// The response path must not round-trip the document through a
+/// `serde_json::Value`: that re-parses every key and value and re-serializes
+/// them, which both allocates per node and silently rewrites the bytes the
+/// backend returned (key order, spacing, escapes).
+#[tokio::test]
+async fn stored_node_document_is_served_verbatim() {
+    let state = support::state_with_pivotal();
+    let org = support::add_org(&state, "acme").await;
+    let creator = state
+        .sqlite()
+        .find_user("pivotal")
+        .expect("look up pivotal")
+        .expect("pivotal exists");
+    let stored = r#"{"z": 1, "chef_environment": "_default", "json_class": "Chef::Node", "chef_type": "node", "name": "web1", "normal": {}}"#;
+    state
+        .sqlite()
+        .create_node(
+            &org.id,
+            NewNode {
+                name: "web1",
+                body: stored,
+                environment: "_default",
+                policy_name: None,
+                policy_group: None,
+                creator_authz_id: &creator.authz_id,
+            },
+        )
+        .expect("seed the node");
+    let app = support::app(state);
+
+    let response = get_node(&app, "web1").await;
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(
+        response
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .and_then(|value| value.to_str().ok()),
+        Some("application/json"),
+        "the verbatim body is still served as JSON"
+    );
+    assert_eq!(
+        support::response_bytes(response).await,
+        stored.as_bytes(),
+        "GET must return the stored document without re-encoding it"
+    );
 }
