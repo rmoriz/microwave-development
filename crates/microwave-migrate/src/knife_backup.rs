@@ -18,11 +18,13 @@ use crate::{
 use chrono::{DateTime, NaiveDateTime, SecondsFormat, TimeZone, Utc};
 use microwave_objectstore::{md5_hex, LocalObjectStore, ObjectStore};
 use microwave_store::{
-    parse_version, AclEntry, ActorKeyRow, ActorType, AuthzAclActorRow, AuthzAclGroupRow,
-    AuthzEntityRow, AuthzGroupActorRow, AuthzGroupGroupRow, AuthzRepository, ChecksumRow,
-    ClientRow, ContainerRow, CookbookArtifactRow, CookbookArtifactVersionChecksumRow,
-    CookbookArtifactVersionRow, CookbookRow, CookbookVersionChecksumRow, CookbookVersionRow,
-    DataBagItemRow, GlobalContainerRow, GlobalGroupRow, GroupMembers, GroupRow, IdentityRepository,
+    parse_version,
+    search_job::{SearchReindexRequest, SEARCH_REINDEX_PENDING_KEY},
+    AclEntry, ActorKeyRow, ActorType, AuthzAclActorRow, AuthzAclGroupRow, AuthzEntityRow,
+    AuthzGroupActorRow, AuthzGroupGroupRow, AuthzRepository, ChecksumRow, ClientRow, ContainerRow,
+    CookbookArtifactRow, CookbookArtifactVersionChecksumRow, CookbookArtifactVersionRow,
+    CookbookRow, CookbookVersionChecksumRow, CookbookVersionRow, DataBagItemRow,
+    GlobalContainerRow, GlobalGroupRow, GroupMembers, GroupRow, IdentityRepository, KvRepository,
     NamedObjectRow, NodeRow, OrgRow, OrgUserAssociationRow, OrgUserInviteRow, Permission,
     PolicyGroupRevisionAssociationRow, PolicyGroupRow, PolicyRevisionRow, PolicyRow, StoreError,
     StoreSnapshot, User, UserPatch, UserRow,
@@ -490,7 +492,10 @@ pub fn apply_knife_backup_plan_sqlite_with_options(
             return Err(restore_after_failure(&runtime, &store, state, error));
         }
     }
+    let pending = SearchReindexRequest::new("import-knife-backup");
+    store.set_kv(SEARCH_REINDEX_PENDING_KEY, &pending.encode())?;
     if let Err(error) = store.import_snapshot(&plan.snapshot) {
+        let _ = store.remove_kv(SEARCH_REINDEX_PENDING_KEY);
         if let Some(state) = &acl_state {
             return Err(restore_after_failure(&runtime, &store, state, error.into()));
         }
@@ -596,7 +601,10 @@ pub fn apply_knife_backup_plan_postgres_with_options(
             return Err(restore_after_failure(&runtime, &store, state, error));
         }
     }
+    let pending = SearchReindexRequest::new("import-knife-backup");
+    runtime.block_on(store.set_kv(SEARCH_REINDEX_PENDING_KEY, &pending.encode()))?;
     if let Err(error) = runtime.block_on(store.import_snapshot(&plan.snapshot)) {
+        let _ = runtime.block_on(store.remove_kv(SEARCH_REINDEX_PENDING_KEY));
         if let Some(state) = &acl_state {
             return Err(restore_after_failure(&runtime, &store, state, error.into()));
         }

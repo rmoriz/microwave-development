@@ -1574,3 +1574,23 @@ fn from_api_requires_a_readable_private_key() {
     assert!(matches!(error, MigrateError::Read { .. }));
     assert!(!output.exists());
 }
+
+#[tokio::test]
+async fn import_records_a_pending_search_reindex() {
+    let source_dir = tempfile::tempdir().unwrap();
+    SqliteStore::open(&database(source_dir.path())).unwrap();
+    let snapshot = source_dir.path().join("snapshot.json");
+    export(source_dir.path(), &snapshot).unwrap();
+
+    let target_dir = tempfile::tempdir().unwrap();
+    import(target_dir.path(), &snapshot).unwrap();
+
+    let imported = SqliteStore::open(&database(target_dir.path())).unwrap();
+    let value = imported
+        .get_kv(microwave_store::search_job::SEARCH_REINDEX_PENDING_KEY)
+        .unwrap()
+        .expect("the import leaves a pending reindex marker");
+    let request = microwave_store::search_job::SearchReindexRequest::decode(&value).unwrap();
+    assert_eq!(request.reason, "import");
+    assert!(!request.id.is_empty());
+}

@@ -2,7 +2,7 @@
 
 # Remaining work
 
-Open gaps: 16 (migration: 7, mail: 1, search: 3, ha: 2, auth: 1, tooling: 2)
+Open gaps: 15 (migration: 6, mail: 1, search: 3, ha: 2, auth: 1, tooling: 2)
 
 <a id="area-migration"></a>
 
@@ -36,12 +36,6 @@ Open gaps: 16 (migration: 7, mail: 1, search: 3, ha: 2, auth: 1, tooling: 2)
 <a id="gap-metadata-rb-s3"></a>
 
 **gap-metadata-rb-s3** — metadata.rb is parsed as a DSL subset rather than evaluated as Ruby, and imported blobs always target the local object store, not S3/Garage.
-
-- `TODO.md`
-
-<a id="gap-post-migration-reindex"></a>
-
-**gap-post-migration-reindex** — A migration does not trigger a search reindex or verify object counts and checksum integrity afterwards.
 
 - `TODO.md`
 

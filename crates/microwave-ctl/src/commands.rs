@@ -638,6 +638,21 @@ pub(crate) fn reindex(
         ))
         .map_err(|error| CtlError::message(format!("reindex failed: {error}")))?;
 
+    // A full manual reindex satisfies a pending post-migration request. A
+    // single-organization run does not: the other organizations are still
+    // unindexed.
+    if org.is_none() {
+        store
+            .run(microwave_api::reindex_job::clear_after_manual_reindex(
+                store.store(),
+            ))
+            .map_err(|error| {
+                CtlError::message(format!(
+                    "failed to clear the search reindex marker: {error}"
+                ))
+            })?;
+    }
+
     println!("search_backend: {}", backend.name());
     match org {
         Some(org) => println!("organization: {org}"),

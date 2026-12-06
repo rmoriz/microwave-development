@@ -2323,6 +2323,15 @@ snapshot or need to stage the copy yourself:
    `org-show <org>`, and a `knife` or `cinc-client` read against a test org,
    then drain clients over gradually.
 
+Imports record a pending search reindex in the store instead of contacting the
+search backend. On the next start, a server configured for OpenSearch or
+Elasticsearch rebuilds the index in the background, checks the indexed counts
+against the store, and records the completed request. Transient failures retry
+with backoff; after ten attempts the request stays pending for an operator. The
+embedded backend reads the relational store directly and ignores the marker. A
+full `microwave-ctl reindex` satisfies and clears the request; `--org` does not,
+because the other organizations are still unindexed.
+
 What the import preserves: users with their password hash format (legacy
 bcrypt/SHA1 variants are verified and upgraded on login), client and user
 keys, ACLs and group graph, containers, nodes, roles, environments, data bags,

@@ -209,10 +209,14 @@ async fn serve_command(
         None => state,
     };
     tracing::info!(%bind, %local_addr, scheme, "microwave-server listening");
+    let reindex_worker = microwave_api::reindex_job::spawn(state.clone());
     let gauge_refresh = otel
         .as_ref()
         .map(|_| spawn_gauge_refresh(state.clone(), Arc::clone(&metrics), gauge_refresh_seconds));
     let served = serve(state, listener, reload.tls_config, shutdown).await;
+    if let Some(worker) = reindex_worker {
+        worker.abort();
+    }
     flush_on_exit(gauge_refresh, otel).await;
     served?;
     Ok(())

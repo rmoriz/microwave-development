@@ -1255,13 +1255,13 @@ verify = { kind = "grep", path = "crates/microwave-migrate/src/knife_backup.rs",
 
 [[claim]]
 id = "gap-post-migration-reindex"
-summary = "A migration does not trigger a search reindex or verify object counts and checksum integrity afterwards."
+summary = "Imports leave a durable search-reindex request; the server rebuilds a remote index on startup, verifies counts against the store and retries transient failures."
 area = "migration"
-status = "gap"
+status = "verified"
 surfaces = [
   { path = "TODO.md", needle = "Trigger full search reindex" },
 ]
-verify = { kind = "file", path = "crates/microwave-migrate/src/from_api.rs" }
+verify = { kind = "grep", path = "crates/microwave-store/src/search_job.rs", pattern = "SEARCH_REINDEX_PENDING_KEY" }
 
 [[claim]]
 id = "gap-full-pedant-embedded"

@@ -33,7 +33,9 @@
 use chrono::{SecondsFormat, Utc};
 pub use microwave_store::Compression;
 use microwave_store::{
-    AuthzRepository, IdentityRepository, ImportTargetCounts, SqliteStore, StoreError, StoreSnapshot,
+    search_job::{SearchReindexRequest, SEARCH_REINDEX_PENDING_KEY},
+    AuthzRepository, IdentityRepository, ImportTargetCounts, KvRepository, SqliteStore, StoreError,
+    StoreSnapshot,
 };
 use microwave_store_postgres::PostgresStore;
 use serde::{Deserialize, Serialize};
@@ -510,7 +512,11 @@ pub fn import_database_with_compression(
         let existing = store.export_snapshot_with_options(false)?;
         merge_snapshot_into(&existing, &mut snapshot.data);
     }
-    store.import_snapshot(&snapshot.data)?;
+    mark_search_reindex_pending(&store)?;
+    if let Err(error) = store.import_snapshot(&snapshot.data) {
+        let _ = store.remove_kv(SEARCH_REINDEX_PENDING_KEY);
+        return Err(error.into());
+    }
     Ok(())
 }
 
@@ -653,7 +659,11 @@ pub fn import_postgres_with_compression(
         let existing = runtime.block_on(store.export_snapshot_with_options(false))?;
         merge_snapshot_into(&existing, &mut snapshot.data);
     }
-    runtime.block_on(store.import_snapshot(&snapshot.data))?;
+    mark_search_reindex_pending_postgres(&store, &runtime)?;
+    if let Err(error) = runtime.block_on(store.import_snapshot(&snapshot.data)) {
+        let _ = runtime.block_on(store.remove_kv(SEARCH_REINDEX_PENDING_KEY));
+        return Err(error.into());
+    }
     Ok(())
 }
 
@@ -922,6 +932,25 @@ fn runtime() -> Result<tokio::runtime::Runtime, MigrateError> {
         .enable_all()
         .build()
         .map_err(|error| MigrateError::Runtime(error.to_string()))
+}
+
+/// Record that a migration changed the metadata and the remote search index
+/// needs a rebuild. The server consumes this marker on its next start.
+fn mark_search_reindex_pending(store: &SqliteStore) -> Result<(), MigrateError> {
+    let request = SearchReindexRequest::new("import");
+    store
+        .set_kv(SEARCH_REINDEX_PENDING_KEY, &request.encode())
+        .map_err(MigrateError::from)
+}
+
+fn mark_search_reindex_pending_postgres(
+    store: &PostgresStore,
+    runtime: &tokio::runtime::Runtime,
+) -> Result<(), MigrateError> {
+    let request = SearchReindexRequest::new("import");
+    runtime
+        .block_on(store.set_kv(SEARCH_REINDEX_PENDING_KEY, &request.encode()))
+        .map_err(MigrateError::from)
 }
 
 /// Crawl a live legacy Chef Infra Server into the snapshot format.

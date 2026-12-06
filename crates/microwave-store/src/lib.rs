@@ -18,6 +18,7 @@ mod policies;
 mod quotas;
 mod reports;
 mod sandboxes;
+pub mod search_job;
 mod secrets;
 mod sqlite;
 pub mod timing;
