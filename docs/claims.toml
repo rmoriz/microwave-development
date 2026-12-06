@@ -1264,6 +1264,16 @@ surfaces = [
 verify = { kind = "grep", path = "crates/microwave-store/src/search_job.rs", pattern = "SEARCH_REINDEX_PENDING_KEY" }
 
 [[claim]]
+id = "gap-post-migration-checksum-audit"
+summary = "A migration does not audit every referenced cookbook blob checksum after import; local archive/knife imports write blobs, and S3/Garage still relies on bucket replication."
+area = "migration"
+status = "gap"
+surfaces = [
+  { path = "docs/deployment.md", needle = "replicate the bucket" },
+]
+verify = { kind = "file", path = "crates/microwave-migrate/src/archive.rs" }
+
+[[claim]]
 id = "gap-full-pedant-embedded"
 summary = "A full pedant `strict` run against the default embedded stack is green, 0 failures across the core, extended, and contract tags; the embedded search index is still a scan, not Tantivy."
 area = "docs"

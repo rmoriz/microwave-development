@@ -336,6 +336,7 @@ This document tracks the end-to-end engineering checklist for reimplementing the
   - [x] Crawl a running upstream server using `pivotal` credentials for metadata, ACLs, policies, nodes, roles, environments, data bags, and public keys.
   - [x] Crawl cookbook blobs from the legacy bookshelf layout with `--bookshelf-dir`: collect unique `(org_id, checksum, url)` pairs, skip existing local blobs, resolve relative URLs against the legacy base while signing them, fetch absolute presigned URLs directly, verify MD5, write atomically into `organization-<org_id>/checksum-<md5>`, and cap each blob at 64 MiB and each crawl at 4 GiB. Blob files without a `url` stay metadata-only. Use bucket replication for sources that do not expose per-file URLs.
 - [x] Trigger full search reindex and verify object counts and checksum integrity post-migration. <!-- verified: cargo test -p microwave-api --test reindex_job_test; cargo test -p microwave-migrate --test roundtrip_test import_records_a_pending_search_reindex -->
+- [ ] Audit imported cookbook blob checksums after migration (local bookshelf) and document S3/Garage replication. <!-- claim:gap-post-migration-checksum-audit -->
 
 ### 5.5 P1/P2 Compatibility Hardening
 - [x] P0: configurable superuser, organization ACLs, actor-identity key self-service, password-reset non-disclosure, session TTL/Secure cookies, form CSRF checks, OpenSearch mapping, strict search ACLs, depsolver cookbook ACLs.
