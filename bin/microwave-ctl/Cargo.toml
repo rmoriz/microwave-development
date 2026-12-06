@@ -1,5 +1,6 @@
 [package]
 name = "microwave-ctl-bin"
+description = "microwave-ctl and chef-server-ctl command-line binary."
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -7,6 +8,7 @@ rust-version.workspace = true
 
 [[bin]]
 name = "microwave-ctl"
+description = "microwave-ctl and chef-server-ctl command-line binary."
 path = "src/main.rs"
 
 [dependencies]

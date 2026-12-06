@@ -1,5 +1,6 @@
 [package]
 name = "microwave-authz"
+description = "Authorization graph and the default organization ACL policy."
 version.workspace = true
 edition.workspace = true
 license.workspace = true

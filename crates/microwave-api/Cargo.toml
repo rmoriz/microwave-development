@@ -1,5 +1,6 @@
 [package]
 name = "microwave-api"
+description = "HTTP API, middleware, routers and application state for Microwave Server."
 version.workspace = true
 edition.workspace = true
 license.workspace = true

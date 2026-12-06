@@ -1,5 +1,6 @@
 [package]
 name = "microwave-store"
+description = "Backend-neutral metadata store contract and SQLite implementation."
 version.workspace = true
 edition.workspace = true
 license.workspace = true

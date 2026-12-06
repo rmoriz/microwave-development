@@ -1,5 +1,6 @@
 [package]
 name = "microwave-limits"
+description = "Process-local request limit engine."
 version.workspace = true
 edition.workspace = true
 license.workspace = true

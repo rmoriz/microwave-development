@@ -69,6 +69,7 @@ const config: Config = {
           sidebarPath: './sidebars.ts',
           include: [
             'index.md',
+            'crates.md',
             'deployment.md',
             'kubernetes.md',
             'multi-tenant-mode.md',

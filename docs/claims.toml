@@ -2537,3 +2537,13 @@ area = "docs"
 status = "verified"
 surfaces = [ { path = "docs/quotas.md", needle = "a restore is never truncated" } ]
 verify = { kind = "grep", path = "crates/microwave-migrate/src/lib.rs", pattern = "Quota checks are not installed" }
+
+[[claim]]
+id = "docs-crate-map"
+summary = "docs/crates.md lists every workspace crate, its responsibility, key modules and main tests."
+area = "docs"
+status = "verified"
+surfaces = [
+  { path = "docs/crates.md", needle = "# Crate map" },
+]
+verify = { kind = "file", path = "docs/crates.md" }

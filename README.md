@@ -169,7 +169,7 @@ Disable the cache for one command with `KACHE_DISABLED=1 cargo test`.
 |---|---|
 | `chef-server/` | Vendored upstream server `15.10.127` source snapshot (commit `c38d169f083d064b8c542d912d072d8b88cf4c8c`). |
 | `chef/` | Vendored upstream client `19.4.47` source snapshot (commit `46354347bc125edc98c5f080ca2592d55ec0e4bc`). |
-| `crates/` | Rust workspace crates. |
+| `crates/` | Rust workspace crates; see the [crate map](docs/crates.md). |
 | `bin/` | Server and compatibility binaries. |
 | `.github/workflows/` | Pull-request, PostgreSQL, and nightly pedant gates. |
 | `docs/superpowers/specs/` | Architecture and design specifications. |

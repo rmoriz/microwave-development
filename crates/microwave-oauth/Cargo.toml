@@ -1,5 +1,6 @@
 [package]
 name = "microwave-oauth"
+description = "oc-id OAuth2, profile and password-reset compatibility service."
 version.workspace = true
 edition.workspace = true
 license.workspace = true

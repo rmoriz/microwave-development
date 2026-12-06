@@ -1,5 +1,6 @@
 [package]
 name = "microwave-load-bin"
+description = "Microwave load-test command-line binary."
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -7,6 +8,7 @@ rust-version.workspace = true
 
 [[bin]]
 name = "microwave-load"
+description = "Microwave load-test command-line binary."
 path = "src/main.rs"
 
 [dependencies]

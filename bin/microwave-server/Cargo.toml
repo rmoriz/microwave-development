@@ -1,5 +1,6 @@
 [package]
 name = "microwave-server"
+description = "Microwave Server binary: configuration, bootstrap and HTTP listeners."
 version.workspace = true
 edition.workspace = true
 license.workspace = true

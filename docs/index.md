@@ -58,6 +58,9 @@ Progress.
 
 The code, the issue tracker and these pages live at
 [github.com/rmoriz/microwave-development](https://github.com/rmoriz/microwave-development).
+
+- **[Crate map](./crates.md)** — every workspace crate, what it owns, and which
+  test suite pins it down.
 The marketing page is [Homepage](https://rmoriz.github.io/microwave-development/).
 
 [^cinc]: [Cinc Client](https://cinc.sh/) — the open-source Chef client distribution.

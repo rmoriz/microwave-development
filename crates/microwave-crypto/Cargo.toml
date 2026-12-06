@@ -1,5 +1,6 @@
 [package]
 name = "microwave-crypto"
+description = "Chef request signing, key handling and password verification."
 version.workspace = true
 edition.workspace = true
 license.workspace = true

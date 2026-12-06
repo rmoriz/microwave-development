@@ -1,5 +1,6 @@
 [package]
 name = "microwave-config"
+description = "Configuration schema, file loading and environment overrides."
 version.workspace = true
 edition.workspace = true
 license.workspace = true

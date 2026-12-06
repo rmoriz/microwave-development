@@ -1,5 +1,6 @@
 [package]
 name = "microwave-depsolver"
+description = "Cookbook dependency solver and version constraint parsing."
 version.workspace = true
 edition.workspace = true
 license.workspace = true

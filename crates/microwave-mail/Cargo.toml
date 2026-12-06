@@ -1,5 +1,6 @@
 [package]
 name = "microwave-mail"
+description = "Asynchronous SMTP mail delivery and password-reset messages."
 version.workspace = true
 edition.workspace = true
 license.workspace = true

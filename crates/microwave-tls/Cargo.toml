@@ -1,5 +1,6 @@
 [package]
 name = "microwave-tls"
+description = "TLS listener configuration and certificate loading."
 version.workspace = true
 edition.workspace = true
 license.workspace = true

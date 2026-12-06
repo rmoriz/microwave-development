@@ -1,5 +1,6 @@
 [package]
 name = "microwave-load"
+description = "Load-test fixtures and client simulation for Microwave Server."
 version.workspace = true
 edition.workspace = true
 license.workspace = true

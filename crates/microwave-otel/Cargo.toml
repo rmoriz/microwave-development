@@ -1,5 +1,6 @@
 [package]
 name = "microwave-otel"
+description = "OpenTelemetry metrics export and process gauges."
 version.workspace = true
 edition.workspace = true
 license.workspace = true

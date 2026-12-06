@@ -1,5 +1,6 @@
 [package]
 name = "microwave-objectstore"
+description = "Local and S3-compatible cookbook blob storage."
 version.workspace = true
 edition.workspace = true
 license.workspace = true

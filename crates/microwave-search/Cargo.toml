@@ -1,5 +1,6 @@
 [package]
 name = "microwave-search"
+description = "Chef search query parsing, indexing and backend adapters."
 version.workspace = true
 edition.workspace = true
 license.workspace = true

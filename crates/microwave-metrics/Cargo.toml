@@ -1,5 +1,6 @@
 [package]
 name = "microwave-metrics"
+description = "Request, dependency and search metrics registry."
 version.workspace = true
 edition.workspace = true
 license.workspace = true

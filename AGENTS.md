@@ -15,7 +15,7 @@
 - `docker/`: the pinned collector and Prometheus configs behind the root
   compose `observability` profile.
 - `docs/`: operator and contributor documentation. `docs/mcp.md` is the guide
-  the homepage links to.
+  the homepage links to. `docs/crates.md` is the crate map.
 - `docs/superpowers/`: specs and implementation plans.
 
 ## Which tests to run
