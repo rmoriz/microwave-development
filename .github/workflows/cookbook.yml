@@ -92,6 +92,10 @@ jobs:
       # The bundled verifier is Chef InSpec, not Cinc Auditor, and it refuses to
       # run without an accepted license. The rake tasks set it as well.
       CHEF_LICENSE: accept-no-persist
+      # `version 'latest'` resolves the release through api.github.com. Without
+      # a token the shared runner IPs exhaust the unauthenticated 60/hour
+      # limit, and the converge fails on a 403 "rate limit exceeded".
+      GITHUB_TOKEN: ${{ github.token }}
     steps:
       - uses: actions/checkout@v7
       - name: Docker
