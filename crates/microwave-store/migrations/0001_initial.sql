@@ -384,18 +384,6 @@ CREATE TABLE IF NOT EXISTS sandboxes (
     PRIMARY KEY (org_id, sandbox_id)
 );
 
--- Legacy duplicate of sandboxed_checksums, kept for databases created before
--- the current table existed. New writes populate both; sandbox_checksums is
--- the read/commit source on SQLite. Remove only with a forward migration that
--- copies any remaining rows.
-CREATE TABLE IF NOT EXISTS sandbox_checksums (
-    org_id TEXT NOT NULL REFERENCES orgs(id) ON DELETE CASCADE,
-    sandbox_id TEXT NOT NULL,
-    checksum TEXT NOT NULL,
-    created_at TEXT NOT NULL,
-    PRIMARY KEY (sandbox_id, org_id, checksum)
-);
-
 CREATE TABLE IF NOT EXISTS sandboxed_checksums (
     org_id TEXT NOT NULL REFERENCES orgs(id) ON DELETE CASCADE,
     sandbox_id TEXT NOT NULL,

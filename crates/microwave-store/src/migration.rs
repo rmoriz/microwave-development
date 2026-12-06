@@ -108,8 +108,8 @@ pub struct StoreSnapshot {
     /// Explicit sandbox rows. Carries empty in-flight sandboxes that have no
     /// uploaded checksums yet.
     pub sandboxes: Vec<SandboxRow>,
-    /// Pending sandbox upload rows used by SQLite's commit path. PostgreSQL
-    /// derives this collection from `sandboxed_checksums` instead.
+    /// Pending sandbox upload rows from older SQLite snapshots; imports merge
+    /// them into `sandboxed_checksums`. New exports leave this empty.
     pub sandbox_checksums: Vec<SandboxChecksumRow>,
     /// Telemetry event rows, when the source table exists.
     pub telemetry: Vec<TelemetryRow>,
@@ -1511,23 +1511,9 @@ impl SqliteStore {
             } else {
                 Vec::new()
             },
-            sandbox_checksums: if table_exists(&connection, "sandbox_checksums")? {
-                collect(
-                    &connection,
-                    "SELECT org_id, sandbox_id, checksum, created_at
-                     FROM sandbox_checksums ORDER BY org_id, sandbox_id, checksum",
-                    |row| {
-                        Ok(SandboxChecksumRow {
-                            org_id: row.get(0)?,
-                            sandbox_id: row.get(1)?,
-                            checksum: row.get(2)?,
-                            created_at: row.get(3)?,
-                        })
-                    },
-                )?
-            } else {
-                Vec::new()
-            },
+            // Legacy SQLite snapshots may carry this collection. New exports
+            // leave it empty; import merges it into `sandboxed_checksums`.
+            sandbox_checksums: Vec::new(),
             telemetry: if table_exists(&connection, "telemetry")? {
                 collect(
                     &connection,
@@ -1587,7 +1573,7 @@ where
     Ok(values)
 }
 
-fn table_exists(connection: &Connection, table: &str) -> Result<bool, StoreError> {
+pub(crate) fn table_exists(connection: &Connection, table: &str) -> Result<bool, StoreError> {
     let exists: i64 = connection.query_row(
         "SELECT EXISTS(SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = ?1)",
         [table],
@@ -2062,8 +2048,8 @@ fn import_all(
         )?;
     }
 
-    // Backfill explicit sandboxes and SQLite's commit-path checksum rows for
-    // pre-sandbox snapshots and older crawler output.
+    // Backfill explicit sandboxes for pre-sandbox snapshots and older crawler
+    // output.
     transaction.execute(
         "INSERT OR IGNORE INTO sandboxes (org_id, sandbox_id, created_at)
          SELECT org_id, sandbox_id, MIN(created_at)
@@ -2071,12 +2057,18 @@ fn import_all(
          GROUP BY org_id, sandbox_id",
         [],
     )?;
-    transaction.execute(
-        "INSERT OR IGNORE INTO sandbox_checksums (org_id, sandbox_id, checksum, created_at)
-         SELECT org_id, sandbox_id, checksum, created_at
-         FROM sandboxed_checksums",
-        [],
-    )?;
+    for row in &snapshot.sandbox_checksums {
+        // Older SQLite snapshots can carry rows that were only in the removed
+        // `sandbox_checksums` table. Merge them without overwriting the
+        // upstream collection.
+        transaction.execute(
+            "INSERT OR IGNORE INTO sandboxed_checksums
+                 (org_id, sandbox_id, checksum, created_at)
+             VALUES (?1, ?2, ?3, ?4)",
+            params![row.org_id, row.sandbox_id, row.checksum, row.created_at],
+        )?;
+    }
+
     for row in &snapshot.sandboxes {
         transaction.execute(
             "INSERT INTO sandboxes (org_id, sandbox_id, created_at)
@@ -2084,15 +2076,6 @@ fn import_all(
              ON CONFLICT(org_id, sandbox_id)
              DO UPDATE SET created_at = excluded.created_at",
             params![row.org_id, row.sandbox_id, row.created_at],
-        )?;
-    }
-    for row in &snapshot.sandbox_checksums {
-        transaction.execute(
-            "INSERT INTO sandbox_checksums (org_id, sandbox_id, checksum, created_at)
-             VALUES (?1, ?2, ?3, ?4)
-             ON CONFLICT(sandbox_id, org_id, checksum)
-             DO UPDATE SET created_at = excluded.created_at",
-            params![row.org_id, row.sandbox_id, row.checksum, row.created_at],
         )?;
     }
 

@@ -1,19 +1,11 @@
 //! The SQLite and PostgreSQL schemas must describe the same logical database.
 //!
 //! Column declarations differ per dialect (TEXT vs TIMESTAMPTZ, INTEGER
-//! PRIMARY KEY vs BIGSERIAL), so this compares table and column *names*. One
-//! exception is recorded explicitly: `sandbox_checksums` is a legacy SQLite
-//! table kept for databases created before `sandboxed_checksums`.
+//! PRIMARY KEY vs BIGSERIAL), so this compares table and column *names*.
 use std::collections::{BTreeMap, BTreeSet};
 
 const SQLITE: &str = include_str!("../migrations/0001_initial.sql");
 const POSTGRES: &str = include_str!("../../microwave-store-postgres/migrations/0001_initial.sql");
-
-/// Tables allowed to exist on only one backend, with the reason.
-const SQLITE_ONLY: &[(&str, &str)] = &[(
-    "sandbox_checksums",
-    "legacy duplicate of sandboxed_checksums kept for old SQLite databases",
-)];
 
 fn tables(sql: &str) -> BTreeMap<String, BTreeSet<String>> {
     let mut tables = BTreeMap::new();
@@ -93,17 +85,6 @@ fn sqlite_and_postgres_schemas_agree_on_tables_and_columns() {
     let postgres = tables(POSTGRES);
 
     for (table, columns) in &sqlite {
-        let reason = SQLITE_ONLY
-            .iter()
-            .find(|(name, _)| name == table)
-            .map(|(_, reason)| *reason);
-        if let Some(reason) = reason {
-            assert!(
-                !postgres.contains_key(table),
-                "{table} is listed as SQLite-only ({reason}) but PostgreSQL has it too"
-            );
-            continue;
-        }
         let postgres_columns = postgres
             .get(table)
             .unwrap_or_else(|| panic!("PostgreSQL schema is missing table {table}; SQLite has it"));
@@ -121,7 +102,7 @@ fn sqlite_and_postgres_schemas_agree_on_tables_and_columns() {
     }
     assert_eq!(
         sqlite.len(),
-        postgres.len() + SQLITE_ONLY.len(),
-        "an unlisted table exists on only one backend"
+        postgres.len(),
+        "the schemas have a different number of tables"
     );
 }

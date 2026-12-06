@@ -1493,7 +1493,6 @@ impl SqliteStore {
             "DELETE FROM cookbook_artifacts WHERE org_id = ?1",
             "DELETE FROM sandboxes WHERE org_id = ?1",
             "DELETE FROM sandboxed_checksums WHERE org_id = ?1",
-            "DELETE FROM sandbox_checksums WHERE org_id = ?1",
             "DELETE FROM actor_keys
              WHERE actor_type = 'client'
                AND actor_id IN (SELECT id FROM clients WHERE org_id = ?1)",

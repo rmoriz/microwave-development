@@ -1764,6 +1764,20 @@ async fn import_sandboxed_checksums(
         .await
         .map_err(db)?;
     }
+    for row in &snapshot.sandbox_checksums {
+        sqlx::query(
+            "INSERT INTO sandboxed_checksums (org_id, sandbox_id, checksum, created_at)
+             VALUES ($1, $2, $3, $4)
+             ON CONFLICT (sandbox_id, org_id, checksum) DO NOTHING",
+        )
+        .bind(&row.org_id)
+        .bind(&row.sandbox_id)
+        .bind(&row.checksum)
+        .bind(&row.created_at)
+        .execute(&mut **transaction)
+        .await
+        .map_err(db)?;
+    }
     // Derive sandbox rows for pre-sandbox snapshots and older crawler output.
     // Explicit rows, including empty in-flight sandboxes, are applied next.
     sqlx::query(

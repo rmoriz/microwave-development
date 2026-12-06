@@ -64,7 +64,8 @@ impl SqliteStore {
             found
         };
 
-        // Both tables get the whole sandbox in one multi-row insert.
+        // Both tables previously received the whole sandbox; only the
+        // upstream-compatible table remains.
         if !checksums.is_empty() {
             let placeholders = ["(?, ?, ?, ?)"].repeat(checksums.len()).join(", ");
             let mut bindings: Vec<&str> = Vec::with_capacity(checksums.len() * 4);
@@ -74,13 +75,11 @@ impl SqliteStore {
                 bindings.push(checksum.as_str());
                 bindings.push(timestamp.as_str());
             }
-            for table in ["sandboxed_checksums", "sandbox_checksums"] {
-                let sql = format!(
-                    "INSERT OR IGNORE INTO {table}
-                     (org_id, sandbox_id, checksum, created_at) VALUES {placeholders}"
-                );
-                tx.execute(&sql, params_from_iter(bindings.iter().copied()))?;
-            }
+            let sql = format!(
+                "INSERT OR IGNORE INTO sandboxed_checksums
+                 (org_id, sandbox_id, checksum, created_at) VALUES {placeholders}"
+            );
+            tx.execute(&sql, params_from_iter(bindings.iter().copied()))?;
         }
 
         let checks = checksums
@@ -111,7 +110,7 @@ impl SqliteStore {
     ) -> Result<Vec<String>, StoreError> {
         let connection = self.connection();
         let mut statement = connection.prepare(
-            "SELECT checksum FROM sandbox_checksums
+            "SELECT checksum FROM sandboxed_checksums
              WHERE org_id = ?1 AND sandbox_id = ?2 ORDER BY checksum",
         )?;
         let rows = statement.query_map(params![org_id, sandbox_id], |row| row.get(0))?;
@@ -181,16 +180,12 @@ impl SqliteStore {
         let tx = connection.transaction()?;
         tx.execute(
             "INSERT OR IGNORE INTO checksums (org_id, checksum, created_at)
-             SELECT org_id, checksum, ?3 FROM sandbox_checksums
+             SELECT org_id, checksum, ?3 FROM sandboxed_checksums
              WHERE org_id = ?1 AND sandbox_id = ?2",
             params![org_id, sandbox_id, timestamp],
         )?;
         tx.execute(
             "DELETE FROM sandboxed_checksums WHERE org_id = ?1 AND sandbox_id = ?2",
-            params![org_id, sandbox_id],
-        )?;
-        tx.execute(
-            "DELETE FROM sandbox_checksums WHERE org_id = ?1 AND sandbox_id = ?2",
             params![org_id, sandbox_id],
         )?;
         tx.execute(

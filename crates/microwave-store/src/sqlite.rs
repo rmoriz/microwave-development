@@ -389,6 +389,20 @@ fn migrate(connection: &Connection) -> Result<(), StoreError> {
     // Environment `cookbook_versions` constraints are derived on write; older
     // rows stay NULL and the solver parses the body for those.
     add_column_if_missing(connection, "environments", "cookbook_constraints", "TEXT")?;
+
+    // SQLite used to keep pending sandbox checksums in a second table,
+    // `sandbox_checksums`, alongside `sandboxed_checksums`. Copy any rows a
+    // pre-removal database still has and drop the legacy table. New databases
+    // never create it.
+    if crate::migration::table_exists(connection, "sandbox_checksums")? {
+        connection.execute_batch(
+            "INSERT OR IGNORE INTO sandboxed_checksums
+                 (org_id, sandbox_id, checksum, created_at)
+             SELECT org_id, sandbox_id, checksum, created_at
+             FROM sandbox_checksums;
+             DROP TABLE sandbox_checksums;",
+        )?;
+    }
     Ok(())
 }
 
