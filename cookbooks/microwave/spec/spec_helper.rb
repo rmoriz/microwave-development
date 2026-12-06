@@ -49,5 +49,9 @@ RSpec.configure do |c|
     # The server resource refreshes the apt index only while it does not know
     # logrotate; stub the guard so no spec runs apt-cache.
     stub_command('apt-cache show logrotate >/dev/null 2>&1').and_return(true)
+
+    # No spec queries the build host for an installed package; contexts that
+    # exercise an upgrade override this.
+    allow(Microwave::Upgrade).to receive(:installed_version).and_return('')
   end
 end

@@ -34,6 +34,11 @@ namespace :kitchen do
     sh('bash', '-o', 'pipefail', '-c', kitchen_command(:split, logs))
   end
 
+  desc 'Run the embedded kitchen suite'
+  task :embedded do
+    sh('bash', '-o', 'pipefail', '-c', kitchen_command(:embedded, logs))
+  end
+
   desc 'Run the disable kitchen suite'
   task :disable do
     sh('bash', '-o', 'pipefail', '-c', kitchen_command(:disable, logs))
@@ -41,6 +46,6 @@ namespace :kitchen do
 end
 
 desc 'Run all kitchen suites'
-task kitchen: %w(kitchen:all_in_one kitchen:split kitchen:disable)
+task kitchen: %w(kitchen:all_in_one kitchen:split kitchen:embedded kitchen:disable)
 
 task default: :spec

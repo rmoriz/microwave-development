@@ -1,13 +1,14 @@
 # Chef cookbook
 
 [`cookbooks/microwave`](../cookbooks/microwave/README.md) installs and
-configures Microwave Server, PostgreSQL 19, OpenSearch 3.9 and, optionally,
-Garage behind nginx on Debian 13 nodes. The cookbook is resource-oriented: the
-four resources `microwave_server`, `microwave_postgresql`,
-`microwave_opensearch` and `microwave_garage` compose on one node or spread over
+configures Microwave Server on Debian 13 nodes: either embedded (SQLite,
+in-process search, local object store) or with PostgreSQL 19, OpenSearch 3.9
+and, optionally, Garage behind nginx. The cookbook is resource-oriented:
+`microwave_server`, `microwave_postgresql`, `microwave_opensearch`,
+`microwave_garage` and `microwave_backup` compose on one node or spread over
 several, and the recipes only wrap them. The
 [README](../cookbooks/microwave/README.md) is the reference for every resource,
-property and attribute; this page shows the two topologies.
+property and attribute; this page shows the topologies.
 
 It needs Chef Infra Client 19.4.46 or newer, below 20. The MCP endpoint stays
 off: the cookbook renders no `[mcp]` block, and it stays `experimental` when you
@@ -23,10 +24,25 @@ limit or an API outage fails the run. A `GITHUB_TOKEN` in the environment lifts
 the anonymous limit; pinning a published version asks that release's tag
 endpoint directly and is the escape hatch when `latest` stays broken.
 
-## Minimal embedded node
+## Embedded-only node
 
-The whole stack on one node: PostgreSQL and OpenSearch on loopback, the local
-object store, Garage only when asked for.
+The smallest install: SQLite metadata, the in-process search and the local
+object store, with no PostgreSQL, OpenSearch or Garage on the node.
+
+```ruby
+node.default['microwave']['bind'] = 'chef.example.com'
+node.default['microwave']['create_organization'] = true
+include_recipe 'microwave::embedded'
+```
+
+The data lives under `/var/lib/microwave`. The pre-upgrade snapshots cover
+SQLite, the local bookshelf and the private keys; a Garage or S3 object store
+is not part of an embedded install.
+
+## All-in-one (external backends)
+
+The whole external stack on one node: PostgreSQL and OpenSearch on loopback,
+the local object store, Garage only when asked for.
 
 ```ruby
 node.default['microwave']['bind'] = 'chef.example.com'
@@ -109,6 +125,17 @@ the system trust store.
 clients reach the store at, and the store certificate has to cover that host.
 The backends' CA files are `/etc/microwave/tls/ca.crt` on each backend node;
 Garage's certificate is a separate pair from its own CA.
+
+## Backup and rollback
+
+Before a package version change the server resource snapshots the metadata
+(SQLite `VACUUM INTO` or PostgreSQL `pg_dump`), the local bookshelf and the
+private keys under `/var/backups/microwave/pre-upgrade/`. A failed health
+check after the upgrade leaves a marker that keeps later converges failing
+until `/usr/local/sbin/microwave-rollback` restores the snapshot and the old
+package version. Garage and S3 blobs are deliberately left out; protect them
+with the store's own tooling. The cookbook README has the full sequence,
+including the PostgreSQL client-tool install and the marker rules.
 
 ## The service switches
 

@@ -11,7 +11,7 @@ describe 'microwave metadata' do
 
   it 'is named microwave and supports debian 13 only' do
     expect(metadata.name).to eq('microwave')
-    expect(metadata.version).to eq('0.1.0')
+    expect(metadata.version).to eq('0.2.0')
     expect(metadata.platforms).to eq('debian' => '>= 13.0')
   end
 
@@ -53,8 +53,8 @@ describe 'microwave metadata' do
 
   it 'declares the recipes and the source' do
     expect(metadata.recipes.keys).to contain_exactly(
-      'microwave::default', 'microwave::server', 'microwave::database', 'microwave::search',
-      'microwave::garage', 'microwave::disable', 'microwave::enable'
+      'microwave::default', 'microwave::embedded', 'microwave::server', 'microwave::database',
+      'microwave::search', 'microwave::garage', 'microwave::disable', 'microwave::enable'
     )
     expect(metadata.source_url).to eq('https://github.com/rmoriz/microwave-development')
     expect(metadata.issues_url).to eq('https://github.com/rmoriz/microwave-development/issues')

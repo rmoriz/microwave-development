@@ -1,18 +1,21 @@
-# The server alone. A wrapper sets node['microwave']['database_host'] and
-# node['microwave']['search_host']; the backend material is either handed in as
-# attributes or read from files. The password comes from
-# node['microwave']['database_password_file'], which defaults to the file the
-# database resource writes on a single node. The CA comes from
-# node['microwave']['ca_certs'] or node['microwave']['ca_cert_file']; without
-# either, the local CA the database wrote is trusted.
+# The server recipe serves both install types. An external node sets
+# node['microwave']['database_host'] and node['microwave']['search_host'] (the
+# split layout does this itself; `microwave::default` defaults both to
+# loopback). An embedded node uses SQLite, the in-process search and the local
+# object store and needs neither host.
+
+install_type = node['microwave']['install_type']
+embedded = install_type == 'embedded'
 
 database_host = node['microwave']['database_host']
 search_host = node['microwave']['search_host']
 password_file = node['microwave']['database_password_file']
 ca_cert_file = node['microwave']['ca_cert_file']
 
-raise "microwave::server needs node['microwave']['database_host']" if database_host.to_s.empty?
-raise "microwave::server needs node['microwave']['search_host']" if search_host.to_s.empty?
+unless embedded
+  raise "microwave::server needs node['microwave']['database_host']" if database_host.to_s.empty?
+  raise "microwave::server needs node['microwave']['search_host']" if search_host.to_s.empty?
+end
 
 # The bind doubles as the fallback base the served and the presigned URLs are
 # built from, so a name is resolved to a literal address before the resource
@@ -50,60 +53,72 @@ listen_address = begin
 listen = "#{listen_address.include?(':') ? "[#{listen_address}]" : listen_address}:8000"
 
 microwave_server 'default' do
+  install_type install_type
+  version node['microwave']['version']
   bind listen
   public_url node['microwave']['public_url'] unless node['microwave']['public_url'].to_s.empty?
 
-  object_store_backend node['microwave']['object_store_backend']
-  object_store_bucket node['microwave']['object_store_bucket']
-  object_store_endpoint node['microwave']['object_store_endpoint']
-  object_store_region node['microwave']['object_store_region']
-  object_store_path_style node['microwave']['object_store_path_style']
-  object_store_access_key_file node['microwave']['object_store_access_key_file']
-  object_store_secret_key_file node['microwave']['object_store_secret_key_file']
+  if embedded
+    # The embedded install is the whole local stack: SQLite metadata, the
+    # in-process search and the local bookshelf. Nothing remote is rendered,
+    # which the resource enforces as well.
+    object_store_backend 'local'
+  else
+    object_store_backend node['microwave']['object_store_backend']
+    object_store_bucket node['microwave']['object_store_bucket']
+    object_store_endpoint node['microwave']['object_store_endpoint']
+    object_store_region node['microwave']['object_store_region']
+    object_store_path_style node['microwave']['object_store_path_style']
+    object_store_access_key_file node['microwave']['object_store_access_key_file']
+    object_store_secret_key_file node['microwave']['object_store_secret_key_file']
 
-  database_url lazy {
-    password = node['microwave']['database_password']
-    if password.to_s.empty?
-      password = begin
-                   ::File.read(password_file).strip
-                 rescue Errno::ENOENT, Errno::EACCES
-                   raise "microwave::server needs node['microwave']['database_password'] " \
-                         "or a readable #{password_file}"
-                 end
-    end
+    database_url lazy {
+      password = node['microwave']['database_password']
+      if password.to_s.empty?
+        password = begin
+                     ::File.read(password_file).strip
+                   rescue Errno::ENOENT, Errno::EACCES
+                     raise "microwave::server needs node['microwave']['database_password'] " \
+                           "or a readable #{password_file}"
+                   end
+      end
 
-    if password.to_s.empty?
-      raise "microwave::server needs node['microwave']['database_password'] " \
-            "or a non-empty #{password_file}"
-    end
+      if password.to_s.empty?
+        raise "microwave::server needs node['microwave']['database_password'] " \
+              "or a non-empty #{password_file}"
+      end
 
-    "postgres://#{node['microwave']['database_user']}:#{password}@#{node['microwave']['database_host']}:" \
-      "#{node['microwave']['database_port']}/#{node['microwave']['database_name']}?sslmode=require"
-  }
+      "postgres://#{node['microwave']['database_user']}:#{password}@#{node['microwave']['database_host']}:" \
+        "#{node['microwave']['database_port']}/#{node['microwave']['database_name']}?sslmode=require"
+    }
 
-  search_url "https://#{node['microwave']['search_host']}:9200"
+    search_url "https://#{node['microwave']['search_host']}:9200"
 
-  ca_certs lazy {
-    if node['microwave']['ca_certs'].any?
-      node['microwave']['ca_certs']
-    elsif ca_cert_file && ::File.exist?(ca_cert_file)
-      [::File.read(ca_cert_file)]
-    elsif ::File.exist?(Microwave::TLS.ca_cert)
-      [::File.read(Microwave::TLS.ca_cert)]
-    else
-      []
-    end
-  }
+    ca_certs lazy {
+      if node['microwave']['ca_certs'].any?
+        node['microwave']['ca_certs']
+      elsif ca_cert_file && ::File.exist?(ca_cert_file)
+        [::File.read(ca_cert_file)]
+      elsif ::File.exist?(Microwave::TLS.ca_cert)
+        [::File.read(Microwave::TLS.ca_cert)]
+      else
+        []
+      end
+    }
+  end
 end
 
 # The package creates /etc/microwave as 0750 root:microwave. PostgreSQL and
 # OpenSearch run as their own users and read the TLS material below it, so the
-# directory is widened for every topology. Managing it here keeps the backend
-# resources from flipping it back on the next run.
-directory '/etc/microwave' do
-  owner 'root'
-  group 'root'
-  mode '0755'
+# directory is widened for every external topology. Managing it here keeps the
+# backend resources from flipping it back on the next run. An embedded node has
+# no backend user, so the package's 0750 is enough.
+unless embedded
+  directory '/etc/microwave' do
+    owner 'root'
+    group 'root'
+    mode '0755'
+  end
 end
 
 # The deployment proof: one admin, one organization, one membership. The CLI

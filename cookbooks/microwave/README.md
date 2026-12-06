@@ -1,14 +1,14 @@
 # microwave
 
 Installs and configures
-[Microwave Server](https://github.com/rmoriz/microwave-development), its
-PostgreSQL database, its OpenSearch backend and its Garage object store on
-Debian 13 (`trixie`). The first three come from packages; Garage is a pinned
-static binary.
+[Microwave Server](https://github.com/rmoriz/microwave-development) on Debian
+13 (`trixie`): either embedded (SQLite, in-process search, local object store)
+or with its PostgreSQL database, OpenSearch backend and Garage object store.
+The packages come from GitHub releases; Garage is a pinned static binary.
 
 The cookbook is resource-oriented: `microwave_server`, `microwave_postgresql`,
-`microwave_opensearch` and `microwave_garage` compose on one node or spread
-over several, and the recipes only wrap them.
+`microwave_opensearch`, `microwave_garage` and `microwave_backup` compose on
+one node or spread over several, and the recipes only wrap them.
 
 Microwave's MCP endpoint is experimental. This cookbook renders no `[mcp]`
 block, so MCP stays off until you add one; once it is on, its writes are on by
@@ -33,6 +33,7 @@ All four resources carry `:install`, plus `:enable` and `:disable` for the
 | `microwave_postgresql` | PostgreSQL 19 from the PGDG repository (pinned), the `microwave` system group without login | A cookbook-generated CA and the `db` service certificate, `/etc/microwave/db.password`, `conf.d/microwave.conf` (TLS on), `pg_hba.conf`, the application role and its database |
 | `microwave_opensearch` | OpenSearch 3.9.0 (pinned) and nginx | `/etc/opensearch/opensearch.yml` on loopback port 9210, the JVM heap, the `vm.max_map_count` sysctl, and the nginx TLS proxy on port 9200 |
 | `microwave_garage` | The pinned Garage static binary from the official release URL, and nginx | `/etc/garage.toml` (mode `0640`, `root:garage`), the `/etc/microwave/garage.*` secret files, the `garage` unit, the nginx TLS proxy on `3900`, the certificate pair, and the layout, bucket and key provisioning |
+| `microwave_backup` | Nothing (it runs the installed CLI) | A pre-upgrade snapshot under `node['microwave']['backup_dir']/pre-upgrade`, its `.meta`, a `microwave.toml` copy, and the retention of the older snapshots |
 
 The server package comes from `rmoriz/microwave-development` releases.
 `version: 'latest'` asks the GitHub API for the newest release and requires its
@@ -49,12 +50,22 @@ hold it back.
 
 | Property | Type | Default | Details |
 |---|---|---|---|
-| `database_url` | String | — | Required. Rendered into `[database]`, as is. |
-| `search_url` | String | — | Required. Rendered into `[search]`, as is. |
+| `install_type` | String | `node['microwave']['install_type']` | `external` renders PostgreSQL and OpenSearch; `embedded` renders SQLite, the in-process search and the local object store. |
+| `database_url` | String | — | External only; required there. Rendered into `[database]`, as is. |
+| `search_url` | String | — | External only; required there. Rendered into `[search]`, as is. |
 | `bind` | String | `node['microwave']['bind']` | Rendered into `[server] bind`, with port. The recipe resolves a name to an address first. |
 | `public_url` | String | unset | `server.public_url`; rendered only when given. |
-| `version` | String | `'latest'` | `latest` or `x.y.z`, nothing else. |
-| `ca_certs` | Array | `[]` | PEM CAs written to `/usr/local/share/ca-certificates` and installed with `update-ca-certificates`. |
+| `version` | String | `node['microwave']['version']` | `latest` or `x.y.z`, nothing else. Pin it to stay on, or return to, a release. |
+| `backup_enabled` | Boolean | `node['microwave']['backup_enabled']` | Take a snapshot before a package version change. |
+| `backup_dir` | String | `node['microwave']['backup_dir']` | Root of the `pre-upgrade/` snapshots. |
+| `backup_keep` | Integer | `node['microwave']['backup_keep']` | Number of pre-upgrade snapshots to keep. |
+| `manage_pg_client` | Boolean | `node['microwave']['manage_pg_client']` | Install `postgresql-client-19` from PGDG on an external node for `pg_dump`/`pg_restore`. |
+| `ca_certs` | Array | `[]` | PEM CAs written to `/usr/local/share/ca-certificates` and installed with `update-ca-certificates`. External only. |
+
+Embedded installs take neither URL: the template renders `driver = "sqlite"`
+and `backend = "embedded"` without a `url`, and the resource refuses a
+non-local object store. The ordering drop-in (`After=postgresql.service
+opensearch.service`) is removed on an embedded node.
 
 A `bind` name is resolved before it is written. When the name resolves to a
 loopback address — stock Debian maps the hostname to `127.0.1.1` in
@@ -167,8 +178,9 @@ them into `node['microwave']['garage_digests']`.
 
 | Recipe | Contents |
 |---|---|
-| `microwave::default` | All four resources on one node, garage only when `object_store_backend` is `garage`. Backend hosts default to `127.0.0.1` unless a wrapper set them. |
-| `microwave::server` | The server only, pointed at `database_host` and `search_host`. |
+| `microwave::default` | The external all-in-one: PostgreSQL, OpenSearch, the server, and Garage only when `object_store_backend` is `garage`. Backend hosts default to `127.0.0.1` unless a wrapper set them. |
+| `microwave::embedded` | The server alone with SQLite, the in-process search and the local object store. No PostgreSQL, OpenSearch or Garage. |
+| `microwave::server` | The server only; `install_type` decides between the external hosts and the embedded backends. |
 | `microwave::database` | PostgreSQL only. |
 | `microwave::search` | OpenSearch only. |
 | `microwave::garage` | Garage only, for a node a wrapper points the server at. |
@@ -186,6 +198,12 @@ pick up.
 |---|---|---|
 | `node['microwave']['bind']` | node FQDN, else hostname | Address or name the server binds; the recipe resolves a name, prefers the primary address over a loopback result, keeps a literal address as given, and appends `:8000`. |
 | `node['microwave']['public_url']` | `nil` | `server.public_url` when set; the explicit way to publish a reachable base without changing the bind. |
+| `node['microwave']['install_type']` | `'external'` | `external` (PostgreSQL and OpenSearch) or `embedded` (SQLite, embedded search, local store). |
+| `node['microwave']['version']` | `'latest'` | Server package release; pin `x.y.z` to stay on or return to a release. |
+| `node['microwave']['backup_enabled']` | `true` | Snapshot before a package version change. |
+| `node['microwave']['backup_dir']` | `/var/backups/microwave` | Root of the `pre-upgrade/` snapshots. |
+| `node['microwave']['backup_keep']` | `5` | Number of pre-upgrade snapshots to retain. |
+| `node['microwave']['manage_pg_client']` | `true` | Install `postgresql-client-19` for PostgreSQL snapshots on an external node. |
 | `node['microwave']['database_name']` | `'microwave'` | Database and the name in the connection URL. |
 | `node['microwave']['database_user']` | `'microwave'` | Role and the name in the connection URL. |
 | `node['microwave']['database_host']` | `nil` | Database node; `microwave::default` defaults it to `127.0.0.1`. |
@@ -220,9 +238,24 @@ up like the backend keys the TLS section describes.
 
 ## Topologies
 
-### All-in-one
+### Embedded-only
 
-The whole stack on one node. Only the bind is worth setting:
+One node with no external services: SQLite, the in-process search and the
+local object store. Only the bind is worth setting:
+
+```ruby
+node.default['microwave']['bind'] = 'chef.example.com'
+node.default['microwave']['create_organization'] = true
+include_recipe 'microwave::embedded'
+```
+
+The data lives under `/var/lib/microwave`; the pre-upgrade snapshots (and a
+`microwave_backup` resource) cover it. Garage and S3 are not part of this
+install type.
+
+### All-in-one (external backends)
+
+The whole external stack on one node. Only the bind is worth setting:
 
 ```ruby
 node.default['microwave']['bind'] = 'chef.example.com'
@@ -299,6 +332,62 @@ answering before the backends go. `microwave::enable` is the inverse and starts
 nginx first. A single resource's `:enable` never starts nginx — nginx is shared
 by both proxies, so `microwave::enable` belongs on the same node.
 
+## Backup and rollback
+
+Before a package version change, `microwave_server` takes a snapshot with
+`microwave-ctl backup --tar --include-private-keys` and stores it as
+
+```
+<backup_dir>/pre-upgrade/<UTC>-<from>-to-<to>.tar
+<backup_dir>/pre-upgrade/<UTC>-<from>-to-<to>.tar.meta
+<backup_dir>/pre-upgrade/<UTC>-<from>-to-<to>.tar.toml
+```
+
+The snapshot contains the SQLite metadata (`VACUUM INTO`) or a PostgreSQL
+`pg_dump`, the local `bookshelf/` blobs and the `private/` keys; the `.toml`
+copy is the configuration the old version ran with. `backup_keep` snapshots
+are retained. A failed snapshot aborts the converge before `dpkg` replaces the
+package. The `microwave_backup` resource can also be declared on its own for a
+manual snapshot.
+
+The snapshot deliberately does **not** include a Garage or S3 object store.
+Those blobs live outside `/var/lib/microwave` and need their own protection;
+the resource logs a warning and records the backend in the `.meta`. A restore
+expects the external store to be intact.
+
+The server package does not depend on PostgreSQL's client tools. On an
+external node `manage_pg_client` installs `postgresql-client-19` from PGDG, so
+`pg_dump` and `pg_restore` match the server.
+
+After a version change the resource waits for the unit, `microwave-ctl
+status` and a `/_status` probe (twice, so a process that starts and exits is
+not counted). A failed health check writes `<backup_dir>/ROLLBACK_REQUIRED`
+and fails the converge; every later converge fails until the rollback runs.
+
+```sh
+sudo /usr/local/sbin/microwave-rollback --list
+sudo /usr/local/sbin/microwave-rollback          # newest snapshot
+sudo /usr/local/sbin/microwave-rollback --yes    # no prompt
+```
+
+The script stops and masks `microwave-server`, installs the cached old `.deb`
+(or downloads it from the matching GitHub release with its published
+checksum), restores the snapshot with the old CLI, restores the data
+directory's `microwave` ownership (the restore runs as root), starts the unit
+and probes `/_status` twice before reporting success. `--restore-config` also
+restores the `microwave.toml` copy. A manual `microwave-ctl restore` has the
+same ownership caveat: run it as the `microwave` user or run `chown -R
+microwave:microwave /var/lib/microwave` before starting the service. The node
+must run systemd, and a PostgreSQL restore requires the other replicas to be
+stopped. After the rollback:
+
+1. set `node['microwave']['version']` to the rolled-back version,
+2. converge; the `ROLLBACK_ACTIVE` marker is removed once the installed
+   version matches the declared one.
+
+A package downgrade by attribute alone is refused; the `ROLLBACK_ACTIVE`
+marker blocks it until the snapshot is restored.
+
 ## TLS and the `sslmode=require` limit
 
 Each node issues its own CA (`/etc/microwave/tls/ca.crt`, ten years) and the
@@ -333,8 +422,9 @@ split server therefore needs all three CAs concatenated into the one
 bundle install                             # once
 bundle exec rspec                          # ChefSpec, no docker needed
 bundle exec cookstyle                      # lint
-bundle exec rake kitchen:all_in_one        # one node, every resource
+bundle exec rake kitchen:all_in_one        # one node, every external resource
 bundle exec rake kitchen:split             # server node against three backends
+bundle exec rake kitchen:embedded          # SQLite, embedded search, local store
 bundle exec rake kitchen:disable           # switch off, data survives, switch on
 ```
 

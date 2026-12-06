@@ -20,9 +20,13 @@ secret_key = "<%= toml.(@object_store[:secret_key]) %>"
 <% end -%>
 
 [database]
-driver = "postgres"
+driver = "<%= @database_driver %>"
+<% if @database_url -%>
 url = "<%= toml.(@database_url) %>"
+<% end -%>
 
 [search]
-backend = "opensearch"
+backend = "<%= @search_backend %>"
+<% if @search_url -%>
 url = "<%= toml.(@search_url) %>"
+<% end -%>

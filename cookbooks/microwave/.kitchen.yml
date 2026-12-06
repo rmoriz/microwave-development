@@ -130,6 +130,29 @@ suites:
       post_destroy:
         - local: test/hooks/post_destroy.sh
 
+  # The embedded suite has no external backend: SQLite, the in-process search
+  # and the local object store, so it is the fast end-to-end check for the
+  # `microwave::embedded` install type and its configuration rendering.
+  - name: embedded
+    driver:
+      hostname: kitchen-embedded
+    provisioner:
+      enforce_idempotency: true
+      multiple_converge: 2
+    run_list:
+      - recipe[microwave::embedded]
+    attributes:
+      microwave:
+        bind: kitchen-embedded
+        create_organization: true
+    lifecycle:
+      pre_create:
+        - local: test/hooks/pre_create.sh
+      pre_converge:
+        - *cache_permission
+      post_destroy:
+        - local: test/hooks/post_destroy.sh
+
   # The disable suite proves the switch is sticky: `microwave::disable` stops
   # and disables every unit, a later `microwave::default` converge leaves them
   # down, and only `microwave::enable` brings the node back.

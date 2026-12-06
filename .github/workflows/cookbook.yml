@@ -24,6 +24,7 @@ on:
           - both
           - all-in-one
           - split
+          - embedded
           - disable
         default: both
 
@@ -68,10 +69,10 @@ jobs:
           SUITE: ${{ inputs.suite }}
         run: |
           case "$SUITE" in
-            all-in-one|split|disable)
+            all-in-one|split|embedded|disable)
               printf 'matrix={"include":[{"suite":"%s","task":"kitchen:%s"}]}\n' "$SUITE" "${SUITE//-/_}" ;;
             *)
-              echo 'matrix={"include":[{"suite":"all-in-one","task":"kitchen:all_in_one"},{"suite":"split","task":"kitchen:split"},{"suite":"disable","task":"kitchen:disable"}]}' ;;
+              echo 'matrix={"include":[{"suite":"all-in-one","task":"kitchen:all_in_one"},{"suite":"split","task":"kitchen:split"},{"suite":"embedded","task":"kitchen:embedded"},{"suite":"disable","task":"kitchen:disable"}]}' ;;
           esac >> "$GITHUB_OUTPUT"
 
   kitchen:

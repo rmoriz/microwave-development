@@ -1,7 +1,10 @@
 # One node: PostgreSQL and OpenSearch on loopback, the server dialing both.
+# This recipe is the external all-in-one layout; `microwave::embedded` is the
+# SQLite/embedded-search/local-store alternative.
+node.default['microwave']['install_type'] = 'external'
+
 # The hosts are only defaulted here, so a wrapper that already points them
 # somewhere else (its own split layout) keeps its values. server.rb reads them.
-
 node.default['microwave']['database_host'] ||= '127.0.0.1'
 node.default['microwave']['search_host'] ||= '127.0.0.1'
 

@@ -1,0 +1,289 @@
+#!/bin/bash
+#
+# Microwave rollback. Rendered by the microwave cookbook, do not edit.
+#
+# Restores a pre-upgrade snapshot, downgrades the package to the version that
+# wrote it and starts the service again. The unit is masked while the old
+# package is installed so its postinst cannot open the newer database before
+# the restore.
+#
+set -euo pipefail
+
+config_path='<%= @config_path %>'
+data_dir='<%= @data_dir %>'
+backup_dir='<%= @backup_dir %>'
+service='<%= @service %>'
+package='<%= @package %>'
+arch='<%= @arch %>'
+cache_dir='<%= @cache_dir %>'
+database_driver='<%= @database_driver %>'
+repo='<%= @repo %>'
+
+pre_dir="$backup_dir/pre-upgrade"
+failed_dir="$backup_dir/failed"
+marker="$backup_dir/ROLLBACK_ACTIVE"
+required_marker="$backup_dir/ROLLBACK_REQUIRED"
+
+usage() {
+  cat <<EOF
+Usage: microwave-rollback [--list] [--snapshot PATH] [--to VERSION] [--yes] [--restore-config]
+
+Without arguments the newest snapshot in $pre_dir is used and the package is
+downgraded to the version named in its .meta (from=...).
+
+  --list             list the available snapshots
+  --snapshot PATH    use a specific snapshot
+  --to VERSION       package version to downgrade to (default: from= in the .meta)
+  --yes              do not ask for confirmation
+  --restore-config   also restore the microwave.toml copy stored beside the snapshot
+EOF
+}
+
+die() {
+  echo "FEHLER: $*" >&2
+  exit 1
+}
+
+meta_value() {
+  local file=$1 key=$2
+  awk -v k="$key" 'index($0, k "=") == 1 { print substr($0, length(k) + 2); exit }' \
+    "$file" 2>/dev/null || true
+}
+
+list_snapshots() {
+  shopt -s nullglob
+  local found=0 snap base from to created
+  for snap in "$pre_dir"/*.tar; do
+    found=1
+    base=$(basename "$snap")
+    from=$(meta_value "$snap.meta" from)
+    to=$(meta_value "$snap.meta" to)
+    created=$(meta_value "$snap.meta" created)
+    printf '%s  %s -> %s  %s\n' "$base" "${from:-?}" "${to:-?}" "${created:-?}"
+  done
+  (( found )) || echo "no snapshots in $pre_dir"
+}
+
+# Best effort: preserve the current (possibly broken) state before overwriting
+# it. A failure here must not block the rollback.
+take_failed_snapshot() {
+  local ts dest
+  ts=$(date -u +%Y%m%dT%H%M%SZ)
+  dest="$failed_dir/${ts}-$(dpkg-query -W -f '${Version}' "$package" 2>/dev/null || echo unknown).tar"
+  install -d -m 0700 "$failed_dir"
+  echo "Saving the current state to $dest (best effort)..."
+  if ! /usr/bin/microwave-ctl --config "$config_path" backup --tar --include-private-keys "$dest"; then
+    echo "WARNUNG: the current state could not be saved." >&2
+    return 1
+  fi
+  [ -s "$dest" ] || { echo "WARNUNG: the current-state snapshot is empty." >&2; return 1; }
+  chmod 0600 "$dest"
+  # shellcheck disable=SC2012
+  ls -1t "$failed_dir"/*.tar 2>/dev/null | tail -n +3 | while read -r old; do
+    rm -f "$old"
+  done || true
+}
+
+ensure_deb() {
+  local deb=$1
+  if [ -s "$deb" ]; then
+    echo "Using cached package $deb"
+    return 0
+  fi
+
+  command -v curl >/dev/null 2>&1 ||
+    die "curl is missing; install it or place the .deb in $cache_dir"
+  echo "Downloading $package $to..."
+  install -d -m 0755 "$cache_dir"
+  curl -fsSL --retry 2 "https://github.com/${repo}/releases/download/v${to}/${package}_${to}_${arch}.deb" \
+    -o "${deb}.part"
+  curl -fsSL --retry 2 "https://github.com/${repo}/releases/download/v${to}/${package}_${to}_${arch}.deb.sha256" \
+    -o "${deb}.sha256"
+  expected=$(awk '{print $1}' "${deb}.sha256")
+  actual=$(sha256sum "${deb}.part" | awk '{print $1}')
+  [ -n "$expected" ] && [ "$expected" = "$actual" ] ||
+    { rm -f "${deb}.part"; die "checksum mismatch for ${deb}"; }
+  mv "${deb}.part" "$deb"
+  chmod 0644 "$deb"
+}
+
+snapshot=''
+to=''
+assume_yes=0
+do_list=0
+restore_config=0
+
+while (($#)); do
+  case "$1" in
+    --list)
+      do_list=1
+      shift
+      ;;
+    --snapshot)
+      [ $# -ge 2 ] || die "--snapshot needs a path"
+      snapshot=$2
+      shift 2
+      ;;
+    --to)
+      [ $# -ge 2 ] || die "--to needs a version"
+      to=$2
+      shift 2
+      ;;
+    --yes)
+      assume_yes=1
+      shift
+      ;;
+    --restore-config)
+      restore_config=1
+      shift
+      ;;
+    -h|--help)
+      usage
+      exit 0
+      ;;
+    *)
+      die "unknown argument: $1"
+      ;;
+  esac
+done
+
+if ((do_list)); then
+  [ "$EUID" -eq 0 ] || die "run as root (sudo)"
+  list_snapshots
+  exit 0
+fi
+
+[ "$EUID" -eq 0 ] || die "run as root (sudo)"
+[ -d /run/systemd/system ] || die "the rollback needs a systemd node"
+[ -f "$config_path" ] || die "missing configuration: $config_path"
+
+if [ -z "$snapshot" ]; then
+  shopt -s nullglob
+  snaps=("$pre_dir"/*.tar)
+  shopt -u nullglob
+  ((${#snaps[@]})) || die "no snapshot in $pre_dir"
+  snapshot=''
+  newest_mtime=0
+  for candidate in "${snaps[@]}"; do
+    mtime=$(stat -c %Y "$candidate" 2>/dev/null || echo 0)
+    if ((mtime > newest_mtime)); then
+      snapshot=$candidate
+      newest_mtime=$mtime
+    fi
+  done
+  [ -n "$snapshot" ] || die "no snapshot in $pre_dir"
+fi
+[ -f "$snapshot" ] || die "snapshot not found: $snapshot"
+
+if [ -z "$to" ]; then
+  [ -f "$snapshot.meta" ] || die "missing metadata: $snapshot.meta"
+  to=$(meta_value "$snapshot.meta" from)
+fi
+[ -n "$to" ] || die "target version missing (--to)"
+
+[ "$database_driver" = "postgres" ] && {
+  command -v pg_restore >/dev/null 2>&1 ||
+    die "pg_restore is missing; install the PostgreSQL client tools"
+}
+
+deb="$cache_dir/${package}_${to}_${arch}.deb"
+ensure_deb "$deb"
+
+if ((!assume_yes)); then
+  echo "Rolling back to $package $to from $snapshot."
+  read -r -p "Continue? [y/N] " answer || die "aborted (no input)"
+  case "$answer" in
+    y|Y|j|J) ;;
+    *) die "aborted" ;;
+  esac
+fi
+
+if ! take_failed_snapshot; then
+  echo "WARNUNG: continuing without a snapshot of the current state." >&2
+fi
+
+echo "Stopping $service..."
+systemctl stop "$service" || true
+echo "Masking $service while the old package is installed..."
+systemctl mask "$service"
+
+echo "Installing $deb..."
+if ! dpkg -i --force-confold "$deb"; then
+  echo "FEHLER: downgrade failed. The service remains stopped and masked." >&2
+  echo "Unmask it with: systemctl unmask $service" >&2
+  exit 1
+fi
+
+if [ "$restore_config" = "1" ] && [ -f "$snapshot.toml" ]; then
+  echo "Restoring $config_path from $snapshot.toml..."
+  install -o root -g microwave -m 0640 "$snapshot.toml" "$config_path"
+fi
+
+echo "Restoring $snapshot..."
+if ! /usr/bin/microwave-ctl --config "$config_path" restore \
+  --tar --restore-private-keys --yes "$snapshot"; then
+  echo "FEHLER: restore failed. The service remains stopped and masked." >&2
+  echo "Unmask it with: systemctl unmask $service" >&2
+  exit 1
+fi
+
+# The restore runs as root; the server runs as the microwave user. Without
+# this it starts against a root-owned database and exits with a read-only
+# SQLite error (and cannot read the restored keys).
+echo "Restoring ownership of $data_dir..."
+chown -R microwave:microwave "$data_dir"
+
+echo "Starting $service..."
+systemctl unmask "$service"
+systemctl start "$service"
+
+# The status check is not enough: it opens the database read-only. Probe the
+# listener, and require it to stay up across two checks so a process that
+# starts and immediately exits is not reported as healthy.
+bind=$(awk -F'"' '/^bind = "/{print $2; exit}' "$config_path")
+host=${bind%:*}
+port=${bind##*:}
+[ "$host" = "0.0.0.0" ] && host=127.0.0.1
+[ "$host" = "::" ] && host='[::1]'
+[ -n "$host" ] && [ -n "$port" ] || die "cannot read bind from $config_path"
+
+status_ok() {
+  local line
+  exec 3<>"/dev/tcp/$host/$port" 2>/dev/null || return 1
+  printf 'GET /_status HTTP/1.0\r\nHost: %s\r\n\r\n' "$host" >&3 || return 1
+  IFS= read -r line <&3 || true
+  exec 3<&- 3>&-
+  case "$line" in *" 200 "*) return 0 ;; *) return 1 ;; esac
+}
+
+healthy=0
+for _ in $(seq 1 30); do
+  status=$(/usr/bin/microwave-ctl --config "$config_path" status 2>/dev/null || true)
+  if systemctl is-active --quiet "$service" &&
+    /usr/bin/microwave-ctl --config "$config_path" check-config >/dev/null 2>&1 &&
+    grep -q 'database_readable: true' <<< "$status" &&
+    status_ok; then
+    sleep 2
+    if systemctl is-active --quiet "$service" && status_ok; then
+      healthy=1
+      break
+    fi
+  fi
+  sleep 2
+done
+
+if ((!healthy)); then
+  echo "FEHLER: $service is not healthy after the rollback." >&2
+  journalctl -u "$service" -n 50 --no-pager 2>/dev/null || true
+  exit 1
+fi
+
+printf '%s\n' "$to" > "$marker"
+chmod 0600 "$marker"
+rm -f "$required_marker"
+
+echo "Rollback to $package $to succeeded."
+echo
+echo "Next steps:"
+echo "  1. set node['microwave']['version'] = '$to' (or the resource version) and converge"
+echo "  2. the marker $marker is removed when the installed version matches the declared one"

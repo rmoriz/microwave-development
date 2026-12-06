@@ -5,6 +5,19 @@
 default['microwave']['bind'] = node['fqdn'].to_s.empty? ? node['hostname'] : node['fqdn']
 # cookstyle:enable Chef/RedundantCode/OhaiAttributeToString
 default['microwave']['public_url'] = nil
+# `external` installs PostgreSQL and OpenSearch (the all-in-one and split
+# layouts); `embedded` installs the server alone with SQLite, the in-process
+# search and the local object store.
+default['microwave']['install_type'] = 'external'
+# Server package release. `latest` asks the GitHub API; pinning a version is
+# the escape hatch and the way back after a rollback.
+default['microwave']['version'] = 'latest'
+default['microwave']['backup_enabled'] = true
+default['microwave']['backup_dir'] = '/var/backups/microwave'
+default['microwave']['backup_keep'] = 5
+# The server package does not depend on the PostgreSQL client tools; a split
+# server node gets postgresql-client-19 from PGDG for the backup and rollback.
+default['microwave']['manage_pg_client'] = true
 default['microwave']['database_name'] = 'microwave'
 default['microwave']['database_user'] = 'microwave'
 default['microwave']['database_host'] = nil
