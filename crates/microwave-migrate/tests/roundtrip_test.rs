@@ -1592,5 +1592,5 @@ async fn import_records_a_pending_search_reindex() {
         .expect("the import leaves a pending reindex marker");
     let request = microwave_store::search_job::SearchReindexRequest::decode(&value).unwrap();
     assert_eq!(request.reason, "import");
-    assert!(!request.id.is_empty());
+    assert_ne!(request.id, "");
 }
