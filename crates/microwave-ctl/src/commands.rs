@@ -638,10 +638,12 @@ pub(crate) fn reindex(
         ))
         .map_err(|error| CtlError::message(format!("reindex failed: {error}")))?;
 
-    // A full manual reindex satisfies a pending post-migration request. A
-    // single-organization run does not: the other organizations are still
-    // unindexed.
-    if org.is_none() {
+    let embedded = backend.name() == "embedded";
+    // A full manual reindex against a remote backend satisfies a pending
+    // post-migration request. A single-organization run does not: the other
+    // organizations are still unindexed. The embedded backend has no external
+    // index, so it leaves the marker for a later remote backend.
+    if org.is_none() && !embedded {
         store
             .run(microwave_api::reindex_job::clear_after_manual_reindex(
                 store.store(),
@@ -658,7 +660,6 @@ pub(crate) fn reindex(
         Some(org) => println!("organization: {org}"),
         None => println!("organizations: {}", report.organizations),
     }
-    let embedded = backend.name() == "embedded";
     if embedded {
         println!(
             "relational search is authoritative; the embedded backend reads the store directly, so there is no external index to rebuild"
