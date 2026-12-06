@@ -5,6 +5,7 @@ use chrono::DateTime;
 use http::StatusCode;
 use microwave_api_types::cookbook::sort_versions_descending;
 use microwave_api_types::ApiError;
+use microwave_objectstore::ObjectStore;
 use microwave_store::{
     NodeRunFilter, NodeRunSummary, StoredCookbookVersion, StoredNode, StoredNodeRun,
 };
@@ -15,6 +16,7 @@ use rmcp::{tool, tool_handler, tool_router, ErrorData, ServerHandler};
 use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::BTreeMap;
+use std::sync::Arc;
 use std::time::Instant;
 
 /// Whether a run listing keeps failed runs only.
@@ -591,14 +593,9 @@ impl McpServer {
                 .await
                 .map_err(ApiError::from)?;
         }
-        for (checksum, bytes) in &blobs {
-            ctx.api
-                .object_store()
-                .put(&ctx.org.id, checksum, bytes)
-                .map_err(|error| {
-                    tracing::error!(%error, "mcp cookbook upload blob write failed");
-                    ApiError::internal()
-                })?;
+        for (checksum, bytes) in blobs {
+            let object_store = Arc::clone(ctx.api.object_store());
+            write_cookbook_blob(object_store, ctx.org.id.clone(), checksum, bytes).await?;
         }
 
         let auth = ctx.auth_context();
@@ -1395,9 +1392,102 @@ impl ServerHandler for McpServer {
     }
 }
 
+async fn write_cookbook_blob(
+    object_store: Arc<dyn ObjectStore + Send + Sync>,
+    org_id: String,
+    checksum: String,
+    bytes: Vec<u8>,
+) -> Result<(), ApiError> {
+    tokio::task::spawn_blocking(move || object_store.put(&org_id, &checksum, &bytes))
+        .await
+        .map_err(|error| {
+            tracing::error!(%error, "mcp cookbook upload blob task failed");
+            ApiError::internal()
+        })?
+        .map_err(|error| {
+            tracing::error!(%error, "mcp cookbook upload blob write failed");
+            ApiError::internal()
+        })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use microwave_objectstore::ObjectStoreError;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    struct ThreadRecordingStore {
+        runtime_thread: std::thread::ThreadId,
+        on_runtime: Arc<AtomicBool>,
+    }
+
+    impl ObjectStore for ThreadRecordingStore {
+        fn put(
+            &self,
+            _organization_id: &str,
+            _checksum: &str,
+            _data: &[u8],
+        ) -> Result<(), ObjectStoreError> {
+            self.on_runtime.store(
+                std::thread::current().id() == self.runtime_thread,
+                Ordering::SeqCst,
+            );
+            Ok(())
+        }
+
+        fn get(
+            &self,
+            _organization_id: &str,
+            _checksum: &str,
+        ) -> Result<Vec<u8>, ObjectStoreError> {
+            Err(ObjectStoreError::NotFound)
+        }
+
+        fn exists(&self, _organization_id: &str, _checksum: &str) -> bool {
+            false
+        }
+
+        fn delete(
+            &self,
+            _organization_id: &str,
+            _checksum: &str,
+        ) -> Result<bool, ObjectStoreError> {
+            Ok(false)
+        }
+
+        fn presigned_url(
+            &self,
+            _method: &str,
+            _organization_id: &str,
+            _checksum: &str,
+        ) -> Result<String, ObjectStoreError> {
+            Ok(String::new())
+        }
+    }
+
+    #[tokio::test]
+    async fn blob_writes_run_off_the_async_runtime() {
+        let on_runtime = Arc::new(AtomicBool::new(false));
+        let runtime_thread = std::thread::current().id();
+        let store: Arc<dyn ObjectStore + Send + Sync> = Arc::new(ThreadRecordingStore {
+            runtime_thread,
+            on_runtime: Arc::clone(&on_runtime),
+        });
+
+        write_cookbook_blob(
+            store,
+            "org".to_string(),
+            "0123456789abcdef0123456789abcdef".to_string(),
+            b"cookbook".to_vec(),
+        )
+        .await
+        .expect("the blob write succeeds");
+
+        assert!(
+            !on_runtime.load(Ordering::SeqCst),
+            "object store I/O must run on the blocking pool, not a runtime worker"
+        );
+    }
 
     fn text_result(text: String) -> CallToolResult {
         CallToolResult::success(vec![ContentBlock::text(text)])
