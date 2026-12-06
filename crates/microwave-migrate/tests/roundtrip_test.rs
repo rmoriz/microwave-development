@@ -742,7 +742,7 @@ fn archive_round_trips_snapshot_and_bookshelf_blob() {
         .join("bookshelf")
         .join(format!("organization-{}", org.id));
     std::fs::create_dir_all(&blob_dir).unwrap();
-    let blob = blob_dir.join("checksum-0123456789abcdef0123456789abcdef");
+    let blob = blob_dir.join("checksum-ba5332602eac4c7b2de5b0f573280980");
     std::fs::write(&blob, b"cookbook-bytes").unwrap();
 
     let archive = source.path().join("migration.tar.gz");
@@ -757,7 +757,7 @@ fn archive_round_trips_snapshot_and_bookshelf_blob() {
         .path()
         .join("bookshelf")
         .join(format!("organization-{}", org.id))
-        .join("checksum-0123456789abcdef0123456789abcdef");
+        .join("checksum-ba5332602eac4c7b2de5b0f573280980");
     assert_eq!(std::fs::read(restored_blob).unwrap(), b"cookbook-bytes");
 }
 

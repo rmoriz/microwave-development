@@ -1313,6 +1313,26 @@ results are immediately searchable. Bulk responses are checked item by item:
 HTTP 200 with `errors:true` or any failed item/status aborts the command, so it
 cannot silently report success when the cluster rejected documents, and
 rejected documents are not counted. With `search.backend = "embedded"` it
+
+#### Verifying cookbook blobs
+
+Archive imports stream every
+`organization-<id>/checksum-<md5>` member through MD5 before the bookshelf
+swap, so a corrupt or mislabeled archive fails without replacing the live
+tree. For an existing installation, `microwave-ctl verify-blobs` checks that
+every committed checksum has a blob:
+
+```sh
+microwave-ctl --config /etc/microwave/microwave.toml verify-blobs
+microwave-ctl --config /etc/microwave/microwave.toml verify-blobs --org acme --content
+microwave-ctl --config /etc/microwave/microwave.toml verify-blobs --orphans
+```
+
+Presence uses a stat or HEAD; `--content` reads each blob and compares its
+MD5, which is bandwidth-heavy. `--orphans` lists local bookshelf files without
+a checksum row; it is local-only. The command exits non-zero when blobs are
+missing or mismatched. With the S3/Garage backend it uses the shared bucket;
+per-organization bucket routing is not supported yet.
 prints the relational document counts and reports that relational search is
 authoritative instead of doing wasted work.
 
@@ -2331,6 +2351,10 @@ with backoff; after ten attempts the request stays pending for an operator. The
 embedded backend reads the relational store directly and ignores the marker. A
 full `microwave-ctl reindex` satisfies and clears the request; `--org` does not,
 because the other organizations are still unindexed.
+
+Archive imports also verify every checksum-named blob while extracting.
+`microwave-ctl verify-blobs` checks existing installations; see
+[Verifying cookbook blobs](#verifying-cookbook-blobs).
 
 What the import preserves: users with their password hash format (legacy
 bcrypt/SHA1 variants are verified and upgraded on login), client and user

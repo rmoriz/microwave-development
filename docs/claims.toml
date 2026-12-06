@@ -1265,13 +1265,13 @@ verify = { kind = "grep", path = "crates/microwave-store/src/search_job.rs", pat
 
 [[claim]]
 id = "gap-post-migration-checksum-audit"
-summary = "A migration does not audit every referenced cookbook blob checksum after import; local archive/knife imports write blobs, and S3/Garage still relies on bucket replication."
+summary = "Archive imports verify every checksum-named blob while extracting, and microwave-ctl verify-blobs checks blob presence (or content) for existing installations, including the shared S3/Garage bucket."
 area = "migration"
-status = "gap"
+status = "verified"
 surfaces = [
-  { path = "docs/deployment.md", needle = "replicate the bucket" },
+  { path = "docs/deployment.md", needle = "Verifying cookbook blobs" },
 ]
-verify = { kind = "file", path = "crates/microwave-migrate/src/archive.rs" }
+verify = { kind = "grep", path = "crates/microwave-migrate/src/archive.rs", pattern = "verify_bookshelf_checksums" }
 
 [[claim]]
 id = "gap-full-pedant-embedded"

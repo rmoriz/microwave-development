@@ -155,6 +155,14 @@ impl SandboxRepository for PostgresStore {
         Ok(exists)
     }
 
+    async fn list_checksums(&self, org_id: &str) -> Result<Vec<String>, StoreError> {
+        sqlx::query_scalar("SELECT checksum FROM checksums WHERE org_id = $1 ORDER BY checksum")
+            .bind(org_id)
+            .fetch_all(self.pool())
+            .await
+            .map_err(db)
+    }
+
     async fn existing_checksums(
         &self,
         org_id: &str,

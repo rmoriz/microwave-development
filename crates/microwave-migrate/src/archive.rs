@@ -1063,6 +1063,10 @@ fn finish_extraction(
     // Parse and validate before the caller touches the database.
     read_snapshot(&paths.snapshot)?;
 
+    if progress.seen.contains(&ArchiveMember::Bookshelf) {
+        verify_bookshelf_checksums(&paths.bookshelf)?;
+    }
+
     let secrets = if progress.seen.contains(&ArchiveMember::Secrets) {
         if !progress.seen.contains(&ArchiveMember::Manifest) || !paths.secrets_manifest.is_file() {
             return Err(MigrateError::Archive(
@@ -2059,13 +2063,133 @@ fn now_nanos() -> u128 {
         .map_or(0, |duration| duration.as_nanos())
 }
 
+/// Verify every `organization-<id>/checksum-<md5>` blob extracted from the
+/// archive. The layout is the object-store key, so the file name is the
+/// expected content hash; a mismatch or unreadable file fails the import
+/// before the live bookshelf is replaced.
+///
+/// Non-blob entries under `bookshelf/` are ignored so an archive from a
+/// deployment with extra local files still imports.
+fn verify_bookshelf_checksums(root: &Path) -> Result<(), MigrateError> {
+    let mut pending = vec![root.to_path_buf()];
+    while let Some(directory) = pending.pop() {
+        let entries = fs::read_dir(&directory).map_err(|source| MigrateError::Read {
+            path: directory.clone(),
+            source,
+        })?;
+        for entry in entries {
+            let entry = entry.map_err(|source| MigrateError::Read {
+                path: directory.clone(),
+                source,
+            })?;
+            let path = entry.path();
+            let file_type = entry.file_type().map_err(|source| MigrateError::Read {
+                path: path.clone(),
+                source,
+            })?;
+            if file_type.is_dir() {
+                pending.push(path);
+                continue;
+            }
+            if !file_type.is_file() {
+                continue;
+            }
+            let Some(expected) = checksum_from_bookshelf_path(root, &path) else {
+                continue;
+            };
+            verify_blob_checksum(&path, &expected)?;
+        }
+    }
+    Ok(())
+}
+
+/// The checksum encoded in `organization-<id>/checksum-<md5>`.
+fn checksum_from_bookshelf_path(root: &Path, path: &Path) -> Option<String> {
+    let relative = path.strip_prefix(root).ok()?;
+    let mut components = relative.components();
+    let organization = components.next()?.as_os_str().to_str()?;
+    let file = components.next()?.as_os_str().to_str()?;
+    if components.next().is_some() {
+        return None;
+    }
+    let organization = organization.strip_prefix("organization-")?;
+    let checksum = file.strip_prefix("checksum-")?;
+    if organization.is_empty()
+        || checksum.len() != 32
+        || !checksum.bytes().all(|byte| byte.is_ascii_hexdigit())
+    {
+        return None;
+    }
+    Some(checksum.to_ascii_lowercase())
+}
+
+fn verify_blob_checksum(path: &Path, expected: &str) -> Result<(), MigrateError> {
+    use md5::{Digest, Md5};
+
+    let mut file = File::open(path).map_err(|source| MigrateError::Read {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    let mut digest = Md5::new();
+    let mut buffer = vec![0_u8; 64 * 1024];
+    loop {
+        let read = file
+            .read(&mut buffer)
+            .map_err(|source| MigrateError::Read {
+                path: path.to_path_buf(),
+                source,
+            })?;
+        if read == 0 {
+            break;
+        }
+        digest.update(&buffer[..read]);
+    }
+    let actual = hex::encode(digest.finalize());
+    if actual.eq_ignore_ascii_case(expected) {
+        Ok(())
+    } else {
+        Err(MigrateError::Archive(format!(
+            "bookshelf blob {} has checksum {actual}, expected {expected}",
+            path.display()
+        )))
+    }
+}
+
 #[cfg(test)]
 mod tests {
-    use super::{check_entry_count, MAX_ARCHIVE_ENTRIES};
+    use super::{check_entry_count, verify_bookshelf_checksums, MAX_ARCHIVE_ENTRIES};
+    use microwave_objectstore::md5_hex;
+    use std::fs;
 
     #[test]
     fn archive_entry_cap_is_enforced() {
         assert!(check_entry_count(MAX_ARCHIVE_ENTRIES).is_ok());
         assert!(check_entry_count(MAX_ARCHIVE_ENTRIES + 1).is_err());
+    }
+
+    #[test]
+    fn bookshelf_blob_checksums_are_verified() {
+        let root = tempfile::tempdir().unwrap();
+        let organization = root.path().join("organization-acme");
+        fs::create_dir(&organization).unwrap();
+        let bytes = b"cookbook content";
+        let path = organization.join(format!("checksum-{}", md5_hex(bytes)));
+        fs::write(&path, bytes).unwrap();
+
+        verify_bookshelf_checksums(root.path()).unwrap();
+
+        fs::write(&path, b"tampered").unwrap();
+        let error = verify_bookshelf_checksums(root.path()).unwrap_err();
+        assert!(error.to_string().contains("checksum"));
+    }
+
+    #[test]
+    fn non_blob_bookshelf_files_are_ignored() {
+        let root = tempfile::tempdir().unwrap();
+        let organization = root.path().join("organization-acme");
+        fs::create_dir(&organization).unwrap();
+        fs::write(organization.join("README"), b"not a blob").unwrap();
+
+        verify_bookshelf_checksums(root.path()).unwrap();
     }
 }

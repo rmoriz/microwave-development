@@ -1289,6 +1289,12 @@ pub trait SandboxRepository: Send + Sync {
     /// Returns [`StoreError::Sqlite`] when the query fails.
     async fn checksum_exists(&self, org_id: &str, checksum: &str) -> Result<bool, StoreError>;
 
+    /// Every committed checksum for an organization, ordered by checksum.
+    ///
+    /// # Errors
+    /// Returns [`StoreError::Sqlite`] when the query fails.
+    async fn list_checksums(&self, org_id: &str) -> Result<Vec<String>, StoreError>;
+
     /// The subset of `checksums` that is already known.
     ///
     /// # Errors

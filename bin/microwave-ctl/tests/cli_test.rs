@@ -3683,3 +3683,60 @@ fn gather_logs_without_a_tenant_map_still_parses() {
         "a config without a tenant map must not gain an organizations table"
     );
 }
+
+#[test]
+fn verify_blobs_reports_missing_mismatched_and_orphaned_blobs() {
+    use std::fs;
+
+    let dir = tempfile::tempdir().unwrap();
+    create_superuser(dir.path());
+    assert_success(&run(dir.path(), &["org-create", "acme"]));
+
+    let store = SqliteStore::open(&dir.path().join("microwave.db")).unwrap();
+    let org = store.find_org("acme").unwrap().expect("acme exists");
+    // md5("hello")
+    let checksum = "5d41402abc4b2a76b9719d911017c592";
+    store
+        .ensure_checksums(&org.id, &[checksum.to_string()])
+        .unwrap();
+    let blob_dir = dir
+        .path()
+        .join("bookshelf")
+        .join(format!("organization-{}", org.id));
+    fs::create_dir_all(&blob_dir).unwrap();
+    let blob = blob_dir.join(format!("checksum-{checksum}"));
+
+    let output = run(dir.path(), &["verify-blobs"]);
+    assert!(!output.status.success());
+    assert!(
+        stdout(&output).contains("missing_blobs: 1"),
+        "{}",
+        stdout(&output)
+    );
+
+    fs::write(&blob, b"hello").unwrap();
+    assert_success(&run(dir.path(), &["verify-blobs"]));
+
+    fs::write(&blob, b"tampered").unwrap();
+    assert_success(&run(dir.path(), &["verify-blobs"]));
+    let output = run(dir.path(), &["verify-blobs", "--content"]);
+    assert!(!output.status.success());
+    assert!(
+        stdout(&output).contains("checksum_mismatches: 1"),
+        "{}",
+        stdout(&output)
+    );
+
+    fs::write(
+        blob_dir.join("checksum-00000000000000000000000000000000"),
+        b"orphan",
+    )
+    .unwrap();
+    let output = run(dir.path(), &["verify-blobs", "--orphans"]);
+    assert_success(&output);
+    assert!(
+        stdout(&output).contains("orphaned_blobs: 1"),
+        "{}",
+        stdout(&output)
+    );
+}

@@ -216,6 +216,23 @@ impl SqliteStore {
         Ok(exists != 0)
     }
 
+    /// Every committed checksum for an organization, ordered by checksum.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Sqlite`] when the query fails.
+    pub fn list_checksums(&self, org_id: &str) -> Result<Vec<String>, StoreError> {
+        let connection = self.connection();
+        let mut statement = connection
+            .prepare("SELECT checksum FROM checksums WHERE org_id = ?1 ORDER BY checksum")?;
+        let rows = statement.query_map([org_id], |row| row.get::<_, String>(0))?;
+        let mut checksums = Vec::new();
+        for row in rows {
+            checksums.push(row?);
+        }
+        Ok(checksums)
+    }
+
     /// Returns the subset of `checksums` that has already been committed for
     /// the organization, using one query instead of one per checksum.
     ///

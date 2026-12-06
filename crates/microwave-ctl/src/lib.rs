@@ -306,6 +306,11 @@ pub fn dispatch(cli: Cli) -> Result<(), CtlError> {
             org.as_deref(),
             microwave_api::search::Purge::from(purge),
         ),
+        Command::VerifyBlobs {
+            org,
+            content,
+            orphans,
+        } => commands::verify_blobs(&context, org.as_deref(), content, orphans),
         Command::Backup {
             path,
             format,

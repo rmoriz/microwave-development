@@ -1881,6 +1881,7 @@ dependencies = [
  "flate2",
  "hex",
  "http",
+ "md-5 0.10.6",
  "microwave-authz",
  "microwave-config",
  "microwave-crypto",

@@ -876,6 +876,10 @@ impl SandboxRepository for SqliteStore {
         self.checksum_exists(org_id, checksum)
     }
 
+    async fn list_checksums(&self, org_id: &str) -> Result<Vec<String>, StoreError> {
+        self.list_checksums(org_id)
+    }
+
     async fn existing_checksums(
         &self,
         org_id: &str,

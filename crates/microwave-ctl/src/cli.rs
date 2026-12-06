@@ -361,6 +361,23 @@ pub enum Command {
         purge: bool,
     },
 
+    /// Verify that every committed checksum has an object-store blob.
+    ///
+    /// Presence is checked with a stat/HEAD. `--content` reads each blob and
+    /// compares its MD5, which is bandwidth-heavy. `--orphans` additionally
+    /// lists local bookshelf files without a checksum row.
+    VerifyBlobs {
+        /// Organization to check. Omit for all organizations.
+        #[arg(long, value_name = "ORG")]
+        org: Option<String>,
+        /// Read every blob and verify its MD5.
+        #[arg(long)]
+        content: bool,
+        /// Report local bookshelf blobs without a checksum row.
+        #[arg(long)]
+        orphans: bool,
+    },
+
     /// Run the vendored `oc-chef-pedant` suite through
     /// `scripts/run-pedant.sh`. The script is located relative to the current
     /// directory, the executable, or `MW_PEDANT_SCRIPT`.

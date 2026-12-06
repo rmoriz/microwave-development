@@ -11,8 +11,9 @@ use crate::{
     CtlError,
 };
 use microwave_authz::create_organization;
-use microwave_config::{tenant_issues, TenantIssue};
+use microwave_config::{tenant_issues, ObjectStoreBackend, TenantIssue};
 use microwave_crypto::{generate_rsa_keypair, hash_password, parse_public_key_pem};
+use microwave_objectstore::md5_hex;
 use microwave_store::{
     ActorType, Admin, Org, StoreError, User, UserProfile, Validator, OBJECT_STORE_SECRET_GROUP,
 };
@@ -685,6 +686,194 @@ pub(crate) fn reindex(
         }
     }
     Ok(())
+}
+
+/// Verify that every committed checksum has a usable object-store blob.
+///
+/// Presence is a stat/HEAD; `content` reads each blob and compares its MD5.
+/// Orphan detection is local-bookshelf only because S3 would need a full
+/// listing per bucket.
+#[expect(
+    clippy::fn_params_excessive_bools,
+    reason = "the flags mirror the clap arguments and are passed straight through"
+)]
+pub(crate) fn verify_blobs(
+    context: &Context,
+    org_filter: Option<&str>,
+    verify_content: bool,
+    orphans: bool,
+) -> Result<(), CtlError> {
+    let store = context.open_existing_metadata_store()?;
+    let object_store = audit_object_store(context, &store)?;
+    let organizations = store.run(store.store().list_orgs())?;
+    let selected: Vec<_> = organizations
+        .into_iter()
+        .filter(|organization| org_filter.is_none_or(|name| name == organization.name))
+        .collect();
+    if org_filter.is_some() && selected.is_empty() {
+        return Err(CtlError::message(format!(
+            "organization {:?} does not exist",
+            org_filter.unwrap_or_default()
+        )));
+    }
+
+    let mut checked = 0_usize;
+    let mut missing = Vec::new();
+    let mut mismatched = Vec::new();
+    let mut known = BTreeSet::new();
+    for organization in &selected {
+        let checksums = store.run(store.store().list_checksums(&organization.id))?;
+        for checksum in checksums {
+            checked += 1;
+            known.insert((organization.id.clone(), checksum.clone()));
+            let label = format!("{}/{}", organization.name, checksum);
+            if !object_store.exists(&organization.id, &checksum) {
+                missing.push(label);
+                continue;
+            }
+            if verify_content {
+                match object_store.get(&organization.id, &checksum) {
+                    Ok(bytes) if md5_hex(&bytes) == checksum => {}
+                    Ok(bytes) => {
+                        mismatched.push(format!("{label}: content hashes to {}", md5_hex(&bytes)));
+                    }
+                    Err(error) => mismatched.push(format!("{label}: {error}")),
+                }
+            }
+        }
+    }
+
+    let orphaned = if orphans {
+        if !matches!(
+            context.config.object_store.backend,
+            microwave_config::ObjectStoreBackend::Local
+        ) {
+            return Err(CtlError::message(
+                "--orphans only supports the local object store; list the remote bucket instead",
+            ));
+        }
+        local_orphans(&context.data_dir.join("bookshelf"), &known)?
+    } else {
+        Vec::new()
+    };
+
+    for label in missing.iter().take(20) {
+        println!("missing_blob: {label}");
+    }
+    for label in mismatched.iter().take(20) {
+        println!("checksum_mismatch: {label}");
+    }
+    for label in orphaned.iter().take(20) {
+        println!("orphaned_blob: {label}");
+    }
+    println!("checked_checksums: {checked}");
+    println!("missing_blobs: {}", missing.len());
+    println!("checksum_mismatches: {}", mismatched.len());
+    println!("orphaned_blobs: {}", orphaned.len());
+    if missing.is_empty() && mismatched.is_empty() {
+        Ok(())
+    } else {
+        Err(CtlError::message(format!(
+            "{} missing and {} mismatched checksum blobs",
+            missing.len(),
+            mismatched.len()
+        )))
+    }
+}
+
+fn audit_object_store(
+    context: &Context,
+    store: &StoreHandle,
+) -> Result<Box<dyn microwave_objectstore::ObjectStore>, CtlError> {
+    use microwave_objectstore::{LocalObjectStore, S3Config, S3ObjectStore};
+
+    let config = &context.config.object_store;
+    if config.backend == ObjectStoreBackend::Local {
+        return Ok(Box::new(LocalObjectStore::new(
+            context.data_dir.join("bookshelf"),
+            "verify-blobs",
+            "http://localhost",
+        )));
+    }
+    if config.require_org_bucket || !config.organizations.is_empty() {
+        return Err(CtlError::message(
+            "verify-blobs does not support per-organization bucket routing yet; verify each bucket with the object-store tooling",
+        ));
+    }
+    let required = |value: Option<&String>, field: &str| -> Result<String, CtlError> {
+        value
+            .map(|value| value.trim().to_string())
+            .filter(|value| !value.is_empty())
+            .ok_or_else(|| CtlError::message(format!("{field} is required for verify-blobs")))
+    };
+    let secret = |config_value: Option<&String>, name: &str| -> Result<String, CtlError> {
+        if let Some(value) = config_value
+            .map(|value| value.trim())
+            .filter(|v| !v.is_empty())
+        {
+            return Ok(value.to_string());
+        }
+        store
+            .run(store.store().get_secret(OBJECT_STORE_SECRET_GROUP, name))?
+            .filter(|value| !value.trim().is_empty())
+            .ok_or_else(|| CtlError::message(format!("{name} is required for verify-blobs")))
+    };
+    let endpoint = required(config.endpoint.as_ref(), "object_store.endpoint")?;
+    let bucket = required(config.bucket.as_ref(), "object_store.bucket")?;
+    let access_key = secret(config.access_key.as_ref(), "access_key_id")?;
+    let secret_key = secret(config.secret_key.as_ref(), "secret_access_key")?;
+    let mut s3 = S3Config::new(&endpoint, &bucket, &config.region, &access_key, &secret_key);
+    s3.path_style = config.path_style;
+    let store = S3ObjectStore::new(s3)
+        .map_err(|error| CtlError::message(format!("object store is not usable: {error}")))?;
+    let store: Box<dyn microwave_objectstore::ObjectStore> = Box::new(store);
+    Ok(store)
+}
+
+fn local_orphans(root: &Path, known: &BTreeSet<(String, String)>) -> Result<Vec<String>, CtlError> {
+    let mut orphans = Vec::new();
+    if !root.is_dir() {
+        return Ok(orphans);
+    }
+    let organizations = std::fs::read_dir(root)
+        .map_err(|error| CtlError::message(format!("cannot read {}: {error}", root.display())))?;
+    for organization in organizations {
+        let organization = organization.map_err(|error| {
+            CtlError::message(format!("cannot read a bookshelf entry: {error}"))
+        })?;
+        if !organization.file_type().is_ok_and(|kind| kind.is_dir()) {
+            continue;
+        }
+        let Some(org_id) = organization
+            .file_name()
+            .to_str()
+            .and_then(|name| name.strip_prefix("organization-").map(str::to_string))
+        else {
+            continue;
+        };
+        let files = std::fs::read_dir(organization.path()).map_err(|error| {
+            CtlError::message(format!(
+                "cannot read {}: {error}",
+                organization.path().display()
+            ))
+        })?;
+        for file in files {
+            let file = file.map_err(|error| {
+                CtlError::message(format!("cannot read a bookshelf blob: {error}"))
+            })?;
+            let Some(checksum) = file
+                .file_name()
+                .to_str()
+                .and_then(|name| name.strip_prefix("checksum-").map(str::to_string))
+            else {
+                continue;
+            };
+            if !known.contains(&(org_id.clone(), checksum.clone())) {
+                orphans.push(format!("{org_id}/{checksum}"));
+            }
+        }
+    }
+    Ok(orphans)
 }
 
 /// Validate configuration, initialize or migrate the metadata backend, and
