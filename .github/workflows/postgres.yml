@@ -72,8 +72,8 @@ jobs:
           . /etc/os-release
           echo "deb [signed-by=/usr/share/postgresql-common/pgdg/apt.postgresql.org.asc] https://apt.postgresql.org/pub/repos/apt ${VERSION_CODENAME}-pgdg main" \
             | sudo tee /etc/apt/sources.list.d/pgdg.list
-          sudo apt-get update
-          sudo apt-get install --yes postgresql-client-18
+          sudo apt-get -o DPkg::Lock::Timeout=300 update
+          sudo apt-get -o DPkg::Lock::Timeout=300 install --yes postgresql-client-18
       # The package installs into /usr/lib/postgresql/18/bin, while /usr/bin
       # keeps the 16 wrapper and pg_dump refuses to dump a newer server.
       - name: Put the PostgreSQL 18 client tools on PATH
