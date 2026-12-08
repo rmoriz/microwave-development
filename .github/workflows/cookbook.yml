@@ -36,8 +36,16 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  # `specs` and `kitchen` run on the repository's own runner when it is online
+  # and on a hosted image otherwise; `select` stays hosted because it only
+  # builds the matrix and both other jobs wait on it.
+  pick:
+    uses: ./.github/workflows/pick-runner.yml
+    secrets: inherit
+
   specs:
-    runs-on: ubuntu-24.04
+    needs: pick
+    runs-on: ${{ fromJSON(needs.pick.outputs.runner) }}
     timeout-minutes: 20
     defaults:
       run:
@@ -76,8 +84,8 @@ jobs:
           esac >> "$GITHUB_OUTPUT"
 
   kitchen:
-    needs: select
-    runs-on: ubuntu-24.04
+    needs: [select, pick]
+    runs-on: ${{ fromJSON(needs.pick.outputs.runner) }}
     # Cold runs install PostgreSQL, a 1.1 GB OpenSearch deb and the Garage binary
     # per backend; the cache below only saves the download.
     timeout-minutes: 90

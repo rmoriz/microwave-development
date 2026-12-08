@@ -13,6 +13,12 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  # The Linux job runs on the repository's own runner when it is online and on
+  # a hosted image otherwise; `changes` stays hosted because it gates the job.
+  pick:
+    uses: ./.github/workflows/pick-runner.yml
+    secrets: inherit
+
   changes:
     runs-on: ubuntu-24.04
     permissions:
@@ -35,9 +41,9 @@ jobs:
               - 'scripts/run-postgres-tests.sh'
 
   postgres:
-    needs: changes
+    needs: [changes, pick]
     if: needs.changes.outputs.rust == 'true'
-    runs-on: ubuntu-24.04
+    runs-on: ${{ fromJSON(needs.pick.outputs.runner) }}
     services:
       postgres:
         image: postgres:18

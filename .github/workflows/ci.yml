@@ -13,6 +13,14 @@ concurrency:
   cancel-in-progress: true
 
 jobs:
+  # Linux jobs run on the repository's own runner when it is online and on a
+  # hosted image otherwise; `pick-runner.yml` makes that call. `changes` and
+  # `claims` stay on hosted runners: one gates every other job, the other is the
+  # workflow linter and must still run when the router itself is broken.
+  pick:
+    uses: ./.github/workflows/pick-runner.yml
+    secrets: inherit
+
   # Documentation-only changes must not pay for a full Rust build.
   # Every job that can be gated hangs off these filters. Workflow edits are not
   # in them on purpose: on a pull request the action sees the whole branch, so
@@ -50,9 +58,9 @@ jobs:
               - 'scripts/test-chart.sh'
 
   fmt:
-    needs: changes
+    needs: [changes, pick]
     if: needs.changes.outputs.rust == 'true'
-    runs-on: ubuntu-24.04
+    runs-on: ${{ fromJSON(needs.pick.outputs.runner) }}
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
@@ -61,9 +69,9 @@ jobs:
       - run: cargo fmt --all --check
 
   clippy:
-    needs: changes
+    needs: [changes, pick]
     if: needs.changes.outputs.rust == 'true'
-    runs-on: ubuntu-24.04
+    runs-on: ${{ fromJSON(needs.pick.outputs.runner) }}
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
@@ -75,9 +83,9 @@ jobs:
       - run: cargo clippy --workspace --all-targets -- -D warnings
 
   test:
-    needs: changes
+    needs: [changes, pick]
     if: needs.changes.outputs.rust == 'true'
-    runs-on: ubuntu-24.04
+    runs-on: ${{ fromJSON(needs.pick.outputs.runner) }}
     steps:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
@@ -85,9 +93,9 @@ jobs:
       - run: cargo test --workspace
 
   pedant:
-    needs: changes
+    needs: [changes, pick]
     if: needs.changes.outputs.rust == 'true'
-    runs-on: ubuntu-24.04
+    runs-on: ${{ fromJSON(needs.pick.outputs.runner) }}
     timeout-minutes: 120
     # Own concurrency group: a push on a branch must not cancel the nightly
     # run in pedant.yml, which shares the ref.
@@ -145,9 +153,9 @@ jobs:
           ./actionlint -ignore 'unexpected key "cache-mode"'
 
   chart:
-    needs: changes
+    needs: [changes, pick]
     if: needs.changes.outputs.chart == 'true'
-    runs-on: ubuntu-24.04
+    runs-on: ${{ fromJSON(needs.pick.outputs.runner) }}
     steps:
       - uses: actions/checkout@v7
       - uses: azure/setup-helm@v4
@@ -156,9 +164,9 @@ jobs:
       - run: ./scripts/test-chart.sh
 
   homepage:
-    needs: changes
+    needs: [changes, pick]
     if: needs.changes.outputs.homepage == 'true'
-    runs-on: ubuntu-24.04
+    runs-on: ${{ fromJSON(needs.pick.outputs.runner) }}
     defaults:
       run:
         working-directory: website/homepage
@@ -174,9 +182,9 @@ jobs:
       - run: npm test
 
   docs:
-    needs: changes
+    needs: [changes, pick]
     if: needs.changes.outputs.docs == 'true'
-    runs-on: ubuntu-24.04
+    runs-on: ${{ fromJSON(needs.pick.outputs.runner) }}
     defaults:
       run:
         working-directory: website/docs

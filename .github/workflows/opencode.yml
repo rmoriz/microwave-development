@@ -26,6 +26,9 @@ jobs:
     if: >-
       contains(fromJSON('["OWNER", "MEMBER", "COLLABORATOR"]'), github.event.comment.author_association)
       && (contains(github.event.comment.body, '/oc') || contains(github.event.comment.body, '/opencode'))
+    # Deliberately hosted, never ci100: this job runs an agent with
+    # `contents: write` from a comment trigger, and it must not land on the
+    # machine that also carries the runner and rmoriz's files.
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     # `issue_comment` is a low-trust trigger, so GitHub hands the job a

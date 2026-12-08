@@ -12,9 +12,17 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  # Linux jobs run on the repository's own runner when it is online and on a
+  # hosted image otherwise; `pick-runner.yml` makes that call. The arm64 build
+  # stays on a hosted runner.
+  pick:
+    uses: ./.github/workflows/pick-runner.yml
+    secrets: inherit
+
   meta:
     name: release metadata
-    runs-on: ubuntu-24.04
+    needs: pick
+    runs-on: ${{ fromJSON(needs.pick.outputs.runner) }}
     permissions:
       contents: read
     outputs:
@@ -40,8 +48,8 @@ jobs:
 
   build:
     name: ${{ matrix.target }}
-    needs: meta
-    runs-on: ${{ matrix.runner }}
+    needs: [meta, pick]
+    runs-on: ${{ matrix.runner == 'ubuntu-24.04' && needs.pick.outputs.label || matrix.runner }}
     permissions:
       contents: read
       packages: write
@@ -192,8 +200,8 @@ jobs:
 
   manifest:
     name: merge the image manifest
-    needs: [meta, build]
-    runs-on: ubuntu-24.04
+    needs: [meta, build, pick]
+    runs-on: ${{ fromJSON(needs.pick.outputs.runner) }}
     permissions:
       contents: read
       packages: write
@@ -237,6 +245,8 @@ jobs:
 
   publish:
     needs: [meta, build, manifest]
+    # Publishing stays on a hosted runner, like the other steps that talk to
+    # GHCR or the GitHub API on a tag.
     runs-on: ubuntu-24.04
     steps:
       # `gh` resolves the repository from the checkout, not from GITHUB_REPOSITORY.
