@@ -50,6 +50,14 @@ edits run `claims`, which lints them; `cookbook.yml` also lists itself in its
 path filter, so a cookbook workflow edit runs its own `specs` and `kitchen`
 jobs on the next push or pull request.
 
+Linux jobs prefer the repository's own runner (ci100) and fall back to a hosted
+image while it is offline; `pick-runner.yml` makes that call. `ruby/setup-ruby`
+never installs a Ruby on a self-hosted runner, so ci100 has to carry the
+versions the workflows ask for — `3.3` for the cookbook, `3.4.12` for `pedant`
+— in `$RUNNER_TOOL_CACHE/Ruby/<version>/x64` with the `.complete` marker next to
+it. A missing one fails the job at the setup step; the action prints the
+`ruby-build` recipe that fills the slot.
+
 `pedant` runs in CI for every Rust change; locally run
 `scripts/run-pedant.sh <tag>` for the suites you touched instead of the whole
 `strict` set.

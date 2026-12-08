@@ -24,9 +24,16 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  # The site is built and deployed on the repository's own runner when it is
+  # online and on a hosted image otherwise.
+  pick:
+    uses: ./.github/workflows/pick-runner.yml
+    secrets: inherit
+
   build:
     name: build site
-    runs-on: ubuntu-24.04
+    needs: pick
+    runs-on: ${{ fromJSON(needs.pick.outputs.runner) }}
     timeout-minutes: 15
     steps:
       - uses: actions/checkout@v7
@@ -66,11 +73,11 @@ jobs:
           path: website/homepage/dist
 
   deploy:
-    needs: build
+    needs: [build, pick]
     # A manual dispatch from a branch has no deployment record, so the
     # github-pages environment only accepts refs/heads/main.
     if: github.ref == 'refs/heads/main'
-    runs-on: ubuntu-24.04
+    runs-on: ${{ fromJSON(needs.pick.outputs.runner) }}
     timeout-minutes: 15
     permissions:
       pages: write
