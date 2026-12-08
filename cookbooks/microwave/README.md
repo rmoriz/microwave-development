@@ -39,7 +39,9 @@ The server package comes from `rmoriz/microwave-development` releases.
 `version: 'latest'` asks the GitHub API for the newest release and requires its
 tag to carry a `.deb` for the node's machine (`amd64`/`arm64`) plus a matching
 `.sha256`; a draft release is rejected, so pin a published version instead. A
-`GITHUB_TOKEN` in the environment lifts the anonymous API rate limit.
+`GITHUB_TOKEN` in the converge's environment lifts the anonymous API rate
+limit — the converge runs in the Kitchen container, not on the runner, so the
+driver in `.kitchen.yml` hands the workflow's token to it.
 
 `latest` asks the `releases/latest` endpoint on every converge, so a rate limit
 or an API outage fails the run. Pinning `version` is the escape hatch: it asks
