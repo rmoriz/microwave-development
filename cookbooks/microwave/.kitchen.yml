@@ -8,6 +8,12 @@ driver:
   name: dokken
   privileged: true
   pid_one_command: /lib/systemd/systemd
+  # The converge runs in this container, not on the runner, so the token the
+  # workflow exports has to travel with it. `latest` resolves through the
+  # GitHub API, and the hosted egress IPs share the 60/hour anonymous quota
+  # with every other workflow behind them.
+  env:
+    - GITHUB_TOKEN=<%= ENV.fetch('GITHUB_TOKEN', '') %>
   # The container keeps its own cgroup namespace (no cgroupns_host, no host
   # cgroup bind): OpenSearch's security manager may only read memory.max at the
   # namespace root, while a host cgroup path below system.slice is denied.
