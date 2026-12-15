@@ -72,6 +72,7 @@ url = "2"
 num-bigint-dig = "0.8"
 tempfile = "3"
 tar = "0.4"
+trufflepig = { path = "../trufflepig" }
 assert_cmd = "2"
 ureq = { version = "3.5", features = ["platform-verifier", "socks-proxy"] }
 http = "1"

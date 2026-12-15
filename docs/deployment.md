@@ -511,6 +511,7 @@ retention, and the action messages are described under
 | `compliance_proxy.insecure_skip_tls_verify`<br/>`MW_COMPLIANCE_PROXY__INSECURE_SKIP_TLS_VERIFY` | Default `false`. Skip certificate verification for a test/private compliance upstream. Keep `false` in production. |
 | `required_recipe.enabled`<br/>`MW_REQUIRED_RECIPE__ENABLED`<br/>(alias `MW_REQUIRED_RECIPE__ENABLE`) | Default `false`. Enables `GET /organizations/:org/required_recipe`. TOML alias `enable`. |
 | `required_recipe.path`<br/>`MW_REQUIRED_RECIPE__PATH` | Unset by default. Recipe file served as `text/plain` when the endpoint is enabled. |
+| `cookbook_scan.mode`<br/>`MW_COOKBOOK_SCAN__MODE` | Default `off`. `off`, `warning`, or `strict`. Scans uploaded cookbook version files and the manifest for credentials with the embedded trufflepig rule set. `warning` logs findings and accepts the upload; `strict` rejects it with `400`. Findings never contain the matched secret. |
 | `telemetry.enabled`<br/>`MW_TELEMETRY__ENABLED` | Default `false`. Reserved toggle. No outbound sender is implemented, so enabling it does not phone home. |
 | `telemetry.reporting_url`<br/>`MW_TELEMETRY__REPORTING_URL` | Unset by default. Reserved reporting destination for a future opt-in exporter. |
 | `telemetry.interval_seconds`<br/>`MW_TELEMETRY__INTERVAL_SECONDS` | Default `86400`. Reserved exporter interval. |
@@ -2010,6 +2011,9 @@ the legacy API never returns). `microwave-ctl migrate-from-legacy --input
 <snapshot>` imports that snapshot into the configured SQLite or PostgreSQL
 database.
 
+Import and migration paths write the metadata store directly, so the cookbook
+credential scanner (`cookbook_scan.mode`) never blocks them even in `strict`.
+
 **Neither path is lossless.** A metadata-only `from-api` crawl does not copy
 cookbook blobs, and the legacy API cannot return password hashes or the
 `admin` flag: crawled users start without a password, with admin off, and need
@@ -2570,6 +2574,26 @@ The optional `required_recipe` endpoint is off by default. Enabling it requires
 text. The file must be a regular file no larger than 1 MiB, must not be a
 symlink, must not be group- or world-writable, and must be owned by root or by
 the server's effective user. The feature is independent of telemetry.
+
+`cookbook_scan.mode` controls credential scanning of cookbook version uploads
+(`PUT /organizations/:org/cookbooks/:name/:version`, including the MCP
+`upload_cookbook_version` tool). It runs in-process with the embedded
+trufflepig rule set after checksum validation and before the version is
+stored, reading every file referenced by the manifest plus the manifest JSON
+itself (`<manifest>`); gzip blobs are decompressed up to 16 MiB and scanned
+too. With `off` (the default) nothing is read. With `warning` findings are
+logged with organization, cookbook, version, path, line and detector and the
+upload is accepted. With `strict` the upload fails with `400 Bad Request`
+listing path, line and detector, and no new or updated version is stored;
+blobs already committed through the sandbox remain in the object store because
+checksums are shared and failed manifest uploads already leave them behind.
+Matched secret bytes are never logged or returned in the error, and no network
+verification is performed. An unreadable blob fails the request with `500`
+instead of accepting an unscanned upload. Cookbook artifacts, policyfiles and
+data bags are not scanned. Snapshot imports and migrations (`microwave-migrate`,
+`microwave-ctl import`, `knife ec backup`, `migrate-from-legacy`) write the
+metadata store directly and never reach the upload hook, so `strict` cannot
+block a migration.
 
 Telemetry is off by default and there is no outbound sender. The `telemetry`
 table exists in both SQLite and PostgreSQL for schema compatibility, and the

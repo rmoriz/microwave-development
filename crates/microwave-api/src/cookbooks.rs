@@ -254,6 +254,8 @@ pub(crate) async fn put_cookbook_version_object(
             ChecksumErrorStyle::Update,
         )
         .await?;
+        crate::cookbook_scan::scan_cookbook_upload(state, org, name, version, &normalized.stored)
+            .await?;
 
         let frozen = existing.frozen || normalized.frozen;
         let mut response = normalized.response;
@@ -286,6 +288,8 @@ pub(crate) async fn put_cookbook_version_object(
             ChecksumErrorStyle::Create,
         )
         .await?;
+        crate::cookbook_scan::scan_cookbook_upload(state, org, name, version, &normalized.stored)
+            .await?;
 
         state
             .store

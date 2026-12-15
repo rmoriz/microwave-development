@@ -2559,6 +2559,17 @@ surfaces = [ { path = "docs/quotas.md", needle = "a restore is never truncated" 
 verify = { kind = "grep", path = "crates/microwave-migrate/src/lib.rs", pattern = "Quota checks are not installed" }
 
 [[claim]]
+id = "cookbook-scan-migrate-bypass"
+summary = "Cookbook credential scanning runs only on API uploads; snapshot imports bypass the hook and strict cannot block a migration."
+area = "deployment"
+status = "verified"
+surfaces = [
+  { path = "docs/deployment.md", needle = "never reach the upload hook" },
+  { path = "packaging/microwave.toml.example", needle = "[cookbook_scan]" },
+]
+verify = { kind = "grep", path = "crates/microwave-api/src/cookbook_scan.rs", pattern = "never reach this" }
+
+[[claim]]
 id = "docs-crate-map"
 summary = "docs/crates.md lists every workspace crate, its responsibility, key modules and main tests."
 area = "docs"

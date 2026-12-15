@@ -325,6 +325,17 @@ insecure_skip_tls_verify = false
 enabled = false
 # path = "/etc/microwave/required_recipe.rb"
 
+[cookbook_scan]
+# Scan uploaded cookbook version files and the manifest for credentials with
+# the embedded trufflepig rule set. `off` (default) skips scanning, `warning`
+# logs findings and accepts the upload, `strict` rejects the cookbook version
+# with 400 when a credential is found. Findings report path, line and detector
+# only; matched secrets are never logged or returned. The scan applies to
+# cookbook version uploads through the HTTP and MCP API; snapshot imports
+# (`microwave-migrate`, `microwave-ctl import`, `knife ec backup`) write the
+# store directly and are never blocked.
+mode = "off"
+
 # In-memory request limits, per process. Off disables every gate. Replicas
 # share no counter; size per instance. See docs/deployment.md, "How request
 # limits isolate organizations", and docs/request-limits.md for the counting

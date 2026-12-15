@@ -2,9 +2,9 @@
 //! environment overrides.
 
 use microwave_config::{
-    valid_bucket_name, Config, DataCollectorStore, DatabaseDriver, MailAuth, MailConfig,
-    MailSecurity, McpConfig, McpOrgConfig, ObjectStoreBackend, ObjectStoreOrgConfig, SearchBackend,
-    StorageCompression,
+    valid_bucket_name, Config, ConfigError, CookbookScanMode, DataCollectorStore, DatabaseDriver,
+    MailAuth, MailConfig, MailSecurity, McpConfig, McpOrgConfig, ObjectStoreBackend,
+    ObjectStoreOrgConfig, SearchBackend, StorageCompression,
 };
 use std::sync::Mutex;
 
@@ -2264,6 +2264,42 @@ fn quotas_reject_an_invalid_organization_name() {
         microwave_config::ConfigError::InvalidValue { ref key, ref value }
             if key == "quotas.organizations.BadOrg" && value == "BadOrg"
     ));
+}
+
+#[test]
+fn cookbook_scan_defaults_to_off() {
+    let c = Config::default();
+    assert_eq!(c.cookbook_scan.mode, CookbookScanMode::Off);
+}
+
+#[test]
+fn cookbook_scan_parses_modes() {
+    for (text, expected) in [
+        ("off", CookbookScanMode::Off),
+        ("warning", CookbookScanMode::Warning),
+        ("strict", CookbookScanMode::Strict),
+    ] {
+        let c = Config::from_toml_str(&format!("[cookbook_scan]\nmode = \"{text}\"\n")).unwrap();
+        assert_eq!(c.cookbook_scan.mode, expected, "{text}");
+    }
+    let error = Config::from_toml_str("[cookbook_scan]\nmode = \"block\"\n").unwrap_err();
+    assert!(matches!(error, ConfigError::Parse(_)), "{error}");
+}
+
+#[test]
+fn cookbook_scan_env_overrides() {
+    let _guard = ENV_LOCK.lock().unwrap();
+    std::env::set_var("MW_COOKBOOK_SCAN__MODE", "STRICT");
+    let mut config = Config::default();
+    config.apply_env().unwrap();
+    assert_eq!(config.cookbook_scan.mode, CookbookScanMode::Strict);
+    std::env::set_var("MW_COOKBOOK_SCAN__MODE", "bogus");
+    let error = config.apply_env().unwrap_err();
+    std::env::remove_var("MW_COOKBOOK_SCAN__MODE");
+    assert!(
+        matches!(error, ConfigError::InvalidValue { ref key, .. } if key == "MW_COOKBOOK_SCAN__MODE"),
+        "{error}"
+    );
 }
 
 #[test]

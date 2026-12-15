@@ -8,6 +8,7 @@ pub mod clients;
 pub mod compliance_proxy;
 pub mod containers;
 pub mod cookbook_artifacts;
+mod cookbook_scan;
 pub mod cookbooks;
 pub mod data_bags;
 pub mod data_collector;

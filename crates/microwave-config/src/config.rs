@@ -49,6 +49,8 @@ pub struct Config {
     pub compliance_proxy: ComplianceProxyConfig,
     /// Optional server-enforced recipe endpoint.
     pub required_recipe: RequiredRecipeConfig,
+    /// Credential scanning of cookbook uploads.
+    pub cookbook_scan: CookbookScanConfig,
     /// Chef compatibility telemetry stub; no sender is implemented.
     pub telemetry: TelemetryConfig,
     /// Experimental per-organization MCP endpoint.
@@ -405,6 +407,7 @@ impl Config {
     ///   `MW_COMPLIANCE_PROXY__TOKEN_HEADER`, `MW_COMPLIANCE_PROXY__TIMEOUT`
     /// - `MW_REQUIRED_RECIPE__ENABLED` (alias `MW_REQUIRED_RECIPE__ENABLE`),
     ///   `MW_REQUIRED_RECIPE__PATH`
+    /// - `MW_COOKBOOK_SCAN__MODE`
     /// - `MW_TELEMETRY__ENABLED`, `MW_TELEMETRY__REPORTING_URL`,
     ///   `MW_TELEMETRY__INTERVAL_SECONDS`
     /// - `MW_MCP__ENABLED`, `MW_MCP__MAX_RESULTS`, `MW_MCP__MAX_RESULT_BYTES`,
@@ -861,6 +864,19 @@ impl Config {
         }
         if let Ok(value) = std::env::var("MW_REQUIRED_RECIPE__PATH") {
             self.required_recipe.path = non_empty(&value);
+        }
+        if let Ok(value) = std::env::var("MW_COOKBOOK_SCAN__MODE") {
+            self.cookbook_scan.mode = match value.trim().to_ascii_lowercase().as_str() {
+                "off" => CookbookScanMode::Off,
+                "warning" => CookbookScanMode::Warning,
+                "strict" => CookbookScanMode::Strict,
+                _ => {
+                    return Err(ConfigError::InvalidValue {
+                        key: "MW_COOKBOOK_SCAN__MODE".into(),
+                        value,
+                    })
+                }
+            };
         }
         if let Ok(value) = std::env::var("MW_TELEMETRY__ENABLED") {
             self.telemetry.enabled = parse_bool("MW_TELEMETRY__ENABLED", &value)?;
@@ -2709,6 +2725,32 @@ pub struct RequiredRecipeConfig {
     pub enabled: bool,
     /// Path to the recipe file served by `GET /organizations/:org/required_recipe`.
     pub path: Option<String>,
+}
+
+/// What the embedded credential scanner does with cookbook uploads.
+#[expect(
+    clippy::exhaustive_enums,
+    reason = "the three scan modes are a closed set; a new mode must update the server behavior"
+)]
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum CookbookScanMode {
+    /// Do not scan cookbook uploads (the default).
+    #[default]
+    Off,
+    /// Scan uploads and log findings, but accept the cookbook version.
+    Warning,
+    /// Scan uploads and reject the cookbook version when a finding is present.
+    Strict,
+}
+
+/// Credential scanning of cookbook uploads via the embedded `trufflepig` rule
+/// set. Scanning runs in-process and never sends blob contents anywhere.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct CookbookScanConfig {
+    /// `off` (default), `warning`, or `strict`.
+    pub mode: CookbookScanMode,
 }
 
 /// Telemetry settings. Export is opt-in and disabled by default: Microwave
