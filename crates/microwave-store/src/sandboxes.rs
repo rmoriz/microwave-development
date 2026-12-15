@@ -293,6 +293,32 @@ impl SqliteStore {
         Ok(())
     }
 
+    /// Delete checksum rows for `checksums` that no stored cookbook version
+    /// and no stored cookbook artifact version references, returning the
+    /// removed checksums.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`StoreError::Sqlite`] when the transaction fails.
+    pub fn release_unreferenced_checksums(
+        &self,
+        org_id: &str,
+        checksums: &[String],
+    ) -> Result<Vec<String>, StoreError> {
+        if checksums.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut connection = self.connection();
+        let tx = connection.transaction()?;
+        let deleted = crate::cookbooks::cleanup_unreferenced_checksums(
+            &tx,
+            org_id,
+            checksums.iter().cloned(),
+        )?;
+        tx.commit()?;
+        Ok(deleted)
+    }
+
     /// Look up a committed checksum, returning it unchanged or `None` when the
     /// organization has not committed it.
     ///

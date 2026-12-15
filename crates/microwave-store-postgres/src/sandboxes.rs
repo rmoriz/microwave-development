@@ -206,6 +206,25 @@ impl SandboxRepository for PostgresStore {
         Ok(())
     }
 
+    async fn release_unreferenced_checksums(
+        &self,
+        org_id: &str,
+        checksums: &[String],
+    ) -> Result<Vec<String>, StoreError> {
+        if checksums.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut transaction = self.pool().begin().await.map_err(db)?;
+        let deleted = crate::cookbooks::cleanup_unreferenced_checksums(
+            &mut transaction,
+            org_id,
+            checksums.to_vec(),
+        )
+        .await?;
+        transaction.commit().await.map_err(db)?;
+        Ok(deleted)
+    }
+
     async fn find_checksum(
         &self,
         org_id: &str,

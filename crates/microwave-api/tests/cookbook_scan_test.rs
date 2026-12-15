@@ -6,6 +6,7 @@ use axum::body::Body;
 use axum::http::{Request, StatusCode};
 use flate2::write::GzEncoder;
 use flate2::Compression;
+use microwave_api::AppState;
 use microwave_config::{Config, CookbookScanMode};
 use microwave_crypto::SignVersion;
 use microwave_objectstore::md5_hex;
@@ -130,30 +131,45 @@ async fn upload_blob(app: &axum::Router, contents: &[u8]) -> String {
     checksum
 }
 
-fn manifest(checksum: &str, path: &str) -> Value {
+fn manifest_for(cookbook: &str, version: &str, files: &[(&str, &str)]) -> Value {
+    let all_files: Vec<Value> = files
+        .iter()
+        .map(|(path, checksum)| {
+            json!({
+                "name": path,
+                "path": path,
+                "checksum": checksum,
+                "specificity": "default"
+            })
+        })
+        .collect();
     json!({
-        "name": "apache-1.0.0",
-        "cookbook_name": "apache",
-        "version": "1.0.0",
+        "name": format!("{cookbook}-{version}"),
+        "cookbook_name": cookbook,
+        "version": version,
         "json_class": "Chef::CookbookVersion",
         "chef_type": "cookbook_version",
         "frozen?": false,
-        "metadata": {"version": "1.0.0"},
-        "all_files": [{
-            "name": path,
-            "path": path,
-            "checksum": checksum,
-            "specificity": "default"
-        }]
+        "metadata": {"version": version},
+        "all_files": all_files
     })
 }
 
-async fn put_manifest(app: &axum::Router, manifest: &Value) -> (StatusCode, Value) {
+fn manifest(checksum: &str, path: &str) -> Value {
+    manifest_for("apache", "1.0.0", &[(path, checksum)])
+}
+
+async fn put_manifest_for(
+    app: &axum::Router,
+    cookbook: &str,
+    version: &str,
+    manifest: &Value,
+) -> (StatusCode, Value) {
     let response = app
         .clone()
         .oneshot(support::signed_request_with_api_version(
             "PUT",
-            "/organizations/acme/cookbooks/apache/1.0.0",
+            &format!("/organizations/acme/cookbooks/{cookbook}/{version}"),
             &serde_json::to_vec(manifest).expect("manifest serializes"),
             SignVersion::V1_3,
             "pivotal",
@@ -163,6 +179,10 @@ async fn put_manifest(app: &axum::Router, manifest: &Value) -> (StatusCode, Valu
         .expect("router accepts the signed request");
     let status = response.status();
     (status, support::response_json(response).await)
+}
+
+async fn put_manifest(app: &axum::Router, manifest: &Value) -> (StatusCode, Value) {
+    put_manifest_for(app, "apache", "1.0.0", manifest).await
 }
 
 async fn cookbook_versions(app: &axum::Router) -> Value {
@@ -232,7 +252,8 @@ async fn warning_mode_accepts_and_logs_findings_without_the_secret() {
 
 #[tokio::test]
 async fn strict_mode_rejects_a_cookbook_with_a_credential() {
-    let app = support::app(support::state_with_config(config(CookbookScanMode::Strict)));
+    let state = support::state_with_config(config(CookbookScanMode::Strict));
+    let app = support::app(state.clone());
     create_org(&app).await;
     let checksum = upload_blob(&app, secret_recipe().as_bytes()).await;
 
@@ -245,6 +266,77 @@ async fn strict_mode_rejects_a_cookbook_with_a_credential() {
     assert!(!message.contains(STRIPE_TOKEN), "{message}");
     let versions = cookbook_versions(&app).await;
     assert!(versions.get("apache").is_none(), "{versions}");
+
+    let org = state
+        .store
+        .find_org("acme")
+        .await
+        .expect("org lookup succeeds")
+        .expect("organization exists");
+    assert!(
+        !state.object_store.exists(&org.id, &checksum),
+        "the unreferenced rejected blob should be deleted"
+    );
+    let remaining = state
+        .store
+        .existing_checksums(&org.id, &[checksum])
+        .await
+        .expect("checksum lookup succeeds");
+    assert!(remaining.is_empty(), "checksum row should be released");
+}
+
+#[tokio::test]
+async fn strict_mode_keeps_checksums_referenced_by_another_cookbook() {
+    let off_state = support::state_with_config(config(CookbookScanMode::Off));
+    let off_app = support::app(off_state.clone());
+    create_org(&off_app).await;
+
+    let shared = upload_blob(&off_app, secret_recipe().as_bytes()).await;
+    let legacy_manifest = manifest_for("legacy", "1.0.0", &[("recipes/default.rb", &shared)]);
+    let (status, _) = put_manifest_for(&off_app, "legacy", "1.0.0", &legacy_manifest).await;
+    assert_eq!(status, StatusCode::CREATED, "legacy version is stored");
+
+    let mut strict_config = config(CookbookScanMode::Strict);
+    support::disable_keygen(&mut strict_config);
+    let strict_state = AppState::new(
+        Arc::clone(&off_state.store),
+        Arc::new(strict_config),
+        Arc::clone(&off_state.object_store),
+    )
+    .expect("strict state builds on the shared backends");
+    let strict_app = support::app(strict_state);
+
+    let fresh_recipe = format!("{}\n# fresh\n", secret_recipe());
+    let fresh = upload_blob(&off_app, fresh_recipe.as_bytes()).await;
+    assert_ne!(shared, fresh, "fixtures use distinct content");
+    let rejected = manifest_for(
+        "apache",
+        "1.0.0",
+        &[("recipes/shared.rb", &shared), ("recipes/fresh.rb", &fresh)],
+    );
+    let (status, _) = put_manifest(&strict_app, &rejected).await;
+    assert_eq!(status, StatusCode::BAD_REQUEST);
+
+    let org = off_state
+        .store
+        .find_org("acme")
+        .await
+        .expect("org lookup succeeds")
+        .expect("organization exists");
+    assert!(
+        off_state.object_store.exists(&org.id, &shared),
+        "a checksum referenced by another cookbook version must survive"
+    );
+    assert!(
+        !off_state.object_store.exists(&org.id, &fresh),
+        "an unreferenced checksum from the rejected manifest is deleted"
+    );
+    let remaining = off_state
+        .store
+        .existing_checksums(&org.id, &[shared.clone(), fresh.clone()])
+        .await
+        .expect("checksum lookup succeeds");
+    assert_eq!(remaining, vec![shared], "only the referenced row survives");
 }
 
 #[tokio::test]
@@ -261,7 +353,8 @@ async fn strict_mode_accepts_a_clean_cookbook() {
 
 #[tokio::test]
 async fn strict_mode_keeps_the_old_version_when_an_update_is_rejected() {
-    let app = support::app(support::state_with_config(config(CookbookScanMode::Strict)));
+    let state = support::state_with_config(config(CookbookScanMode::Strict));
+    let app = support::app(state.clone());
     create_org(&app).await;
     let clean = upload_blob(&app, CLEAN_RECIPE.as_bytes()).await;
     let (status, _) = put_manifest(&app, &manifest(&clean, "recipes/default.rb")).await;
@@ -286,6 +379,21 @@ async fn strict_mode_keeps_the_old_version_when_an_update_is_rejected() {
     assert_eq!(response.status(), StatusCode::OK);
     let stored = support::response_json(response).await;
     assert_eq!(stored["all_files"][0]["checksum"], clean);
+
+    let org = state
+        .store
+        .find_org("acme")
+        .await
+        .expect("org lookup succeeds")
+        .expect("organization exists");
+    assert!(
+        state.object_store.exists(&org.id, &clean),
+        "the stored version's blob must survive the rejected update"
+    );
+    assert!(
+        !state.object_store.exists(&org.id, &secret),
+        "the rejected update's new blob is deleted"
+    );
 }
 
 #[tokio::test]

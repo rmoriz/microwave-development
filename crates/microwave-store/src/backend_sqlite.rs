@@ -892,6 +892,14 @@ impl SandboxRepository for SqliteStore {
         self.ensure_checksums(org_id, checksums)
     }
 
+    async fn release_unreferenced_checksums(
+        &self,
+        org_id: &str,
+        checksums: &[String],
+    ) -> Result<Vec<String>, StoreError> {
+        self.release_unreferenced_checksums(org_id, checksums)
+    }
+
     async fn find_checksum(
         &self,
         org_id: &str,

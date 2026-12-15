@@ -330,10 +330,13 @@ enabled = false
 # the embedded trufflepig rule set. `off` (default) skips scanning, `warning`
 # logs findings and accepts the upload, `strict` rejects the cookbook version
 # with 400 when a credential is found. Findings report path, line and detector
-# only; matched secrets are never logged or returned. The scan applies to
-# cookbook version uploads through the HTTP and MCP API; snapshot imports
-# (`microwave-migrate`, `microwave-ctl import`, `knife ec backup`) write the
-# store directly and are never blocked.
+# only; matched secrets are never logged or returned. A `strict` rejection
+# releases checksums of the rejected manifest that no stored cookbook or
+# cookbook-artifact version references, deleting their rows and object-store
+# blobs; referenced checksums stay (a versioned S3 bucket may keep old object
+# versions). The scan applies to cookbook version uploads through the HTTP and
+# MCP API; snapshot imports (`microwave-migrate`, `microwave-ctl import`,
+# `knife ec backup`) write the store directly and are never blocked.
 mode = "off"
 
 # In-memory request limits, per process. Off disables every gate. Replicas

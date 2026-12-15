@@ -3,10 +3,12 @@
 //!
 //! The scan runs when a cookbook version manifest is uploaded (HTTP and MCP
 //! share [`crate::cookbooks::put_cookbook_version_object`]), after the manifest
-//! checksums were validated and before the version is stored. Files that
-//! already landed in the object store through the sandbox flow are not deleted
-//! on rejection: checksums are shared between versions, and failed manifest
-//! uploads already leave those blobs behind.
+//! checksums were validated and before the version is stored. On rejection,
+//! checksums from the rejected manifest that no stored cookbook version or
+//! cookbook artifact version references are released: their checksum row is
+//! removed and the blob is deleted from the object store. Referenced checksums
+//! stay. A versioned S3 bucket can still keep the deleted object as an old
+//! version; object-lifecycle rules are outside this hook.
 //!
 //! Snapshot imports (`microwave-migrate`, `microwave-ctl import`, `knife ec
 //! backup`) write rows directly into the metadata store and never reach this
@@ -94,7 +96,40 @@ pub(crate) async fn scan_cookbook_upload(
             log_warning(org, name, version, &hits);
             Ok(())
         }
-        CookbookScanMode::Strict => Err(rejection(name, version, &hits)),
+        CookbookScanMode::Strict => {
+            release_rejected_upload(state, org, manifest).await;
+            Err(rejection(name, version, &hits))
+        }
+    }
+}
+
+/// Delete the checksum rows and blobs of a rejected upload that no stored
+/// cookbook version or cookbook artifact version still references.
+///
+/// Cleanup is best-effort: the upload stays rejected with `400` even when the
+/// store or object store fails to delete, and the failure is logged.
+async fn release_rejected_upload(state: &AppState, org: &Org, manifest: &Value) {
+    let checksums = crate::cookbooks::manifest_checksums(manifest);
+    if checksums.is_empty() {
+        return;
+    }
+    match state
+        .store
+        .release_unreferenced_checksums(&org.id, &checksums)
+        .await
+    {
+        Ok(removed) => {
+            if !removed.is_empty() {
+                crate::cookbooks::delete_blobs(state, &org.id, &removed);
+            }
+        }
+        Err(error) => {
+            tracing::warn!(
+                organization = %org.name,
+                %error,
+                "failed to release checksums of a rejected cookbook upload"
+            );
+        }
     }
 }
 

@@ -2584,9 +2584,14 @@ itself (`<manifest>`); gzip blobs are decompressed up to 16 MiB and scanned
 too. With `off` (the default) nothing is read. With `warning` findings are
 logged with organization, cookbook, version, path, line and detector and the
 upload is accepted. With `strict` the upload fails with `400 Bad Request`
-listing path, line and detector, and no new or updated version is stored;
-blobs already committed through the sandbox remain in the object store because
-checksums are shared and failed manifest uploads already leave them behind.
+listing path, line and detector, and no new or updated version is stored.
+Checksums of the rejected manifest that no stored cookbook version or
+cookbook artifact version references are released: their `checksums` row is
+deleted and `DELETE` removes the blob from the object store. Checksums that
+another stored version still references are kept with their blob. Cleanup is
+best-effort and does not change the rejection; a failed delete is logged. On
+an S3 bucket with versioning enabled, `DELETE` only adds a delete marker and
+old object versions remain until an object-lifecycle rule expires them.
 Matched secret bytes are never logged or returned in the error, and no network
 verification is performed. An unreadable blob fails the request with `500`
 instead of accepting an unscanned upload. Cookbook artifacts, policyfiles and

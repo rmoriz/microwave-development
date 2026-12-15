@@ -1311,6 +1311,21 @@ pub trait SandboxRepository: Send + Sync {
     /// Returns [`StoreError::Sqlite`] when the transaction fails.
     async fn ensure_checksums(&self, org_id: &str, checksums: &[String]) -> Result<(), StoreError>;
 
+    /// Delete checksum rows for `checksums` that no stored cookbook version
+    /// and no stored cookbook artifact version references, returning the
+    /// removed checksums.
+    ///
+    /// Callers delete the object-store blob for every returned checksum.
+    /// Checksums that are still referenced are kept, row and blob alike.
+    ///
+    /// # Errors
+    /// Returns [`StoreError::Sqlite`] when the transaction fails.
+    async fn release_unreferenced_checksums(
+        &self,
+        org_id: &str,
+        checksums: &[String],
+    ) -> Result<Vec<String>, StoreError>;
+
     /// The checksum's own id/name when it is known, else `None`.
     ///
     /// # Errors
