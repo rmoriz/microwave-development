@@ -74,6 +74,7 @@ promise.
 | Migration — snapshot import and `knife ec backup` import | [`docs/deployment.md`](docs/deployment.md#11-migration-from-a-legacy-server) |
 | MCP endpoint — `experimental`, off by default, writes off with `writes = false` | [`docs/mcp.md`](docs/mcp.md) |
 | Metrics export — OpenTelemetry/OTLP over HTTP, opt-in and off by default, `/_stats` keeps its scrape surface | [`docs/opentelemetry.md`](docs/opentelemetry.md) |
+| Live converge log streaming — opt-in `microwave::converge_logs` node recipe streams log, resource, and run events over a signed, org-scoped SSE endpoint; off by default | [`docs/converge-streaming.md`](docs/converge-streaming.md) |
 
 `/validate/*` and `_identifiers` are internal upstream APIs; the API surface, the authorization
 model, and the dual-backend suites are described in the [parity page](https://rmoriz.github.io/microwave-development/docs/http-parity/).

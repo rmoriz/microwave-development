@@ -2567,3 +2567,49 @@ surfaces = [
   { path = "docs/crates.md", needle = "# Crate map" },
 ]
 verify = { kind = "file", path = "docs/crates.md" }
+
+[[claim]]
+id = "converge-stream-guide-published"
+summary = "The live converge stream guide is published and linked from the README, docs index, and docs site sidebar."
+area = "docs"
+status = "verified"
+surfaces = [
+  { path = "docs/converge-streaming.md", needle = "# Live converge log streaming" },
+  { path = "docs/index.md", needle = "./converge-streaming.md" },
+  { path = "README.md", needle = "docs/converge-streaming.md" },
+  { path = "website/docs/sidebars.ts", needle = "converge-streaming" },
+]
+verify = { kind = "grep", path = "website/docs/docusaurus.config.ts", pattern = "converge-streaming.md" }
+
+[[claim]]
+id = "converge-stream-defaults"
+summary = "The converge stream config block is off by default with 32 subscribers, 1024 buffered events, and a 15-second heartbeat."
+area = "docs"
+status = "verified"
+surfaces = [
+  { path = "docs/converge-streaming.md", needle = "| `converge_stream.enabled` | `false` |" },
+  { path = "docs/deployment.md", needle = "| `converge_stream.enabled`<br/>`MW_CONVERGE_STREAM__ENABLED` | Default `false`." },
+]
+verify = { kind = "grep", path = "crates/microwave-config/src/config.rs", pattern = "max_subscribers_per_org: 32" }
+
+[[claim]]
+id = "converge-stream-ingest-limits"
+summary = "Converge stream ingest accepts at most 500 events per batch and truncates log lines to 8192 bytes."
+area = "docs"
+status = "verified"
+surfaces = [
+  { path = "docs/converge-streaming.md", needle = "At most **500 events** per batch" },
+  { path = "docs/converge-streaming.md", needle = "over **8192 bytes**" },
+]
+verify = { kind = "grep", path = "crates/microwave-api/src/converge_stream.rs", pattern = "MAX_EVENTS_PER_BATCH: usize = 500" }
+
+[[claim]]
+id = "converge-stream-process-local"
+summary = "The converge stream hub is process-local with no cross-replica fan-out or persistence."
+area = "docs"
+status = "verified"
+surfaces = [
+  { path = "docs/converge-streaming.md", needle = "**Process-local hub (single replica).**" },
+  { path = "docs/converge-streaming.md", needle = "**Stream records are not persisted.**" },
+]
+verify = { kind = "grep", path = "crates/microwave-api/src/converge_stream.rs", pattern = "Everything here is process-local" }
