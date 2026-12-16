@@ -53,6 +53,8 @@ pub struct Config {
     pub telemetry: TelemetryConfig,
     /// Experimental per-organization MCP endpoint.
     pub mcp: McpConfig,
+    /// Live converge log streaming hub limits.
+    pub converge_stream: ConvergeStreamConfig,
 }
 
 impl Config {
@@ -213,6 +215,7 @@ impl Config {
                 value: "0".into(),
             });
         }
+        self.converge_stream.validate()?;
         self.compliance_proxy
             .validate()
             .map_err(|message| ConfigError::InvalidValue {
@@ -410,6 +413,10 @@ impl Config {
     /// - `MW_MCP__ENABLED`, `MW_MCP__MAX_RESULTS`, `MW_MCP__MAX_RESULT_BYTES`,
     ///   `MW_MCP__MAX_UPLOAD_BYTES`, `MW_MCP__ALLOWED_HOSTS`,
     ///   `MW_MCP__ALLOWED_ORIGINS`
+    /// - `MW_CONVERGE_STREAM__ENABLED`,
+    ///   `MW_CONVERGE_STREAM__MAX_SUBSCRIBERS_PER_ORG`,
+    ///   `MW_CONVERGE_STREAM__BUFFERED_EVENTS_PER_ORG`,
+    ///   `MW_CONVERGE_STREAM__HEARTBEAT_SECONDS`
     ///
     /// # Errors
     ///
@@ -426,6 +433,7 @@ impl Config {
         self.apply_observability_env()?;
         self.apply_integration_env()?;
         self.apply_mcp_env()?;
+        self.apply_converge_stream_env()?;
         self.mcp.clamp_bounds();
         self.validate()
     }
@@ -893,6 +901,26 @@ impl Config {
         }
         if let Ok(value) = std::env::var("MW_MCP__ALLOWED_ORIGINS") {
             self.mcp.allowed_origins = parse_string_list(&value);
+        }
+        Ok(())
+    }
+
+    /// Apply `MW_CONVERGE_STREAM__*` overrides.
+    fn apply_converge_stream_env(&mut self) -> Result<(), ConfigError> {
+        if let Ok(value) = std::env::var("MW_CONVERGE_STREAM__ENABLED") {
+            self.converge_stream.enabled = parse_bool("MW_CONVERGE_STREAM__ENABLED", &value)?;
+        }
+        if let Ok(value) = std::env::var("MW_CONVERGE_STREAM__MAX_SUBSCRIBERS_PER_ORG") {
+            self.converge_stream.max_subscribers_per_org =
+                parse_value("MW_CONVERGE_STREAM__MAX_SUBSCRIBERS_PER_ORG", value)?;
+        }
+        if let Ok(value) = std::env::var("MW_CONVERGE_STREAM__BUFFERED_EVENTS_PER_ORG") {
+            self.converge_stream.buffered_events_per_org =
+                parse_value("MW_CONVERGE_STREAM__BUFFERED_EVENTS_PER_ORG", value)?;
+        }
+        if let Ok(value) = std::env::var("MW_CONVERGE_STREAM__HEARTBEAT_SECONDS") {
+            self.converge_stream.heartbeat_seconds =
+                parse_value("MW_CONVERGE_STREAM__HEARTBEAT_SECONDS", value)?;
         }
         Ok(())
     }
@@ -2709,6 +2737,50 @@ pub struct RequiredRecipeConfig {
     pub enabled: bool,
     /// Path to the recipe file served by `GET /organizations/:org/required_recipe`.
     pub path: Option<String>,
+}
+
+/// Live converge log streaming hub settings. Off by default.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct ConvergeStreamConfig {
+    /// Enable the converge log streaming endpoint. Defaults to `false`.
+    pub enabled: bool,
+    /// Maximum concurrent subscribers per organization. Defaults to `32`.
+    pub max_subscribers_per_org: usize,
+    /// Maximum buffered events retained per organization. Defaults to `1024`.
+    pub buffered_events_per_org: usize,
+    /// SSE heartbeat interval in seconds. Defaults to `15`.
+    pub heartbeat_seconds: u64,
+}
+
+impl Default for ConvergeStreamConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            max_subscribers_per_org: 32,
+            buffered_events_per_org: 1024,
+            heartbeat_seconds: 15,
+        }
+    }
+}
+
+impl ConvergeStreamConfig {
+    fn validate(&self) -> Result<(), ConfigError> {
+        let zero_limit = [
+            ("max_subscribers_per_org", self.max_subscribers_per_org == 0),
+            ("buffered_events_per_org", self.buffered_events_per_org == 0),
+            ("heartbeat_seconds", self.heartbeat_seconds == 0),
+        ]
+        .into_iter()
+        .find_map(|(field, is_zero)| is_zero.then_some(field));
+        if let Some(field) = zero_limit {
+            return Err(ConfigError::InvalidValue {
+                key: format!("converge_stream.{field}"),
+                value: "0".into(),
+            });
+        }
+        Ok(())
+    }
 }
 
 /// Telemetry settings. Export is opt-in and disabled by default: Microwave

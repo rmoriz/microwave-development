@@ -2278,3 +2278,66 @@ fn quotas_env_overrides() {
     assert!(!config.quotas.enabled);
     assert_eq!(config.quotas.organizations["acme"].max_nodes, Some(7));
 }
+
+#[test]
+fn converge_stream_defaults_are_off_with_bounded_hub() {
+    let c = Config::default();
+    assert!(!c.converge_stream.enabled);
+    assert_eq!(c.converge_stream.max_subscribers_per_org, 32);
+    assert_eq!(c.converge_stream.buffered_events_per_org, 1024);
+    assert_eq!(c.converge_stream.heartbeat_seconds, 15);
+}
+
+#[test]
+fn converge_stream_env_overrides_and_zero_rejected() {
+    let _guard = ENV_LOCK.lock().unwrap();
+    for (k, v) in [
+        ("MW_CONVERGE_STREAM__ENABLED", "true"),
+        ("MW_CONVERGE_STREAM__MAX_SUBSCRIBERS_PER_ORG", "4"),
+        ("MW_CONVERGE_STREAM__BUFFERED_EVENTS_PER_ORG", "64"),
+        ("MW_CONVERGE_STREAM__HEARTBEAT_SECONDS", "5"),
+    ] {
+        std::env::set_var(k, v);
+    }
+    let mut c = Config::default();
+    c.apply_env().unwrap();
+    assert!(c.converge_stream.enabled);
+    assert_eq!(c.converge_stream.max_subscribers_per_org, 4);
+    assert_eq!(c.converge_stream.buffered_events_per_org, 64);
+    assert_eq!(c.converge_stream.heartbeat_seconds, 5);
+    for k in [
+        "MW_CONVERGE_STREAM__ENABLED",
+        "MW_CONVERGE_STREAM__MAX_SUBSCRIBERS_PER_ORG",
+        "MW_CONVERGE_STREAM__BUFFERED_EVENTS_PER_ORG",
+        "MW_CONVERGE_STREAM__HEARTBEAT_SECONDS",
+    ] {
+        std::env::remove_var(k);
+    }
+
+    for (field, toml) in [
+        (
+            "max_subscribers_per_org",
+            "[converge_stream]\nmax_subscribers_per_org = 0\n",
+        ),
+        (
+            "buffered_events_per_org",
+            "[converge_stream]\nbuffered_events_per_org = 0\n",
+        ),
+        (
+            "heartbeat_seconds",
+            "[converge_stream]\nheartbeat_seconds = 0\n",
+        ),
+    ] {
+        let err = Config::from_toml_str(toml).unwrap_err();
+        assert!(format!("{err:?}").contains(&format!("converge_stream.{field}")));
+    }
+}
+
+#[test]
+fn converge_stream_toml_enables_with_defaults() {
+    let c = Config::from_toml_str("[converge_stream]\nenabled = true\n").unwrap();
+    assert!(c.converge_stream.enabled);
+    assert_eq!(c.converge_stream.max_subscribers_per_org, 32);
+    assert_eq!(c.converge_stream.buffered_events_per_org, 1024);
+    assert_eq!(c.converge_stream.heartbeat_seconds, 15);
+}
