@@ -103,10 +103,11 @@ runner does not build or start anything in external mode. With no tags the
 runner runs every portable tag, and `--list` prints only the portable tags.
 
 Use a disposable test server with superuser credentials that may create
-organizations. The suites create organizations with per-run random names and
-clean up best effort, but they can still leave test organizations behind on a
-failure. Only portable tags are accepted in external mode; a managed tag is
-rejected with exit `2`:
+organizations. The suites create organizations with per-run random names, along
+with clients, users and data bags, and do not delete those objects afterwards
+(including after failures). Expect leftover test data on the target and delete
+it yourself or discard the server when you are done. Only portable tags are
+accepted in external mode; a managed tag is rejected with exit `2`:
 
 ```sh
 MW_CONFORMANCE_TARGET=external scripts/run-conformance.sh mcp
@@ -141,8 +142,9 @@ of the test. Portable suite rules:
 - use only standard Chef Server HTTP endpoints, headers and response contracts;
 - make no assumptions about Microwave configuration keys, log wording, data
   directories, binary names or the CLI;
-- give every test organization a unique name (`unique_name`); cleanup of
-  created organizations is best effort;
+- give every test organization a unique name (`unique_name`); created
+  organizations, clients, users and data bags are not deleted by the harness,
+  so reruns need a disposable server or manual cleanup;
 - expect behavior any Chef-compatible server should implement;
 - do not use `ManagedServer`, `Ctl`, sinks or config editing, and do not import
   `microwave-api`, `microwave-config`, `microwave-store` or `microwave-mcp`
@@ -164,9 +166,10 @@ managed mode `MW_SERVER_BIN` and `MW_CTL_BIN` are exported too.
 
 ## Artifacts and debugging
 
-Each managed server run gets its own directory under the artifact root (the
-runner prints the root; direct `cargo test` uses `target/conformance`). It
-contains:
+Each managed server run and each external `World` (from `World::connect` or
+external-mode `World::from_env`) gets its own run directory under the artifact
+root (the runner prints the root; direct `cargo test` uses
+`target/conformance`). Managed run directories contain:
 
 - `http.jsonl` — the redacted HTTP trace: method, path, status, duration and
   truncated bodies. Signing headers and password fields are redacted, and
@@ -179,11 +182,17 @@ contains:
   database.
 - `keys/` — private keys of seeded actors, written with mode `0600`.
 
+External world run directories contain `http.jsonl` and the `keys/` written by
+seeding; they have no server process, config, data directory or `server.log`.
+A failed `ManagedServer::start` or `restart`, including a failure to initialize
+the `World` after the server became ready, always retains its run directory and
+reports its path and the tail of `server.log` in the returned error.
+
 A managed server is killed and reaped when the test handle is dropped. On a
-panic or when `MW_CONFORMANCE_KEEP=1` is set, the run directory is kept and its
-path is printed; a successful run removes it unless retention was requested.
-The runner prints the artifact root at the end of every run, and calls it out
-when a tag failed.
+panic or when `MW_CONFORMANCE_KEEP=1` is set, the run directory of a managed
+world or an external `World` is kept and its path is printed; a successful run
+removes it unless retention was requested. The runner prints the artifact root
+at the end of every run, and calls it out when a tag failed.
 
 Direct `cargo test` runs without the runner use the same artifact behavior
 under `target/conformance`. Set `MW_CONFORMANCE_ARTIFACTS` to choose a

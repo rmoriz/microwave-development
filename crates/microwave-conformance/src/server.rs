@@ -164,7 +164,11 @@ pub(crate) async fn start_managed(
         Err(error) => {
             let mut child = Some(child);
             stop_child(&mut child);
-            return Err(error);
+            return Err(startup_failure(
+                &mut run_dir,
+                &log_path,
+                format!("failed to initialize world: {error}"),
+            ));
         }
     };
 

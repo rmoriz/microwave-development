@@ -87,7 +87,7 @@ async fn writes_config_overrides_and_reports_startup_failure() {
     };
     assert!(message.contains("server.log"), "message: {message}");
 
-    let artifact_dir = find_failed_artifact_dir(&root, &before);
+    let artifact_dir = find_artifact_dir_with_config(&root, &before, "not-an-address");
     assert!(
         artifact_dir.join("microwave.toml").exists(),
         "missing config in {}",
@@ -101,6 +101,50 @@ async fn writes_config_overrides_and_reports_startup_failure() {
     assert!(
         message.contains(&artifact_dir.display().to_string()),
         "message does not name artifact directory: {message}"
+    );
+
+    std::fs::remove_dir_all(&artifact_dir).unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn world_initialization_failure_keeps_artifacts_and_reports_context() {
+    let alternate = tempfile::tempdir().unwrap();
+    let alternate_data = alternate.path().join("alternate-data");
+    std::fs::create_dir_all(&alternate_data).unwrap();
+    let alternate_data_display = alternate_data.display().to_string();
+
+    let root = artifacts_root();
+    let before = artifact_entries(&root);
+
+    let result = ManagedServer::start(|config| {
+        // Sending the server's data directory elsewhere makes the server ready
+        // while the harness still looks for pivotal.pem in its own data dir.
+        config.set_str("paths.data_dir", &alternate_data_display);
+    })
+    .await;
+    let Err(HarnessError::Server(message)) = result else {
+        panic!("expected world initialization to fail with HarnessError::Server");
+    };
+    assert!(
+        message.contains("failed to initialize world"),
+        "message: {message}"
+    );
+    assert!(message.contains("server.log"), "message: {message}");
+
+    let artifact_dir = find_artifact_dir_with_config(&root, &before, &alternate_data_display);
+    assert!(
+        message.contains(&artifact_dir.display().to_string()),
+        "message does not name artifact directory: {message}"
+    );
+    assert!(
+        artifact_dir.join("microwave.toml").exists(),
+        "missing config in {}",
+        artifact_dir.display()
+    );
+    assert!(
+        artifact_dir.join("server.log").exists(),
+        "missing log in {}",
+        artifact_dir.display()
     );
 
     std::fs::remove_dir_all(&artifact_dir).unwrap();
@@ -354,7 +398,7 @@ fn artifact_entries(root: &Path) -> HashSet<PathBuf> {
     }
 }
 
-fn find_failed_artifact_dir(root: &Path, before: &HashSet<PathBuf>) -> PathBuf {
+fn find_artifact_dir_with_config(root: &Path, before: &HashSet<PathBuf>, needle: &str) -> PathBuf {
     let entries = std::fs::read_dir(root)
         .unwrap_or_else(|error| panic!("read artifact root {}: {error}", root.display()));
     for entry in entries {
@@ -365,12 +409,12 @@ fn find_failed_artifact_dir(root: &Path, before: &HashSet<PathBuf>) -> PathBuf {
         let Ok(config) = std::fs::read_to_string(path.join("microwave.toml")) else {
             continue;
         };
-        if config.contains("not-an-address") {
+        if config.contains(needle) {
             return path;
         }
     }
     panic!(
-        "no artifact directory for the failed startup under {}",
+        "no artifact directory matching {needle:?} under {}",
         root.display()
     );
 }

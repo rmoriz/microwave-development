@@ -1,6 +1,6 @@
 //! Target-neutral world handle and external target configuration.
 
-use crate::artifacts::RunDir;
+use crate::artifacts::{keep_artifacts_on_failure, RunDir};
 use crate::client::{Client, SigningOptions};
 use crate::server::ManagedOwned;
 use crate::HarnessError;
@@ -139,6 +139,16 @@ impl std::fmt::Debug for World {
             .field("run_dir", &self.run_dir)
             .field("managed", &self.managed.is_some())
             .finish()
+    }
+}
+
+impl Drop for World {
+    fn drop(&mut self) {
+        // Managed worlds keep `run_dir: None`; `ManagedOwned::drop` owns their
+        // artifact retention. External worlds own their run directory here.
+        if let Some(run_dir) = self.run_dir.as_mut() {
+            keep_artifacts_on_failure(run_dir);
+        }
     }
 }
 
@@ -374,5 +384,59 @@ mod tests {
         assert_eq!(world.superuser_key, FAKE_KEY);
         assert!(world.managed.is_none());
         assert!(world.artifacts_dir().join("http.jsonl").exists());
+    }
+
+    #[tokio::test]
+    async fn external_world_drop_removes_run_dir_unless_keep_requested() {
+        let world = World::connect(target()).await.unwrap();
+        let artifacts_dir = world.artifacts_dir().to_path_buf();
+        assert!(artifacts_dir.join("http.jsonl").exists());
+        drop(world);
+        if std::env::var("MW_CONFORMANCE_KEEP").is_ok_and(|value| value == "1") {
+            assert!(
+                artifacts_dir.exists(),
+                "MW_CONFORMANCE_KEEP=1 must retain {}",
+                artifacts_dir.display()
+            );
+            std::fs::remove_dir_all(&artifacts_dir).unwrap();
+        } else {
+            assert!(
+                !artifacts_dir.exists(),
+                "normal external drop must remove {}",
+                artifacts_dir.display()
+            );
+        }
+    }
+
+    #[test]
+    fn external_world_retains_run_dir_on_panic() {
+        let artifacts = Arc::new(Mutex::new(None));
+        let recorder = Arc::clone(&artifacts);
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            let world = runtime.block_on(World::connect(target())).unwrap();
+            *recorder.lock().unwrap() = Some(world.artifacts_dir().to_path_buf());
+            panic!("intentional panic to verify external world artifact retention");
+        }));
+        assert!(result.is_err(), "closure must panic");
+        let kept = artifacts
+            .lock()
+            .unwrap()
+            .clone()
+            .expect("artifact directory must be recorded before panicking");
+        assert!(
+            kept.exists(),
+            "panic must keep external world artifacts at {}",
+            kept.display()
+        );
+        assert!(
+            kept.join("http.jsonl").exists(),
+            "missing trace in kept directory {}",
+            kept.display()
+        );
+        std::fs::remove_dir_all(&kept).unwrap();
     }
 }

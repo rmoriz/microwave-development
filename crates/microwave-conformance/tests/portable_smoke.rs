@@ -1,4 +1,8 @@
 //! Portable smoke suite runnable against any Chef-compatible server.
+//!
+//! It creates an organization, a client and a data bag, and deletes only the
+//! item. The organization, client and bag remain on the target, so run this
+//! against a disposable server.
 
 use microwave_conformance::{unique_name, World};
 
