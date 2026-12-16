@@ -926,6 +926,32 @@ async fn heartbeat_is_emitted() {
 }
 
 #[tokio::test]
+async fn held_stream_does_not_pin_admission_permit() {
+    let mut config = enabled_config();
+    config.limits.enabled = true;
+    config.limits.global.in_flight = 1;
+    config.limits.queue_timeout_ms = 0;
+    config.limits.source.rate_per_second = 1_000;
+    config.limits.source.burst = 1_000;
+    config.limits.org.rate_per_second = 1_000;
+    config.limits.org.burst = 1_000;
+    config.limits.org.in_flight = 1_000;
+    config.limits.principal.rate_per_second = 1_000;
+    config.limits.principal.burst = 1_000;
+    config.limits.principal.in_flight = 1_000;
+    let (_state, app) = app_with_stream(config).await;
+    create_node(&app, "web1").await;
+
+    let _stream = open_stream(&app, STREAM_PATH, "pivotal").await;
+    let response = app
+        .clone()
+        .oneshot(signed_get("/organizations/acme/nodes", "pivotal"))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+}
+
+#[tokio::test]
 async fn shutdown_closes_open_stream() {
     let (state, app) = app_with_stream(enabled_config()).await;
     create_node(&app, "web1").await;

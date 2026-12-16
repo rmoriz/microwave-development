@@ -313,7 +313,12 @@ pub async fn admission(
         None => None,
     };
 
+    let subscribe =
+        crate::converge_stream::is_subscribe_request(request.method(), request.uri().path());
     let response = next.run(request).await;
+    if subscribe {
+        return response;
+    }
     let permits = source.into_iter().chain(std::iter::once(global)).collect();
     hold_until_body_ends(response, permits)
 }

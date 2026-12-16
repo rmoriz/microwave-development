@@ -134,6 +134,21 @@ pub struct StreamRecord {
     pub event: StreamEvent,
 }
 
+/// Whether `method` and `path` target the SSE subscribe endpoint.
+///
+/// Admission runs before trailing-slash normalization, so one trailing slash
+/// is accepted through the `/`-trimmed segments.
+pub(crate) fn is_subscribe_request(method: &axum::http::Method, path: &str) -> bool {
+    if method != axum::http::Method::GET {
+        return false;
+    }
+    let mut segments = path.trim_matches('/').split('/');
+    segments.next() == Some("organizations")
+        && segments.next().is_some_and(|org| !org.is_empty())
+        && segments.next() == Some("converge-stream")
+        && segments.next().is_none()
+}
+
 /// Build the router for the signed converge stream endpoints.
 pub fn routes() -> Router<AppState> {
     Router::new()
@@ -715,6 +730,36 @@ mod tests {
             line: Some(line.to_string()),
             ..StreamEvent::default()
         }
+    }
+
+    #[test]
+    fn is_subscribe_request_matches_only_get_converge_stream() {
+        use axum::http::Method;
+
+        assert!(is_subscribe_request(
+            &Method::GET,
+            "/organizations/acme/converge-stream"
+        ));
+        assert!(is_subscribe_request(
+            &Method::GET,
+            "/organizations/acme/converge-stream/"
+        ));
+        assert!(!is_subscribe_request(
+            &Method::POST,
+            "/organizations/acme/converge-stream"
+        ));
+        assert!(!is_subscribe_request(
+            &Method::GET,
+            "/organizations/acme/converge-stream/extra"
+        ));
+        assert!(!is_subscribe_request(
+            &Method::GET,
+            "/organizations//converge-stream"
+        ));
+        assert!(!is_subscribe_request(
+            &Method::GET,
+            "/organizations/acme/converge-streams"
+        ));
     }
 
     #[test]
