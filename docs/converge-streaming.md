@@ -49,9 +49,13 @@ The ingest limits are constants rather than settings:
 - Request body at most **1 MiB** (`1,048,576` bytes); a larger body returns
   `413 Payload Too Large`.
 - At most **500 events** per batch; more returns `400 Bad Request`.
-- A log `line` over **8192 bytes** is truncated on a UTF-8 character boundary
-  and given the suffix `[truncated]` (the suffix counts within the 8192 bytes).
-  Overlong lines are not a batch error.
+- Any event string field (`level`, `line`, `resource_type`, `resource_name`,
+  `action`, `status`, `error.class`, `error.message`) over **8192 bytes** is
+  truncated on a UTF-8 character boundary and given the suffix `[truncated]`
+  (the suffix counts within the 8192 bytes). Overlong fields are not a batch
+  error.
+- A top-level `run_id` over **8192 bytes** returns `400 Bad Request`; it is
+  never truncated so the join key to `node_runs` stays intact.
 
 ## Node-side cookbook recipe
 
@@ -203,8 +207,12 @@ Semantics:
   `node_name`, `run_id`, and normalized `ts`, assigns the next monotonic
   per-organization sequence number in array order, and broadcasts. Ingest
   returns `200` with `{}`.
-- A log `line` over 8192 bytes is truncated on a character boundary and gets
-  the suffix `[truncated]`; the event is still accepted.
+- Every event string field over 8192 bytes (`level`, `line`, `resource_type`,
+  `resource_name`, `action`, `status`, `error.class`, `error.message`) is
+  truncated on a character boundary and gets the suffix `[truncated]`; the
+  event is still accepted.
+- A top-level `run_id` over 8192 bytes is rejected with `400 Bad Request` and
+  nothing in the batch is published; `run_id` is not truncated.
 - Ingest stays under the normal request rate and in-flight limits. It is not
   stored in `node_runs` and does not touch the data-collector forwarding path.
 
@@ -386,8 +394,9 @@ curl -N \
   `get_run(node_name, run_id)` expects.
 - **Best-effort delivery.** The node bounds its queue and stops after three
   consecutive failures; the final flush gets at most one second and no extra
-  retry. The server truncates overlong log lines, and a lagging subscriber gets
-  `dropped` (or `resync` on reconnect) rather than unbounded buffering.
+  retry. The server truncates overlong event fields (and rejects an overlong
+  `run_id`), and a lagging subscriber gets `dropped` (or `resync` on reconnect)
+  rather than unbounded buffering.
 
 ## See also
 

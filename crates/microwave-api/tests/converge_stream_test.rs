@@ -428,6 +428,96 @@ async fn overlong_multibyte_line_is_truncated_on_char_boundary() {
 }
 
 #[tokio::test]
+async fn overlong_event_fields_are_truncated() {
+    let (state, app) = app_with_stream(enabled_config()).await;
+    let org_id = acme_id(&state);
+    let mut subscription = state.converge_stream.subscribe(&org_id, None).unwrap();
+
+    let huge = "x".repeat(20_000);
+    let events = json!([
+        {"kind": "log", "level": huge, "line": "hello"},
+        {
+            "kind": "resource",
+            "resource_type": huge,
+            "resource_name": huge,
+            "action": huge,
+            "status": huge
+        },
+        {
+            "kind": "run",
+            "status": "failure",
+            "error": {"class": huge, "message": huge}
+        }
+    ]);
+    let response = send_batch(&app, "web1", "run-1", &events, "web1").await;
+    assert_eq!(response.status(), StatusCode::OK);
+
+    let check = |field: &str, value: Option<&str>| {
+        let value = value.unwrap_or_else(|| panic!("{field} is present"));
+        assert!(
+            value.len() <= MAX_LINE_BYTES,
+            "{field} was {} bytes",
+            value.len()
+        );
+        assert!(
+            value.ends_with("[truncated]"),
+            "{field} was not truncated: tail {:?}",
+            &value[value.len().saturating_sub(20)..]
+        );
+    };
+
+    let log = subscription.try_recv().expect("log record published");
+    check("level", log.event.level.as_deref());
+    assert_eq!(log.event.line.as_deref(), Some("hello"));
+
+    let resource = subscription.try_recv().expect("resource record published");
+    check("resource_type", resource.event.resource_type.as_deref());
+    check("resource_name", resource.event.resource_name.as_deref());
+    check("action", resource.event.action.as_deref());
+    check("status", resource.event.status.as_deref());
+
+    let run = subscription.try_recv().expect("run record published");
+    let error = run.event.error.as_ref().expect("error is present");
+    check("error.class", error.class.as_deref());
+    check("error.message", error.message.as_deref());
+}
+
+#[tokio::test]
+async fn oversized_run_id_is_rejected() {
+    let (state, app) = app_with_stream(enabled_config()).await;
+    let org_id = acme_id(&state);
+    let mut subscription = state.converge_stream.subscribe(&org_id, None).unwrap();
+
+    let run_id = "r".repeat(MAX_LINE_BYTES + 1);
+    let response = send_batch(
+        &app,
+        "web1",
+        &run_id,
+        &json!([{"kind": "log", "line": "hi"}]),
+        "web1",
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    assert!(
+        subscription.try_recv().is_none(),
+        "rejected batch must not publish anything"
+    );
+
+    let max_run_id = "r".repeat(MAX_LINE_BYTES);
+    let response = send_batch(
+        &app,
+        "web1",
+        &max_run_id,
+        &json!([{"kind": "log", "line": "hi"}]),
+        "web1",
+    )
+    .await;
+    assert_eq!(response.status(), StatusCode::OK);
+    let record = subscription.try_recv().expect("record published");
+    assert_eq!(record.run_id, max_run_id);
+}
+
+#[tokio::test]
 async fn missing_or_invalid_ts_becomes_server_time() {
     let (state, app) = app_with_stream(enabled_config()).await;
     let org_id = acme_id(&state);

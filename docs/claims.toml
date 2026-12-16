@@ -2594,7 +2594,7 @@ verify = { kind = "grep", path = "crates/microwave-config/src/config.rs", patter
 
 [[claim]]
 id = "converge-stream-ingest-limits"
-summary = "Converge stream ingest accepts at most 500 events per batch and truncates log lines to 8192 bytes."
+summary = "Converge stream ingest accepts at most 500 events per batch, truncates every event string field to 8192 bytes, and rejects an oversized run_id."
 area = "docs"
 status = "verified"
 surfaces = [

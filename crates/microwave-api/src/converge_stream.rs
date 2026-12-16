@@ -27,7 +27,7 @@ use std::time::{Duration, Instant};
 use tokio::sync::{broadcast, watch};
 use uuid::Uuid;
 
-/// Maximum length in bytes of a log line accepted by ingest.
+/// Maximum length in bytes of any event string field accepted by ingest.
 pub const MAX_LINE_BYTES: usize = 8192;
 
 /// Maximum number of events accepted in one ingest batch.
@@ -36,7 +36,7 @@ pub const MAX_EVENTS_PER_BATCH: usize = 500;
 /// Maximum accepted request body size for one ingest batch.
 pub const MAX_INGEST_BYTES: usize = 1_048_576;
 
-/// Marker appended to a log line that exceeded [`MAX_LINE_BYTES`].
+/// Marker appended to an event field that exceeded [`MAX_LINE_BYTES`].
 const TRUNCATION_SUFFIX: &str = "[truncated]";
 
 /// The kind of a converge stream event.
@@ -396,6 +396,9 @@ async fn ingest(
     if run_id.trim().is_empty() {
         return Err(ApiError::bad_request("Field 'run_id' missing"));
     }
+    if run_id.len() > MAX_LINE_BYTES {
+        return Err(ApiError::bad_request("Field 'run_id' too long"));
+    }
     if events.len() > MAX_EVENTS_PER_BATCH {
         return Err(ApiError::bad_request("too many events in batch"));
     }
@@ -415,11 +418,9 @@ async fn ingest(
 fn validate_and_prepare(mut event: StreamEvent) -> Result<StreamEvent, ApiError> {
     match event.kind {
         EventKind::Log => {
-            let line = event
-                .line
-                .as_mut()
-                .ok_or_else(|| ApiError::bad_request("Invalid event"))?;
-            truncate_line(line);
+            if event.line.is_none() {
+                return Err(ApiError::bad_request("Invalid event"));
+            }
         }
         EventKind::Resource => {
             if !non_empty(event.resource_type.as_deref())
@@ -436,6 +437,16 @@ fn validate_and_prepare(mut event: StreamEvent) -> Result<StreamEvent, ApiError>
             }
         }
     }
+    truncate_opt(&mut event.level);
+    truncate_opt(&mut event.line);
+    truncate_opt(&mut event.resource_type);
+    truncate_opt(&mut event.resource_name);
+    truncate_opt(&mut event.action);
+    truncate_opt(&mut event.status);
+    if let Some(error) = event.error.as_mut() {
+        truncate_opt(&mut error.class);
+        truncate_opt(&mut error.message);
+    }
     Ok(event)
 }
 
@@ -443,16 +454,22 @@ fn non_empty(value: Option<&str>) -> bool {
     value.is_some_and(|text| !text.trim().is_empty())
 }
 
-fn truncate_line(line: &mut String) {
-    if line.len() <= MAX_LINE_BYTES {
+fn truncate_opt(field: &mut Option<String>) {
+    if let Some(value) = field.as_mut() {
+        truncate_field(value);
+    }
+}
+
+fn truncate_field(field: &mut String) {
+    if field.len() <= MAX_LINE_BYTES {
         return;
     }
     let mut boundary = MAX_LINE_BYTES - TRUNCATION_SUFFIX.len();
-    while !line.is_char_boundary(boundary) {
+    while !field.is_char_boundary(boundary) {
         boundary -= 1;
     }
-    line.truncate(boundary);
-    line.push_str(TRUNCATION_SUFFIX);
+    field.truncate(boundary);
+    field.push_str(TRUNCATION_SUFFIX);
 }
 
 /// Why a subscriber could not be registered.
