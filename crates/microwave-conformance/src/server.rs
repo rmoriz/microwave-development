@@ -2,6 +2,7 @@
 
 use crate::artifacts::{keep_artifacts_on_failure, workspace_root, RunDir};
 use crate::config::ServerConfig;
+use crate::ctl::Ctl;
 use crate::world::{ExternalTarget, World};
 use crate::HarnessError;
 use std::path::{Path, PathBuf};
@@ -112,6 +113,13 @@ impl ManagedServer {
     #[must_use]
     pub fn artifact_dir(&self) -> &Path {
         self.owned.run_dir.path()
+    }
+
+    /// Handle for running `microwave-ctl` against this server's generated
+    /// `microwave.toml`.
+    #[must_use]
+    pub fn ctl(&self) -> Ctl<'_> {
+        Ctl::new(&self.owned.config_path)
     }
 
     /// Process id of the current server child, or zero when no child is running.
