@@ -202,9 +202,15 @@ inspection.
 ## First milestone and limitations
 
 The first milestone provides the harness library, the two target modes, the
-runner script and the pilot suites: `managed_harness`, `managed_mcp` and
-`portable_smoke`. Further managed suites per extension domain follow in
-separate changes; the existing in-process tests and pedant stay in place.
+runner script and the pilot suites: `managed_harness`, `managed_mcp`,
+`managed_converge_stream` and `portable_smoke`. Further managed suites per
+extension domain follow in separate changes; the existing in-process tests and
+pedant stay in place.
+
+The converge stream suite uses `Client::get_stream` and
+`Client::get_stream_with_headers` for a signed long-lived SSE `GET` and reads
+the response incrementally with `reqwest::Response::chunk`; the other client
+methods buffer the full response body.
 
 The runner does not provision PostgreSQL, OpenSearch or object stores. The
 config builder accepts arbitrary TOML overrides, so a test or a later runner

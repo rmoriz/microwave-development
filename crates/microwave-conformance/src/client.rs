@@ -122,6 +122,14 @@ impl std::fmt::Debug for Client {
     }
 }
 
+struct PreparedRequest {
+    method: reqwest::Method,
+    method_name: String,
+    path: String,
+    url: String,
+    headers: HeaderMap,
+}
+
 impl Client {
     pub(crate) fn new(
         base_url: &str,
@@ -158,6 +166,94 @@ impl Client {
         path: &str,
         body: Option<&[u8]>,
     ) -> Result<HttpResponse, HarnessError> {
+        let prepared = self.prepare(method, path, body)?;
+        let started = Instant::now();
+        let response = self.request_builder(&prepared, body).send().await?;
+        let status = response.status().as_u16();
+        let response_headers = response.headers().clone();
+        let response_body = response.bytes().await?.to_vec();
+        let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+
+        self.record_trace(
+            &prepared.method_name,
+            &prepared.path,
+            status,
+            duration_ms,
+            body,
+            &response_body,
+        );
+
+        Ok(HttpResponse {
+            status,
+            headers: response_headers,
+            body: response_body,
+        })
+    }
+
+    /// Opens a signed `GET` and returns the response before reading its body.
+    ///
+    /// The caller reads the body incrementally with
+    /// [`reqwest::Response::chunk`], for example for an SSE stream. The trace
+    /// records the response head with `"[streaming]"` as its body.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HarnessError::Config`] for an invalid path or [`HarnessError::Crypto`]
+    /// when signing fails, and [`HarnessError::Http`] when the request cannot be
+    /// sent.
+    pub async fn get_stream(&self, path: &str) -> Result<reqwest::Response, HarnessError> {
+        self.get_stream_with_headers(path, &[]).await
+    }
+
+    /// Opens a signed `GET` with extra unsigned request headers and returns the
+    /// response before reading its body.
+    ///
+    /// Extra headers are appended after the signed Chef headers, for example
+    /// `Last-Event-ID` for an SSE resume. The response body is not buffered;
+    /// read it incrementally with [`reqwest::Response::chunk`].
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HarnessError::Config`] for an invalid path or extra header
+    /// name/value, [`HarnessError::Crypto`] when signing fails, and
+    /// [`HarnessError::Http`] when the request cannot be sent.
+    pub async fn get_stream_with_headers(
+        &self,
+        path: &str,
+        headers: &[(&str, &str)],
+    ) -> Result<reqwest::Response, HarnessError> {
+        let prepared = self.prepare("GET", path, None)?;
+        let mut builder = self.request_builder(&prepared, None);
+        for (name, value) in headers {
+            let name = HeaderName::from_bytes(name.as_bytes())
+                .map_err(|error| HarnessError::Config(format!("invalid header name: {error}")))?;
+            let value = HeaderValue::from_str(value)
+                .map_err(|error| HarnessError::Config(format!("invalid header value: {error}")))?;
+            builder = builder.header(name, value);
+        }
+        let started = Instant::now();
+        let response = builder.send().await?;
+        let status = response.status().as_u16();
+        let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
+
+        self.record_trace(
+            &prepared.method_name,
+            &prepared.path,
+            status,
+            duration_ms,
+            None,
+            b"[streaming]",
+        );
+
+        Ok(response)
+    }
+
+    fn prepare(
+        &self,
+        method: &str,
+        path: &str,
+        body: Option<&[u8]>,
+    ) -> Result<PreparedRequest, HarnessError> {
         let method = reqwest::Method::from_bytes(method.trim().to_ascii_uppercase().as_bytes())
             .map_err(|error| HarnessError::Config(format!("invalid HTTP method: {error}")))?;
         let path = if path.starts_with('/') {
@@ -185,35 +281,28 @@ impl Client {
         let headers = self.build_headers(&auth, &timestamp)?;
         let url = format!("{}{}", self.base_url, path);
         let method_name = method.as_str().to_ascii_uppercase();
-        let started = Instant::now();
-        let mut builder = self.http.request(method, url);
-        for (name, value) in &headers {
+        Ok(PreparedRequest {
+            method,
+            method_name,
+            path,
+            url,
+            headers,
+        })
+    }
+
+    fn request_builder(
+        &self,
+        prepared: &PreparedRequest,
+        body: Option<&[u8]>,
+    ) -> reqwest::RequestBuilder {
+        let mut builder = self.http.request(prepared.method.clone(), &prepared.url);
+        for (name, value) in &prepared.headers {
             builder = builder.header(name, value);
         }
         if let Some(bytes) = body {
             builder = builder.body(bytes.to_vec());
         }
-
-        let response = builder.send().await?;
-        let status = response.status().as_u16();
-        let response_headers = response.headers().clone();
-        let response_body = response.bytes().await?.to_vec();
-        let duration_ms = u64::try_from(started.elapsed().as_millis()).unwrap_or(u64::MAX);
-
-        self.record_trace(
-            &method_name,
-            &path,
-            status,
-            duration_ms,
-            body,
-            &response_body,
-        );
-
-        Ok(HttpResponse {
-            status,
-            headers: response_headers,
-            body: response_body,
-        })
+        builder
     }
 
     /// Sends a signed `GET` request.

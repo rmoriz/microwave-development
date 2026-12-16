@@ -8,7 +8,7 @@
 #   scripts/run-conformance.sh [TAG ...]
 #
 # Tags:
-#   managed:  harness mcp
+#   managed:  harness mcp converge_stream
 #   portable: smoke
 #
 # With no arguments every tag valid for the selected mode runs. The script
@@ -34,7 +34,7 @@ ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 TESTS_DIR="$ROOT/crates/microwave-conformance/tests"
 
 PORTABLE_TAGS=(smoke)
-MANAGED_TAGS=(harness mcp)
+MANAGED_TAGS=(harness mcp converge_stream)
 
 tag_in_list() {
   local needle="$1"
