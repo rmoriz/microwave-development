@@ -19,6 +19,7 @@ const sidebars: SidebarsConfig = {
         {type: 'doc', id: 'opentelemetry', label: 'OpenTelemetry metrics'},
         {type: 'doc', id: 'debian-package', label: 'Debian packages'},
         {type: 'doc', id: 'http-parity', label: 'HTTP API parity'},
+        {type: 'doc', id: 'conformance', label: 'Conformance harness'},
         {type: 'doc', id: 'load-test', label: 'Load test'},
         {type: 'doc', id: 'docker-e2e', label: 'Docker e2e stack'},
       ],

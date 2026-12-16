@@ -29,6 +29,7 @@ Run the suite for the area you touched, not the whole workspace by default.
 | `website/**` and `docs/mcp.md` | the same; the content test asserts guide facts |
 | `docs/mcp.md` only | the same; it checks the guide file |
 | `crates/**`, `bin/**`, `Cargo.toml` | `cargo test --workspace` |
+| `crates/microwave-conformance/**` | `scripts/run-conformance.sh harness` (or the full tag list; see `docs/conformance.md`) |
 | a moved `crates/**` path, `docs/claims.toml`, or `TODO.md` provenance | `python3 scripts/check-claims.py` |
 | `packaging/**`, `scripts/*deb*` | `scripts/build-deb.sh && scripts/test-deb.sh` |
 | `cookbooks/**` | `cd cookbooks/microwave && bundle exec rspec`, then `bundle exec rake kitchen:all_in_one`, `kitchen:split` and `kitchen:disable` for resource, recipe or fixture changes |
@@ -61,6 +62,15 @@ it. A missing one fails the job at the setup step; the action prints the
 `pedant` runs in CI for every Rust change; locally run
 `scripts/run-pedant.sh <tag>` for the suites you touched instead of the whole
 `strict` set.
+
+The black-box conformance harness has its own runner:
+`scripts/run-conformance.sh [TAG ...]` builds the binaries, exports
+`MW_SERVER_BIN`/`MW_CTL_BIN` and the artifact root, and summarizes each tag
+(see `docs/conformance.md`). `cargo test --workspace` also runs its managed
+suites and expects `microwave-server` and `microwave-ctl` to be built; use the
+runner when you want explicit binary paths, artifacts or external-mode tag
+checks. Adding a `managed_*.rs` or `portable_*.rs` suite requires adding its
+tag to the lists in `scripts/run-conformance.sh`.
 
 Run `cargo fmt --all` and `cargo clippy --workspace --all-targets` before
 committing Rust. The homepage has no linter beyond `astro check`.

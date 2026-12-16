@@ -80,6 +80,7 @@ const config: Config = {
             'opentelemetry.md',
             'debian-package.md',
             'http-parity.md',
+            'conformance.md',
             'load-test.md',
             'docker-e2e.md',
             'remaining-work.md',
