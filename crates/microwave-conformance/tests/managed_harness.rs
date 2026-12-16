@@ -1,6 +1,9 @@
 //! Lifecycle tests for the managed conformance server harness.
 
-use microwave_conformance::{artifacts_root, HarnessError, ManagedServer, RunDir, ServerConfig};
+use microwave_conformance::{
+    artifacts_root, ExternalTarget, HarnessError, ManagedServer, RunDir, ServerConfig, SignVersion,
+    SigningOptions, World,
+};
 use std::collections::HashSet;
 use std::io::ErrorKind;
 use std::path::{Path, PathBuf};
@@ -28,6 +31,13 @@ async fn starts_server_and_restarts_on_the_same_data() {
         .status();
     assert_eq!(status.as_u16(), 200);
     assert!(server.data_dir().join("pivotal.pem").exists());
+    server
+        .world()
+        .superuser()
+        .get("/organizations")
+        .await
+        .unwrap()
+        .assert_status(200);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -82,6 +92,101 @@ async fn run_dir_keep_persists_and_default_drop_removes() {
     let dropped_path = dropped.path().to_path_buf();
     drop(dropped);
     assert!(!dropped_path.exists());
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn signed_superuser_request_and_redacted_trace() {
+    let server = ManagedServer::start(|_| {}).await.unwrap();
+    let resp = server
+        .world()
+        .superuser()
+        .get("/organizations")
+        .await
+        .unwrap();
+    assert_eq!(resp.status, 200);
+    // Chef's GET /organizations returns a map of organization name to URL.
+    assert!(resp.json().unwrap().is_object());
+
+    let trace_path = server.artifact_dir().join("http.jsonl");
+    let trace = std::fs::read_to_string(&trace_path).unwrap();
+    assert!(trace.contains("\"GET\""), "trace: {trace}");
+    assert!(trace.contains("\"/organizations\""), "trace: {trace}");
+    assert!(trace.contains("\"status\":200"), "trace: {trace}");
+
+    let key = std::fs::read_to_string(server.data_dir().join("pivotal.pem")).unwrap();
+    assert!(!trace.contains(key.trim()), "trace leaked private key");
+    for line in key.lines() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with("-----") {
+            continue;
+        }
+        assert!(!trace.contains(line), "trace leaked private key line");
+    }
+    assert!(
+        !trace.contains("BEGIN PRIVATE KEY"),
+        "trace leaked key header"
+    );
+    assert!(
+        !trace.contains("X-Ops-Authorization"),
+        "trace leaked signing header"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn external_target_defaults_and_missing_url() {
+    let target = ExternalTarget::from_lookup(|key| match key {
+        "MW_CONFORMANCE_URL" => Some("http://127.0.0.1:9/".to_string()),
+        "MW_CONFORMANCE_SUPERUSER_KEY" => Some("dummy-key".to_string()),
+        _ => None,
+    })
+    .unwrap();
+    assert_eq!(target.base_url, "http://127.0.0.1:9");
+    assert_eq!(target.superuser_name, "pivotal");
+    assert_eq!(target.signing.version, SignVersion::V1_3);
+    assert_eq!(target.signing.chef_version, "18.10.17");
+    assert_eq!(target.signing.api_version, "0");
+
+    let missing_url = ExternalTarget::from_lookup(|key| {
+        (key == "MW_CONFORMANCE_SUPERUSER_KEY").then(|| "dummy-key".to_string())
+    });
+    let Err(HarnessError::Config(message)) = missing_url else {
+        panic!("expected HarnessError::Config for missing URL");
+    };
+    assert!(message.contains("MW_CONFORMANCE_URL"), "message: {message}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn external_connect_uses_standard_signed_api() {
+    let server = ManagedServer::start(|_| {}).await.unwrap();
+    let key = std::fs::read_to_string(server.data_dir().join("pivotal.pem")).unwrap();
+
+    let target = ExternalTarget {
+        base_url: server.base_url().to_string(),
+        superuser_name: "pivotal".to_string(),
+        superuser_key: key.clone(),
+        signing: SigningOptions::default(),
+    };
+    let world = World::connect(target).await.unwrap();
+    world
+        .superuser()
+        .get("/organizations")
+        .await
+        .unwrap()
+        .assert_status(200);
+
+    let unsupported_user = ExternalTarget {
+        base_url: server.base_url().to_string(),
+        superuser_name: "nobody".to_string(),
+        superuser_key: key,
+        signing: SigningOptions::default(),
+    };
+    let world = World::connect(unsupported_user).await.unwrap();
+    world
+        .superuser()
+        .get("/organizations")
+        .await
+        .unwrap()
+        .assert_status(401);
 }
 
 fn artifact_entries(root: &Path) -> HashSet<PathBuf> {

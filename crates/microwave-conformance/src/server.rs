@@ -2,6 +2,7 @@
 
 use crate::artifacts::{keep_artifacts_on_failure, workspace_root, RunDir};
 use crate::config::ServerConfig;
+use crate::world::{ExternalTarget, World};
 use crate::HarnessError;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -25,6 +26,7 @@ pub struct ManagedServer {
     config_path: PathBuf,
     data_dir: PathBuf,
     run_dir: RunDir,
+    world: World,
 }
 
 impl ManagedServer {
@@ -55,13 +57,33 @@ impl ManagedServer {
         let base_url = format!("http://127.0.0.1:{port}");
         let child = launch_ready(&binary, &config_path, &log_path, &base_url, &mut run_dir).await?;
 
+        let world = match build_world(&base_url, &data_dir, run_dir.path()) {
+            Ok(world) => world,
+            Err(error) => {
+                let mut child = Some(child);
+                stop_child(&mut child);
+                return Err(error);
+            }
+        };
+
         Ok(Self {
             child: Some(child),
             base_url,
             config_path,
             data_dir,
             run_dir,
+            world,
         })
+    }
+
+    /// Target-neutral world handle connected to this server with the generated
+    /// superuser key.
+    ///
+    /// The world stays valid across [`Self::restart`] because the base URL,
+    /// key and signing options do not change.
+    #[must_use]
+    pub fn world(&self) -> &World {
+        &self.world
     }
 
     /// Base HTTP URL of the managed server, for example `http://127.0.0.1:<port>`.
@@ -119,6 +141,21 @@ impl ManagedServer {
     }
 }
 
+fn build_world(
+    base_url: &str,
+    data_dir: &Path,
+    artifact_dir: &Path,
+) -> Result<World, HarnessError> {
+    let superuser_key = std::fs::read_to_string(data_dir.join("pivotal.pem"))?;
+    let target = ExternalTarget {
+        base_url: base_url.to_string(),
+        superuser_name: String::from("pivotal"),
+        superuser_key,
+        signing: crate::SigningOptions::default(),
+    };
+    World::in_dir(target, artifact_dir.to_path_buf())
+}
+
 impl Drop for ManagedServer {
     fn drop(&mut self) {
         stop_child(&mut self.child);
@@ -174,6 +211,7 @@ async fn launch_ready(
     base_url: &str,
     run_dir: &mut RunDir,
 ) -> Result<Child, HarnessError> {
+    let client = reqwest::Client::builder().no_proxy().build()?;
     let mut child = match spawn_server(binary, config_path, log_path) {
         Ok(child) => child,
         Err(error) => {
@@ -188,7 +226,6 @@ async fn launch_ready(
         }
     };
 
-    let client = reqwest::Client::new();
     let status_url = format!("{base_url}/_status");
     let deadline = tokio::time::Instant::now() + STARTUP_TIMEOUT;
 

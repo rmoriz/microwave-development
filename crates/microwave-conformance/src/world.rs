@@ -1,0 +1,189 @@
+//! Target-neutral world handle and external target configuration.
+
+use crate::artifacts::RunDir;
+use crate::client::{Client, SigningOptions};
+use crate::HarnessError;
+use microwave_crypto::SignVersion;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex};
+
+/// An already running Chef-compatible server addressed with standard signed
+/// API credentials.
+#[derive(Debug, Clone)]
+pub struct ExternalTarget {
+    /// Base HTTP(S) URL without a trailing slash.
+    pub base_url: String,
+    /// Superuser name used for signing, defaulting to `pivotal`.
+    pub superuser_name: String,
+    /// PEM-encoded private key of the superuser.
+    pub superuser_key: String,
+    /// Protocol settings for signed requests.
+    pub signing: SigningOptions,
+}
+
+impl ExternalTarget {
+    /// Builds a target from the `MW_CONFORMANCE_*` environment variables.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same configuration and I/O errors as [`Self::from_lookup`].
+    pub fn from_env() -> Result<Self, HarnessError> {
+        Self::from_lookup(|key| std::env::var(key).ok())
+    }
+
+    /// Builds a target from a variable lookup function.
+    ///
+    /// `MW_CONFORMANCE_URL` is required. The key comes from
+    /// `MW_CONFORMANCE_SUPERUSER_KEY` or is read from the file named by
+    /// `MW_CONFORMANCE_SUPERUSER_KEY_PATH`. Superuser name, Chef version, sign
+    /// version (`1.0`, `1.1`, `1.3`) and API version default to `pivotal`,
+    /// `18.10.17`, `1.3` and `0`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HarnessError::Config`] when a required variable is missing,
+    /// the URL is empty, the sign version is unsupported, or the key file
+    /// cannot be read.
+    pub fn from_lookup(lookup: impl Fn(&str) -> Option<String>) -> Result<Self, HarnessError> {
+        let get = |name: &str| lookup(name).filter(|value| !value.is_empty());
+
+        let base_url = get("MW_CONFORMANCE_URL")
+            .ok_or_else(|| HarnessError::Config(String::from("MW_CONFORMANCE_URL is required")))?;
+        let base_url = base_url.trim_end_matches('/').to_string();
+        if base_url.is_empty() {
+            return Err(HarnessError::Config(String::from(
+                "MW_CONFORMANCE_URL must not be empty",
+            )));
+        }
+
+        let superuser_name =
+            get("MW_CONFORMANCE_SUPERUSER_NAME").unwrap_or_else(|| String::from("pivotal"));
+
+        let superuser_key = if let Some(key) = get("MW_CONFORMANCE_SUPERUSER_KEY") {
+            key
+        } else if let Some(path) = get("MW_CONFORMANCE_SUPERUSER_KEY_PATH") {
+            std::fs::read_to_string(&path).map_err(|error| {
+                HarnessError::Config(format!(
+                    "failed to read MW_CONFORMANCE_SUPERUSER_KEY_PATH {path}: {error}"
+                ))
+            })?
+        } else {
+            return Err(HarnessError::Config(String::from(
+                "MW_CONFORMANCE_SUPERUSER_KEY or MW_CONFORMANCE_SUPERUSER_KEY_PATH is required",
+            )));
+        };
+
+        let version = match get("MW_CONFORMANCE_SIGN_VERSION").as_deref() {
+            None | Some("1.3") => SignVersion::V1_3,
+            Some("1.0") => SignVersion::V1_0,
+            Some("1.1") => SignVersion::V1_1,
+            Some(other) => {
+                return Err(HarnessError::Config(format!(
+                    "unsupported MW_CONFORMANCE_SIGN_VERSION {other:?}; expected 1.0, 1.1 or 1.3"
+                )));
+            }
+        };
+        let chef_version =
+            get("MW_CONFORMANCE_CHEF_VERSION").unwrap_or_else(|| String::from("18.10.17"));
+        let api_version = get("MW_CONFORMANCE_API_VERSION").unwrap_or_else(|| String::from("0"));
+
+        Ok(Self {
+            base_url,
+            superuser_name,
+            superuser_key,
+            signing: SigningOptions {
+                version,
+                chef_version,
+                api_version,
+            },
+        })
+    }
+}
+
+/// Target-neutral access point to a Chef-compatible server.
+///
+/// A world owns the base URL, superuser credentials, signing options and the
+/// shared redacted HTTP trace at `<artifacts_dir>/http.jsonl`.
+#[derive(Debug)]
+pub struct World {
+    base_url: String,
+    superuser_name: String,
+    superuser_key: String,
+    signing: SigningOptions,
+    artifacts_dir: PathBuf,
+    trace: Arc<Mutex<std::fs::File>>,
+    run_dir: Option<RunDir>,
+}
+
+impl World {
+    /// Connects to an external target, creating a fresh run directory for its
+    /// trace and keys.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HarnessError::Config`] when the target URL is empty,
+    /// [`HarnessError::Io`] when the run directory or trace file cannot be
+    /// created.
+    #[expect(
+        clippy::unused_async,
+        clippy::unused_async_trait_impl,
+        reason = "connect is async to match the target-neutral API and future network-backed world setup"
+    )]
+    pub async fn connect(target: ExternalTarget) -> Result<Self, HarnessError> {
+        let run_dir = RunDir::create("world")?;
+        let artifacts_dir = run_dir.path().to_path_buf();
+        let mut world = Self::in_dir(target, artifacts_dir)?;
+        world.run_dir = Some(run_dir);
+        Ok(world)
+    }
+
+    pub(crate) fn in_dir(
+        target: ExternalTarget,
+        artifacts_dir: PathBuf,
+    ) -> Result<Self, HarnessError> {
+        let base_url = target.base_url.trim_end_matches('/').to_string();
+        if base_url.is_empty() {
+            return Err(HarnessError::Config(String::from(
+                "target base URL must not be empty",
+            )));
+        }
+        std::fs::create_dir_all(&artifacts_dir)?;
+        let trace = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(artifacts_dir.join("http.jsonl"))?;
+        Ok(Self {
+            base_url,
+            superuser_name: target.superuser_name,
+            superuser_key: target.superuser_key,
+            signing: target.signing,
+            artifacts_dir,
+            trace: Arc::new(Mutex::new(trace)),
+            run_dir: None,
+        })
+    }
+
+    /// Base HTTP(S) URL of the target without a trailing slash.
+    #[must_use]
+    pub fn base_url(&self) -> &str {
+        &self.base_url
+    }
+
+    /// A signed client authenticated as the superuser.
+    #[must_use]
+    pub fn superuser(&self) -> Client {
+        Client::new(
+            &self.base_url,
+            self.superuser_name.clone(),
+            self.superuser_key.clone(),
+            self.signing.clone(),
+            Arc::clone(&self.trace),
+        )
+    }
+
+    /// Directory holding this world's `http.jsonl` trace and key artifacts.
+    #[must_use]
+    pub fn artifacts_dir(&self) -> &Path {
+        &self.artifacts_dir
+    }
+}
