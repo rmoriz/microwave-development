@@ -75,6 +75,7 @@ const config: Config = {
             'multi-tenant-mode.md',
             'cookbook.md',
             'mcp.md',
+            'converge-streaming.md',
             'request-limits.md',
             'quotas.md',
             'opentelemetry.md',

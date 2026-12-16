@@ -504,6 +504,10 @@ retention, and the action messages are described under
 | `data_collector.timeout`<br/>`MW_DATA_COLLECTOR__TIMEOUT`<br/>(alias `MW_DATA_COLLECTOR__TIMEOUT_MS`) | Default `30000`. Upstream forwarding and response-read timeout in milliseconds (TOML alias `timeout_ms`). Must be greater than zero; `check-config` rejects `0`. |
 | `data_collector.actions_enabled`<br/>`MW_DATA_COLLECTOR__ACTIONS_ENABLED` | Default `false`. Opt in to `oc_chef_action` mutation notifications while `root_url` is configured. `root_url` alone only enables client payload forwarding. Actions are only sent when `store` allows forwarding (`forward`/`both`), and are disabled automatically when `root_url` is unset. |
 | `data_collector.service_hostname`<br/>`MW_DATA_COLLECTOR__SERVICE_HOSTNAME` | Unset by default. `service_hostname` reported in action messages. Falls back to the request `X-Forwarded-Host` (or `Host`), then `localhost`. |
+| `converge_stream.enabled`<br/>`MW_CONVERGE_STREAM__ENABLED` | Default `false`. Mounts the live converge stream endpoints `POST` and `GET /organizations/:org/converge-stream`. Disabled returns `404`. See [Live converge log streaming](converge-streaming.md). |
+| `converge_stream.max_subscribers_per_org`<br/>`MW_CONVERGE_STREAM__MAX_SUBSCRIBERS_PER_ORG` | Default `32`. Concurrent SSE subscribers per organization per process; excess connections get `503` with `Retry-After`. Must be greater than zero. |
+| `converge_stream.buffered_events_per_org`<br/>`MW_CONVERGE_STREAM__BUFFERED_EVENTS_PER_ORG` | Default `1024`. Per-organization broadcast capacity and `Last-Event-ID` replay ring size. Must be greater than zero. |
+| `converge_stream.heartbeat_seconds`<br/>`MW_CONVERGE_STREAM__HEARTBEAT_SECONDS` | Default `15`. SSE keepalive comment interval in seconds. Must be greater than zero. |
 | `compliance_proxy.url`<br/>`MW_COMPLIANCE_PROXY__URL` | Unset by default. Enables the Automate compliance profile proxy routes. Non-empty value only; unset means every method returns `404`. |
 | `compliance_proxy.token`<br/>`MW_COMPLIANCE_PROXY__TOKEN` | Unset by default. Service token sent upstream. Falls back to `data_collector.token` or the `data_collector.token` secret. |
 | `compliance_proxy.token_header`<br/>`MW_COMPLIANCE_PROXY__TOKEN_HEADER` | Default `x-data-collector-token`. Header that carries the service token. Invalid, framing, routing, and hop-by-hop header names are rejected by config validation. |
@@ -2506,6 +2510,8 @@ Metric export to an OpenTelemetry collector, and the `otel` object of
 | `GET /server_api_version` | none | `min_api_version` / `max_api_version` (`0`/`2`). |
 | `GET /license` | `signed` | Node license counters: configured limit, current node count, `limit_exceeded`, and the upgrade URL. Telemetry is disabled by default. |
 | `POST /organizations/:org/data-collector` | `signed` or `x-data-collector-token` | Present when `data_collector.root_url` is configured or `data_collector.store` is `local`/`both`. When `store` is `forward`/`both` and `root_url` is configured, forwards the JSON body and preserves the collector's status and body. `local` returns `200 {}` without forwarding while still storing `run_converge` reports; `both` also stores them. Timeouts map to `504`, other upstream failures to `502`; a disabled endpoint returns `404`. |
+| `POST /organizations/:org/converge-stream` | `signed` (client only) | Present only when `converge_stream.enabled` is true. Live converge log ingest: one JSON batch per request, with `node_name` matching the signed client. Body limit 1 MiB, at most 500 events per batch. A disabled endpoint returns `404`. See [Live converge log streaming](converge-streaming.md). |
+| `GET /organizations/:org/converge-stream` | `signed` | Present only when `converge_stream.enabled` is true. Server-Sent Events stream of `log`, `resource`, and `run` records, filtered by the principal's node Read ACLs; optional `?node=<name>`. `503` with `Retry-After` when the per-org subscriber cap is reached. A disabled endpoint returns `404`. |
 | `GET /organizations/:org/owners/:owner/compliance[/profile]` | `signed` | Present only when `compliance_proxy.url` is configured. Rewrites to `/compliance/profiles/:owner[/profile]` and preserves the upstream status and body. Timeouts map to `504`, other upstream failures to `502`. |
 | `GET /compliance/organizations/:org/owners/:owner/compliance[/profile]` | `signed` | Legacy chef-gate spelling of the same compliance proxy route. |
 | `GET /organizations/:org/required_recipe` | `signed` | Present only when `required_recipe.enabled` is true. Returns the configured recipe file as `text/plain`; `POST` returns `405`, and the disabled endpoint returns `404` for every method. |
@@ -2676,6 +2682,17 @@ curl -fsS http://127.0.0.1:8000/_stats
 curl -fsS -H 'Accept: text/plain' http://127.0.0.1:8000/_stats
 curl -fsS 'http://127.0.0.1:8000/_stats?format=prometheus'
 ```
+
+### Live converge log streaming
+
+Live converge log streaming is off by default and documented in
+[Live converge log streaming](converge-streaming.md). Enable `[converge_stream]`
+on the server, then add the opt-in `microwave::converge_logs` recipe to the run
+list of nodes whose converge output should be streamed. The hub is in-process
+only: on a multi-replica deployment a subscriber sees only records ingested by
+its own replica, and stream records are never persisted. Use the data collector
+with `data_collector.store = "local"` or `"both"` and the MCP run tools for
+finished runs.
 
 ### CLI
 

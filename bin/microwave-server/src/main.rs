@@ -438,12 +438,18 @@ async fn serve(
     tls_config: Option<axum_server::tls_rustls::RustlsConfig>,
     shutdown: Arc<tokio::sync::Notify>,
 ) -> Result<(), Box<dyn std::error::Error>> {
+    // End every open converge log stream before draining requests, so SSE
+    // handlers return promptly instead of holding shutdown until the grace
+    // timer expires.
+    let hub = Arc::clone(&state.converge_stream);
     if let Some(rustls_config) = tls_config {
+        let hub = Arc::clone(&hub);
         let listener = listener.into_std()?;
         let handle = axum_server::Handle::new();
         let shutdown_handle = handle.clone();
         tokio::spawn(async move {
             shutdown.notified().await;
+            hub.shutdown();
             shutdown_handle.graceful_shutdown(Some(SHUTDOWN_GRACE));
         });
         axum_server::from_tcp_rustls(listener, rustls_config)?
@@ -451,6 +457,7 @@ async fn serve(
             .serve(router(state).into_make_service_with_connect_info::<std::net::SocketAddr>())
             .await?;
     } else {
+        let hub = Arc::clone(&hub);
         let shutdown = Arc::clone(&shutdown);
         axum::serve(
             listener,
@@ -458,6 +465,7 @@ async fn serve(
         )
         .with_graceful_shutdown(async move {
             shutdown.notified().await;
+            hub.shutdown();
         })
         .await?;
     }

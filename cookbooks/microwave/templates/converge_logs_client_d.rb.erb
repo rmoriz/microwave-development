@@ -1,0 +1,13 @@
+# Managed by Chef; changes are overwritten on the next converge.
+require '/usr/local/lib/microwave/converge_logs'
+
+Microwave::ConvergeLogs.install!(
+  server_url: <%= @server_url.inspect %>,
+  node_name: <%= @node_name.inspect %>,
+  batch_interval_ms: <%= @batch_interval_ms.to_i %>,
+  max_batch_events: <%= @max_batch_events.to_i %>,
+  max_batch_bytes: <%= @max_batch_bytes.to_i %>,
+  max_queue_events: <%= @max_queue_events.to_i %>,
+  max_line_bytes: <%= @max_line_bytes.to_i %>,
+  http_timeout_ms: <%= @http_timeout_ms.to_i %>
+)

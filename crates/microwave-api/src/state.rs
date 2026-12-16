@@ -69,6 +69,8 @@ pub struct AppState {
     pub mailer: Arc<dyn microwave_mail::Mailer>,
     /// Public PEM of the dedicated `WebUI` key when `auth.webui_key` is enabled.
     pub webui_key: Option<String>,
+    /// In-process hub behind the converge log stream endpoints.
+    pub converge_stream: Arc<crate::converge_stream::ConvergeStreamHub>,
 }
 
 impl std::fmt::Debug for AppState {
@@ -143,6 +145,9 @@ impl AppState {
             }
         }
         let quotas = Arc::new(arc_swap::ArcSwap::from_pointee(config.quotas.clone()));
+        let converge_stream = Arc::new(crate::converge_stream::ConvergeStreamHub::from_config(
+            &config.converge_stream,
+        ));
         Ok(Self {
             store,
             sqlite: None,
@@ -161,6 +166,7 @@ impl AppState {
             limits,
             mailer,
             webui_key: None,
+            converge_stream,
         })
     }
 

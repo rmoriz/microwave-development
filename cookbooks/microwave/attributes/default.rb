@@ -47,3 +47,15 @@ default['microwave']['object_store_access_key_file'] = '/etc/microwave/garage.ac
 default['microwave']['object_store_secret_key_file'] = '/etc/microwave/garage.secret_key'
 default['microwave']['client_network'] = nil
 default['microwave']['create_organization'] = false
+# Live converge log streaming (`microwave::converge_logs`). `server_url` and
+# `node_name` stay nil so the installed library resolves the client config
+# defaults; `client_d_dir` nil falls back to `Chef::Config[:client_d_dir]`.
+default['microwave']['converge_logs']['server_url'] = nil
+default['microwave']['converge_logs']['node_name'] = nil
+default['microwave']['converge_logs']['client_d_dir'] = nil
+default['microwave']['converge_logs']['batch_interval_ms'] = 1000
+default['microwave']['converge_logs']['max_batch_events'] = 200
+default['microwave']['converge_logs']['max_batch_bytes'] = 65_536
+default['microwave']['converge_logs']['max_queue_events'] = 5000
+default['microwave']['converge_logs']['max_line_bytes'] = 8192
+default['microwave']['converge_logs']['http_timeout_ms'] = 2000

@@ -26,6 +26,9 @@ Progress.
 - **[Point MCP clients at it](./mcp.md)** — the per-organization MCP endpoint
   over the Streamable HTTP transport. MCP is `experimental`: off by default, and
   writes are on by default but switched off with `writes = false`.
+- **[Watch a converge live](./converge-streaming.md)** — opt-in live converge
+  log streaming: the `microwave::converge_logs` recipe, the server config,
+  signed ingest and SSE wire format, ACLs, and the single-replica limitation.
 - **[Bound request pressure](./request-limits.md)** — the process-local
   admission, source, organization, and principal limits: what they protect,
   their defaults, how tokens and in-flight slots are counted, and how to tune
