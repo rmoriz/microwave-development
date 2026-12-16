@@ -1723,6 +1723,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "microwave-conformance"
+version = "0.10.0"
+dependencies = [
+ "base64 0.23.1",
+ "chrono",
+ "microwave-crypto",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror",
+ "tokio",
+ "toml",
+ "uuid",
+]
+
+[[package]]
 name = "microwave-crypto"
 version = "0.10.0"
 dependencies = [

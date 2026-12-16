@@ -1,6 +1,7 @@
 [workspace]
 resolver = "2"
 members = [
+    "crates/microwave-conformance",
     "crates/microwave-config",
     "crates/microwave-crypto",
     "crates/microwave-depsolver",
