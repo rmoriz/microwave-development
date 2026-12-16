@@ -7,6 +7,7 @@ pub mod chef_json;
 pub mod clients;
 pub mod compliance_proxy;
 pub mod containers;
+pub mod converge_stream;
 pub mod cookbook_artifacts;
 pub mod cookbooks;
 pub mod data_bags;
