@@ -186,6 +186,7 @@ them into `node['microwave']['garage_digests']`.
 | `microwave::garage` | Garage only, for a node a wrapper points the server at. |
 | `microwave::disable` | Stops and disables every unit, the server first and nginx last. |
 | `microwave::enable` | The inverse: nginx first, the server last. |
+| `microwave::converge_logs` | Opt-in live converge log streaming on any node with a supported client, independent of distro. |
 
 ## Attributes
 
@@ -235,6 +236,42 @@ start to `<data_dir>/pivotal.pem`, mode `0600` and owned by the service user;
 that is missing, and its guard skips that while the user exists. A `data_dir`
 swap therefore loses the key: move the file along with the database, and back it
 up like the backend keys the TLS section describes.
+
+## Converge log streaming
+
+`microwave::converge_logs` is opt-in and not included by any other recipe. It
+installs `/usr/local/lib/microwave/converge_logs.rb` and renders
+`<client_d_dir>/90-microwave-converge-logs.rb` (both `root`, mode `0644`), a
+`client.d` drop-in that registers the streamer's event handler and log tee
+before the run starts. The node's existing client key, API version headers and
+TLS settings reach the server through `Chef::ServerAPI`; streaming is
+best-effort and never fails a converge. The recipe is platform-neutral: it
+works on any node with a supported `cinc-client`, not only Debian 13.
+
+Enable it by adding the recipe to a node's run list, with the server URL only
+when it differs from the client configuration:
+
+```ruby
+node.default['microwave']['converge_logs']['server_url'] = 'https://microwave.example.com'
+include_recipe 'microwave::converge_logs'
+```
+
+| Attribute | Default | Purpose |
+|---|---|---|
+| `node['microwave']['converge_logs']['server_url']` | `nil` | Server base URL for `POST <server_url>/converge-stream`; `nil` uses `Chef::Config[:chef_server_url]`. |
+| `node['microwave']['converge_logs']['node_name']` | `nil` | Node name sent with each batch; `nil` uses `Chef::Config[:node_name]`. |
+| `node['microwave']['converge_logs']['client_d_dir']` | `nil` | Directory for the `90-microwave-converge-logs.rb` drop-in; `nil` uses `Chef::Config[:client_d_dir]`, and the run raises when both are empty. |
+| `node['microwave']['converge_logs']['batch_interval_ms']` | `1000` | Flush an incomplete batch after this many milliseconds. |
+| `node['microwave']['converge_logs']['max_batch_events']` | `200` | Flush a batch once it holds this many events. |
+| `node['microwave']['converge_logs']['max_batch_bytes']` | `65_536` | Flush a batch once it reaches this many JSON bytes. |
+| `node['microwave']['converge_logs']['max_queue_events']` | `5000` | Bounded queue size; events beyond it are dropped. |
+| `node['microwave']['converge_logs']['max_line_bytes']` | `8192` | Longest log line captured, in bytes; longer lines are truncated. |
+| `node['microwave']['converge_logs']['http_timeout_ms']` | `2000` | HTTP timeout for posting a batch. |
+
+The drop-in appends the log tee to `Chef::Config[:log_location]` and the event
+handler to `Chef::Config[:event_handlers]`; the streamer starts no thread until
+`run_start` and waits at most one second for the final batch at the end of a
+run. Posting stops for the rest of the run after three consecutive failures.
 
 ## Topologies
 
