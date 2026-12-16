@@ -40,6 +40,9 @@ Progress.
   packaging layer, what it installs, and what it deliberately leaves out.
 - **[HTTP API parity and tests](./http-parity.md)** — the signed API surface,
   the authorization model, and the dual-backend suites that pin them down.
+- **[Run the black-box conformance harness](./conformance.md)** — managed and
+  external target modes, the runner quickstart, how to add portable or managed
+  suites, and where failure artifacts live.
 - **[Run the load test](./load-test.md)** — the converge harness, how to read
   its report and fingerprint, and how to compare two runs.
 - **[Try the whole stack with Docker](./docker-e2e.md)** — a Compose stack with

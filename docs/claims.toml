@@ -2578,3 +2578,14 @@ surfaces = [
   { path = "docs/crates.md", needle = "# Crate map" },
 ]
 verify = { kind = "file", path = "docs/crates.md" }
+
+[[claim]]
+id = "docs-conformance-harness"
+summary = "docs/conformance.md documents the black-box conformance runner, its managed and external modes, suite rules and artifacts."
+area = "docs"
+status = "verified"
+surfaces = [
+  { path = "docs/conformance.md", needle = "# Conformance harness" },
+  { path = "docs/index.md", needle = "./conformance.md" },
+]
+verify = { kind = "grep", path = "scripts/run-conformance.sh", pattern = "MW_CONFORMANCE_TARGET=external" }
