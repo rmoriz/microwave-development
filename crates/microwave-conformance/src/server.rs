@@ -13,118 +13,21 @@ const STARTUP_TIMEOUT: Duration = Duration::from_secs(60);
 const POLL_INTERVAL: Duration = Duration::from_millis(50);
 const LOG_TAIL_LINES: usize = 40;
 
-/// A running `microwave-server` process with its own fresh data directory.
+/// Hidden process, config and artifact ownership for a managed server.
 ///
-/// Each server binds an unused loopback port, keeps its generated config,
-/// data, logs and future artifacts in a per-run directory, and is killed and
-/// reaped when dropped. On panic or `MW_CONFORMANCE_KEEP=1` the artifact
-/// directory is retained and its path printed.
+/// Dropping this kills and reaps the child before retaining or removing the
+/// run directory, matching the public [`ManagedServer`] lifecycle.
 #[derive(Debug)]
-pub struct ManagedServer {
+pub(crate) struct ManagedOwned {
     child: Option<Child>,
     base_url: String,
     config_path: PathBuf,
     data_dir: PathBuf,
     run_dir: RunDir,
-    world: World,
 }
 
-impl ManagedServer {
-    /// Creates a fresh run directory, applies `edit` to the base config, writes
-    /// the config and starts `microwave-server`, waiting up to 60 seconds for
-    /// `GET /_status` to succeed.
-    ///
-    /// # Errors
-    ///
-    /// Returns [`HarnessError::Unavailable`] when the server binary cannot be
-    /// found, [`HarnessError::Io`] for local setup failures, and
-    /// [`HarnessError::Server`] containing the retained artifact path and the
-    /// tail of `server.log` when the process exits early or never becomes
-    /// ready.
-    pub async fn start(edit: impl FnOnce(&mut ServerConfig)) -> Result<Self, HarnessError> {
-        let binary = server_binary()?;
-        let port = pick_unused_port().await?;
-        let mut run_dir = RunDir::create("server")?;
-        let data_dir = run_dir.path().join("data");
-        std::fs::create_dir_all(&data_dir)?;
-        let config_path = run_dir.path().join("microwave.toml");
-        let log_path = run_dir.path().join("server.log");
-
-        let mut config = ServerConfig::new(port, &data_dir);
-        edit(&mut config);
-        config.write_to(&config_path)?;
-
-        let base_url = format!("http://127.0.0.1:{port}");
-        let child = launch_ready(&binary, &config_path, &log_path, &base_url, &mut run_dir).await?;
-
-        let world = match build_world(&base_url, &data_dir, run_dir.path()) {
-            Ok(world) => world,
-            Err(error) => {
-                let mut child = Some(child);
-                stop_child(&mut child);
-                return Err(error);
-            }
-        };
-
-        Ok(Self {
-            child: Some(child),
-            base_url,
-            config_path,
-            data_dir,
-            run_dir,
-            world,
-        })
-    }
-
-    /// Target-neutral world handle connected to this server with the generated
-    /// superuser key.
-    ///
-    /// The world stays valid across [`Self::restart`] because the base URL,
-    /// key and signing options do not change.
-    #[must_use]
-    pub fn world(&self) -> &World {
-        &self.world
-    }
-
-    /// Base HTTP URL of the managed server, for example `http://127.0.0.1:<port>`.
-    #[must_use]
-    pub fn base_url(&self) -> &str {
-        &self.base_url
-    }
-
-    /// Path to the generated `microwave.toml`.
-    #[must_use]
-    pub fn config_path(&self) -> &Path {
-        &self.config_path
-    }
-
-    /// Path to the server's data directory containing `pivotal.pem` and SQLite files.
-    #[must_use]
-    pub fn data_dir(&self) -> &Path {
-        &self.data_dir
-    }
-
-    /// Path to the per-run artifact directory holding config, data and logs.
-    #[must_use]
-    pub fn artifact_dir(&self) -> &Path {
-        self.run_dir.path()
-    }
-
-    /// Process id of the current server child, or zero when no child is running.
-    #[must_use]
-    pub fn pid(&self) -> u32 {
-        self.child.as_ref().map_or(0, Child::id)
-    }
-
-    /// Terminates the current child, waits for it to exit and starts a new
-    /// child with the same config file, data directory and port. Log output is
-    /// appended to the existing `server.log`.
-    ///
-    /// # Errors
-    ///
-    /// Returns the same setup and startup errors as [`Self::start`]; on a
-    /// startup failure artifacts are kept and the log tail is included.
-    pub async fn restart(&mut self) -> Result<(), HarnessError> {
+impl ManagedOwned {
+    async fn restart(&mut self) -> Result<(), HarnessError> {
         let binary = server_binary()?;
         stop_child(&mut self.child);
         let log_path = self.run_dir.path().join("server.log");
@@ -141,6 +44,134 @@ impl ManagedServer {
     }
 }
 
+impl Drop for ManagedOwned {
+    fn drop(&mut self) {
+        stop_child(&mut self.child);
+        keep_artifacts_on_failure(&mut self.run_dir);
+    }
+}
+
+/// A running `microwave-server` process with its own fresh data directory.
+///
+/// Each server binds an unused loopback port, keeps its generated config,
+/// data, logs and future artifacts in a per-run directory, and is killed and
+/// reaped when dropped. On panic or `MW_CONFORMANCE_KEEP=1` the artifact
+/// directory is retained and its path printed.
+#[derive(Debug)]
+pub struct ManagedServer {
+    world: World,
+    owned: ManagedOwned,
+}
+
+impl ManagedServer {
+    /// Creates a fresh run directory, applies `edit` to the base config, writes
+    /// the config and starts `microwave-server`, waiting up to 60 seconds for
+    /// `GET /_status` to succeed.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HarnessError::Unavailable`] when the server binary cannot be
+    /// found, [`HarnessError::Io`] for local setup failures, and
+    /// [`HarnessError::Server`] containing the retained artifact path and the
+    /// tail of `server.log` when the process exits early or never becomes
+    /// ready.
+    pub async fn start(edit: impl FnOnce(&mut ServerConfig)) -> Result<Self, HarnessError> {
+        let (owned, world) = start_managed(edit).await?;
+        Ok(Self { world, owned })
+    }
+
+    /// Target-neutral world handle connected to this server with the generated
+    /// superuser key.
+    ///
+    /// The world stays valid across [`Self::restart`] because the base URL,
+    /// key and signing options do not change.
+    #[must_use]
+    pub fn world(&self) -> &World {
+        &self.world
+    }
+
+    /// Base HTTP URL of the managed server, for example `http://127.0.0.1:<port>`.
+    #[must_use]
+    pub fn base_url(&self) -> &str {
+        &self.owned.base_url
+    }
+
+    /// Path to the generated `microwave.toml`.
+    #[must_use]
+    pub fn config_path(&self) -> &Path {
+        &self.owned.config_path
+    }
+
+    /// Path to the server's data directory containing `pivotal.pem` and SQLite files.
+    #[must_use]
+    pub fn data_dir(&self) -> &Path {
+        &self.owned.data_dir
+    }
+
+    /// Path to the per-run artifact directory holding config, data and logs.
+    #[must_use]
+    pub fn artifact_dir(&self) -> &Path {
+        self.owned.run_dir.path()
+    }
+
+    /// Process id of the current server child, or zero when no child is running.
+    #[must_use]
+    pub fn pid(&self) -> u32 {
+        self.owned.child.as_ref().map_or(0, Child::id)
+    }
+
+    /// Terminates the current child, waits for it to exit and starts a new
+    /// child with the same config file, data directory and port. Log output is
+    /// appended to the existing `server.log`.
+    ///
+    /// # Errors
+    ///
+    /// Returns the same setup and startup errors as [`Self::start`]; on a
+    /// startup failure artifacts are kept and the log tail is included.
+    pub async fn restart(&mut self) -> Result<(), HarnessError> {
+        self.owned.restart().await
+    }
+}
+
+pub(crate) async fn start_managed(
+    edit: impl FnOnce(&mut ServerConfig),
+) -> Result<(ManagedOwned, World), HarnessError> {
+    let binary = server_binary()?;
+    let port = pick_unused_port().await?;
+    let mut run_dir = RunDir::create("server")?;
+    let data_dir = run_dir.path().join("data");
+    std::fs::create_dir_all(&data_dir)?;
+    let config_path = run_dir.path().join("microwave.toml");
+    let log_path = run_dir.path().join("server.log");
+
+    let mut config = ServerConfig::new(port, &data_dir);
+    edit(&mut config);
+    config.write_to(&config_path)?;
+
+    let base_url = format!("http://127.0.0.1:{port}");
+    let child = launch_ready(&binary, &config_path, &log_path, &base_url, &mut run_dir).await?;
+
+    let world = match build_world(&base_url, &data_dir, run_dir.path()) {
+        Ok(world) => world,
+        Err(error) => {
+            let mut child = Some(child);
+            stop_child(&mut child);
+            return Err(error);
+        }
+    };
+
+    Ok((
+        ManagedOwned {
+            child: Some(child),
+            base_url,
+            config_path,
+            data_dir,
+            run_dir,
+        },
+        world,
+    ))
+}
+
 fn build_world(
     base_url: &str,
     data_dir: &Path,
@@ -154,13 +185,6 @@ fn build_world(
         signing: crate::SigningOptions::default(),
     };
     World::in_dir(target, artifact_dir.to_path_buf())
-}
-
-impl Drop for ManagedServer {
-    fn drop(&mut self) {
-        stop_child(&mut self.child);
-        keep_artifacts_on_failure(&mut self.run_dir);
-    }
 }
 
 fn server_binary() -> Result<PathBuf, HarnessError> {

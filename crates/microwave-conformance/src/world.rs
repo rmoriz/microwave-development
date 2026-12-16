@@ -2,6 +2,7 @@
 
 use crate::artifacts::RunDir;
 use crate::client::{Client, SigningOptions};
+use crate::server::ManagedOwned;
 use crate::HarnessError;
 use microwave_crypto::SignVersion;
 use std::path::{Path, PathBuf};
@@ -123,6 +124,7 @@ pub struct World {
     artifacts_dir: PathBuf,
     trace: Arc<Mutex<std::fs::File>>,
     run_dir: Option<RunDir>,
+    managed: Option<Box<ManagedOwned>>,
 }
 
 impl std::fmt::Debug for World {
@@ -135,11 +137,67 @@ impl std::fmt::Debug for World {
             .field("artifacts_dir", &self.artifacts_dir)
             .field("trace", &self.trace)
             .field("run_dir", &self.run_dir)
+            .field("managed", &self.managed.is_some())
             .finish()
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TargetMode {
+    Managed,
+    External,
+}
+
+fn target_mode(lookup: &impl Fn(&str) -> Option<String>) -> Result<TargetMode, HarnessError> {
+    match lookup("MW_CONFORMANCE_TARGET")
+        .filter(|value| !value.is_empty())
+        .as_deref()
+    {
+        None | Some("managed") => Ok(TargetMode::Managed),
+        Some("external") => Ok(TargetMode::External),
+        Some(other) => Err(HarnessError::Config(format!(
+            "unsupported MW_CONFORMANCE_TARGET {other:?}; expected \"managed\" or \"external\""
+        ))),
+    }
+}
+
 impl World {
+    /// Connects to the target selected by `MW_CONFORMANCE_TARGET`.
+    ///
+    /// When the variable is unset, empty or `managed`, starts a private
+    /// managed server with the default config and keeps ownership of its
+    /// process, config and artifacts hidden inside the returned world, which
+    /// kills the server when dropped. When the variable is `external`,
+    /// connects using [`ExternalTarget::from_env`] and the
+    /// `MW_CONFORMANCE_URL` and credential variables.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`HarnessError::Config`] when `MW_CONFORMANCE_TARGET` has an
+    /// unsupported value or external-target configuration is missing,
+    /// [`HarnessError::Unavailable`] when managed mode cannot find the server
+    /// binary, and [`HarnessError::Server`] when the hidden server fails to
+    /// start.
+    pub async fn from_env() -> Result<Self, HarnessError> {
+        Self::from_lookup(|key| std::env::var(key).ok()).await
+    }
+
+    pub(crate) async fn from_lookup(
+        lookup: impl Fn(&str) -> Option<String>,
+    ) -> Result<Self, HarnessError> {
+        match target_mode(&lookup)? {
+            TargetMode::Managed => {
+                let (owned, mut world) = crate::server::start_managed(|_| {}).await?;
+                world.managed = Some(Box::new(owned));
+                Ok(world)
+            }
+            TargetMode::External => {
+                let target = ExternalTarget::from_lookup(lookup)?;
+                Self::connect(target).await
+            }
+        }
+    }
+
     /// Connects to an external target, creating a fresh run directory for its
     /// trace and keys.
     ///
@@ -184,6 +242,7 @@ impl World {
             artifacts_dir,
             trace: Arc::new(Mutex::new(trace)),
             run_dir: None,
+            managed: None,
         })
     }
 
@@ -224,8 +283,9 @@ impl World {
 
 #[cfg(test)]
 mod tests {
-    use super::{ExternalTarget, World};
+    use super::{target_mode, ExternalTarget, TargetMode, World};
     use crate::client::SigningOptions;
+    use crate::HarnessError;
     use std::sync::{Arc, Mutex};
 
     const FAKE_KEY: &str = "fake-key-material-do-not-show";
@@ -257,9 +317,62 @@ mod tests {
             artifacts_dir: std::env::temp_dir(),
             trace: Arc::new(Mutex::new(trace)),
             run_dir: None,
+            managed: None,
         };
         let debug = format!("{world:?}");
         assert!(!debug.contains(FAKE_KEY), "debug: {debug}");
         assert!(debug.contains("[redacted]"), "debug: {debug}");
+    }
+
+    #[test]
+    fn target_mode_defaults_to_managed_and_rejects_unknown_values() {
+        assert_eq!(target_mode(&|_| None).unwrap(), TargetMode::Managed);
+        assert_eq!(
+            target_mode(&|key| (key == "MW_CONFORMANCE_TARGET").then(String::new)).unwrap(),
+            TargetMode::Managed
+        );
+        assert_eq!(
+            target_mode(&|key| {
+                (key == "MW_CONFORMANCE_TARGET").then(|| String::from("managed"))
+            })
+            .unwrap(),
+            TargetMode::Managed
+        );
+        assert_eq!(
+            target_mode(&|key| {
+                (key == "MW_CONFORMANCE_TARGET").then(|| String::from("external"))
+            })
+            .unwrap(),
+            TargetMode::External
+        );
+        let error =
+            target_mode(&|key| (key == "MW_CONFORMANCE_TARGET").then(|| String::from("remote")))
+                .expect_err("unknown target mode must fail");
+        let HarnessError::Config(message) = error else {
+            panic!("expected HarnessError::Config, got {error:?}");
+        };
+        assert!(
+            message.contains("MW_CONFORMANCE_TARGET"),
+            "message: {message}"
+        );
+        assert!(message.contains("managed"), "message: {message}");
+        assert!(message.contains("external"), "message: {message}");
+    }
+
+    #[tokio::test]
+    async fn from_lookup_external_uses_external_variables() {
+        let world = World::from_lookup(|key| match key {
+            "MW_CONFORMANCE_TARGET" => Some(String::from("external")),
+            "MW_CONFORMANCE_URL" => Some(String::from("http://127.0.0.1:9/")),
+            "MW_CONFORMANCE_SUPERUSER_KEY" => Some(String::from(FAKE_KEY)),
+            _ => None,
+        })
+        .await
+        .unwrap();
+        assert_eq!(world.base_url(), "http://127.0.0.1:9");
+        assert_eq!(world.superuser_name, "pivotal");
+        assert_eq!(world.superuser_key, FAKE_KEY);
+        assert!(world.managed.is_none());
+        assert!(world.artifacts_dir().join("http.jsonl").exists());
     }
 }

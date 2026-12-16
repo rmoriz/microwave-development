@@ -41,6 +41,33 @@ async fn starts_server_and_restarts_on_the_same_data() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn world_from_env_managed_starts_hidden_server() {
+    // With MW_CONFORMANCE_TARGET unset (the default) `World::from_env` starts a
+    // private managed server and owns its lifecycle internally.
+    let world = World::from_env().await.unwrap();
+    let base_url = world.base_url().to_string();
+    world
+        .superuser()
+        .get("/organizations")
+        .await
+        .unwrap()
+        .assert_status(200);
+    assert!(world.artifacts_dir().join("http.jsonl").exists());
+    drop(world);
+
+    let client = reqwest::Client::builder().no_proxy().build().unwrap();
+    let result = client
+        .get(format!("{base_url}/_status"))
+        .timeout(std::time::Duration::from_secs(2))
+        .send()
+        .await;
+    assert!(
+        result.is_err(),
+        "hidden managed server remained reachable after World drop"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn writes_config_overrides_and_reports_startup_failure() {
     let mut config = ServerConfig::new(43123, Path::new("/tmp/conformance-render"));
     config.set_bool("mcp.enabled", true);
