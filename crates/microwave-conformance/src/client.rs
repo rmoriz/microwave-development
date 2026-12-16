@@ -99,7 +99,7 @@ impl HttpResponse {
 ///
 /// Every request is signed with `microwave_crypto::sign_request` and appended
 /// to the shared `http.jsonl` trace without signing headers or secrets.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct Client {
     http: reqwest::Client,
     base_url: String,
@@ -107,6 +107,19 @@ pub struct Client {
     private_key_pem: String,
     signing: SigningOptions,
     trace: Arc<Mutex<std::fs::File>>,
+}
+
+impl std::fmt::Debug for Client {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Client")
+            .field("http", &self.http)
+            .field("base_url", &self.base_url)
+            .field("user_id", &self.user_id)
+            .field("private_key_pem", &"[redacted]")
+            .field("signing", &self.signing)
+            .field("trace", &self.trace)
+            .finish()
+    }
 }
 
 impl Client {
@@ -396,4 +409,77 @@ fn truncate_chars(text: &str, limit: usize) -> String {
         return text.to_string();
     }
     text.chars().take(limit).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{trace_body, Client, SigningOptions};
+    use serde_json::json;
+    use std::sync::{Arc, Mutex};
+
+    #[test]
+    fn trace_body_redacts_sensitive_keys_recursively() {
+        let input = json!({
+            "name": "acme",
+            "password": "v1",
+            "PassWord": "v2",
+            "nested": {
+                "private_key": "v3",
+                "private_key_pem": "v4",
+                "authorization": "Bearer v5",
+                "keep": 42,
+            },
+            "list": [
+                {"client_secret": "v6"},
+                {"secret": "v7"},
+                {"visible": true},
+                ["plain", {"api_password": "v8"}],
+            ],
+        });
+        let traced = trace_body(input.to_string().as_bytes());
+
+        assert_eq!(traced["name"], "acme");
+        assert_eq!(traced["password"], "[redacted]");
+        assert_eq!(traced["PassWord"], "[redacted]");
+        assert_eq!(traced["nested"]["private_key"], "[redacted]");
+        assert_eq!(traced["nested"]["private_key_pem"], "[redacted]");
+        assert_eq!(traced["nested"]["authorization"], "[redacted]");
+        assert_eq!(traced["nested"]["keep"], 42);
+        assert_eq!(traced["list"][0]["client_secret"], "[redacted]");
+        assert_eq!(traced["list"][1]["secret"], "[redacted]");
+        assert_eq!(traced["list"][2]["visible"], true);
+        assert_eq!(traced["list"][3][0], "plain");
+        assert_eq!(traced["list"][3][1]["api_password"], "[redacted]");
+    }
+
+    #[test]
+    fn trace_body_truncates_long_bodies_to_4096_chars() {
+        let raw = vec![b'a'; 5000];
+        let traced = trace_body(&raw);
+        let text = traced.as_str().expect("non-JSON body becomes a string");
+        assert_eq!(text.chars().count(), 4096);
+
+        let json_body = json!({"blob": "b".repeat(5000)});
+        let traced = trace_body(json_body.to_string().as_bytes());
+        let text = traced
+            .as_str()
+            .expect("oversized JSON is serialized as a truncated string");
+        assert_eq!(text.chars().count(), 4096);
+    }
+
+    #[test]
+    fn debug_redacts_private_key() {
+        let trace = Arc::new(Mutex::new(tempfile::tempfile().unwrap()));
+        let fake_key = "fake-key-material-do-not-show";
+        let client = Client::new(
+            "http://127.0.0.1:1",
+            "pivotal".to_string(),
+            fake_key.to_string(),
+            SigningOptions::default(),
+            trace,
+        );
+        let debug = format!("{client:?}");
+        assert!(!debug.contains(fake_key), "debug: {debug}");
+        assert!(debug.contains("[redacted]"), "debug: {debug}");
+    }
 }

@@ -9,7 +9,7 @@ use std::sync::{Arc, Mutex};
 
 /// An already running Chef-compatible server addressed with standard signed
 /// API credentials.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct ExternalTarget {
     /// Base HTTP(S) URL without a trailing slash.
     pub base_url: String,
@@ -19,6 +19,17 @@ pub struct ExternalTarget {
     pub superuser_key: String,
     /// Protocol settings for signed requests.
     pub signing: SigningOptions,
+}
+
+impl std::fmt::Debug for ExternalTarget {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("ExternalTarget")
+            .field("base_url", &self.base_url)
+            .field("superuser_name", &self.superuser_name)
+            .field("superuser_key", &"[redacted]")
+            .field("signing", &self.signing)
+            .finish()
+    }
 }
 
 impl ExternalTarget {
@@ -104,7 +115,6 @@ impl ExternalTarget {
 ///
 /// A world owns the base URL, superuser credentials, signing options and the
 /// shared redacted HTTP trace at `<artifacts_dir>/http.jsonl`.
-#[derive(Debug)]
 pub struct World {
     base_url: String,
     superuser_name: String,
@@ -113,6 +123,20 @@ pub struct World {
     artifacts_dir: PathBuf,
     trace: Arc<Mutex<std::fs::File>>,
     run_dir: Option<RunDir>,
+}
+
+impl std::fmt::Debug for World {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("World")
+            .field("base_url", &self.base_url)
+            .field("superuser_name", &self.superuser_name)
+            .field("superuser_key", &"[redacted]")
+            .field("signing", &self.signing)
+            .field("artifacts_dir", &self.artifacts_dir)
+            .field("trace", &self.trace)
+            .field("run_dir", &self.run_dir)
+            .finish()
+    }
 }
 
 impl World {
@@ -185,5 +209,47 @@ impl World {
     #[must_use]
     pub fn artifacts_dir(&self) -> &Path {
         &self.artifacts_dir
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ExternalTarget, World};
+    use crate::client::SigningOptions;
+    use std::sync::{Arc, Mutex};
+
+    const FAKE_KEY: &str = "fake-key-material-do-not-show";
+
+    fn target() -> ExternalTarget {
+        ExternalTarget {
+            base_url: "http://127.0.0.1:1".to_string(),
+            superuser_name: "pivotal".to_string(),
+            superuser_key: FAKE_KEY.to_string(),
+            signing: SigningOptions::default(),
+        }
+    }
+
+    #[test]
+    fn external_target_debug_redacts_key() {
+        let debug = format!("{:?}", target());
+        assert!(!debug.contains(FAKE_KEY), "debug: {debug}");
+        assert!(debug.contains("[redacted]"), "debug: {debug}");
+    }
+
+    #[test]
+    fn world_debug_redacts_key() {
+        let trace = tempfile::tempfile().unwrap();
+        let world = World {
+            base_url: "http://127.0.0.1:1".to_string(),
+            superuser_name: "pivotal".to_string(),
+            superuser_key: target().superuser_key,
+            signing: SigningOptions::default(),
+            artifacts_dir: std::env::temp_dir(),
+            trace: Arc::new(Mutex::new(trace)),
+            run_dir: None,
+        };
+        let debug = format!("{world:?}");
+        assert!(!debug.contains(FAKE_KEY), "debug: {debug}");
+        assert!(debug.contains("[redacted]"), "debug: {debug}");
     }
 }
