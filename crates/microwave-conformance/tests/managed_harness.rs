@@ -1,8 +1,8 @@
 //! Lifecycle tests for the managed conformance server harness.
 
 use microwave_conformance::{
-    artifacts_root, ExternalTarget, HarnessError, ManagedServer, RunDir, ServerConfig, SignVersion,
-    SigningOptions, World,
+    artifacts_root, unique_name, ExternalTarget, HarnessError, ManagedServer, RunDir, ServerConfig,
+    SignVersion, SigningOptions, World,
 };
 use std::collections::HashSet;
 use std::io::ErrorKind;
@@ -187,6 +187,134 @@ async fn external_connect_uses_standard_signed_api() {
         .await
         .unwrap()
         .assert_status(401);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn seeds_org_client_and_user_with_keys() {
+    let server = ManagedServer::start(|_| {}).await.unwrap();
+    let world = server.world();
+
+    let org_name = unique_name("seed");
+    let org = world.create_org(&org_name).await.unwrap();
+    assert_eq!(org.name, org_name);
+
+    // The validator sits in the org's `clients` group, which can read nodes
+    // even though it cannot read the organization object itself.
+    org.validator
+        .client()
+        .get(&format!("/organizations/{org_name}/nodes"))
+        .await
+        .unwrap()
+        .assert_status(200);
+
+    let client = world
+        .create_client(&org_name, "admin-client", false)
+        .await
+        .unwrap();
+    client
+        .client()
+        .get(&format!("/organizations/{org_name}/nodes"))
+        .await
+        .unwrap()
+        .assert_status(200);
+
+    let user_name = unique_name("user");
+    let user = world.create_user(&user_name, "foobar").await.unwrap();
+    assert_eq!(user.name, user_name);
+
+    let key_path = server
+        .artifact_dir()
+        .join("keys")
+        .join(format!("{user_name}.pem"));
+    assert!(key_path.exists(), "missing key file {}", key_path.display());
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = std::fs::metadata(&key_path).unwrap().permissions().mode() & 0o777;
+        assert_eq!(
+            mode,
+            0o600,
+            "key file {} has mode {mode:o}",
+            key_path.display()
+        );
+    }
+
+    world
+        .set_group(&org_name, "users", &[&user.name], &[], &[])
+        .await
+        .unwrap();
+
+    let trace_path = server.artifact_dir().join("http.jsonl");
+    let trace = std::fs::read_to_string(&trace_path).unwrap();
+    assert!(
+        !trace.contains("foobar"),
+        "trace leaked the user password: {trace}"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn org_creation_reports_http_errors() {
+    let server = ManagedServer::start(|_| {}).await.unwrap();
+    let key = std::fs::read_to_string(server.data_dir().join("pivotal.pem")).unwrap();
+
+    let bogus_user = World::connect(ExternalTarget {
+        base_url: server.base_url().to_string(),
+        superuser_name: "bogus-superuser".to_string(),
+        superuser_key: key.clone(),
+        signing: SigningOptions::default(),
+    })
+    .await
+    .unwrap();
+    let error = bogus_user
+        .create_org(&unique_name("bad"))
+        .await
+        .expect_err("bogus superuser must not create an organization");
+    assert_http_status_error(error, &["401", "403"]);
+
+    let (wrong_key, _) = microwave_crypto::generate_rsa_keypair().unwrap();
+    let wrong_key_world = World::connect(ExternalTarget {
+        base_url: server.base_url().to_string(),
+        superuser_name: "pivotal".to_string(),
+        superuser_key: wrong_key,
+        signing: SigningOptions::default(),
+    })
+    .await
+    .unwrap();
+    let error = wrong_key_world
+        .create_org(&unique_name("bad"))
+        .await
+        .expect_err("a wrong key must not create an organization");
+    assert_http_status_error(error, &["401", "403"]);
+
+    let malformed_key = World::connect(ExternalTarget {
+        base_url: server.base_url().to_string(),
+        superuser_name: "pivotal".to_string(),
+        superuser_key: "not-a-key".to_string(),
+        signing: SigningOptions::default(),
+    })
+    .await
+    .unwrap();
+    // A malformed PEM fails locally while signing, before any HTTP exchange,
+    // so it cannot carry an HTTP status; it must still surface as an error.
+    let error = malformed_key
+        .create_org(&unique_name("bad"))
+        .await
+        .expect_err("an unparseable key must not create an organization");
+    assert!(
+        matches!(error, HarnessError::Crypto(_)),
+        "expected a local crypto error for a malformed key, got {error:?}"
+    );
+}
+
+fn assert_http_status_error(error: HarnessError, expected: &[&str]) {
+    let message = match error {
+        HarnessError::Server(message) | HarnessError::Protocol(message) => message,
+        other => panic!("expected HarnessError::Server or Protocol, got {other:?}"),
+    };
+    assert!(
+        expected.iter().any(|status| message.contains(status)),
+        "error message does not name HTTP status {expected:?}: {message}"
+    );
 }
 
 fn artifact_entries(root: &Path) -> HashSet<PathBuf> {

@@ -210,6 +210,16 @@ impl World {
     pub fn artifacts_dir(&self) -> &Path {
         &self.artifacts_dir
     }
+
+    pub(crate) fn client_for(&self, user_id: &str, private_key_pem: &str) -> Client {
+        Client::new(
+            &self.base_url,
+            user_id.to_string(),
+            private_key_pem.to_string(),
+            self.signing.clone(),
+            Arc::clone(&self.trace),
+        )
+    }
 }
 
 #[cfg(test)]
