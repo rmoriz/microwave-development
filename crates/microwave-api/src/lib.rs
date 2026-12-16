@@ -64,7 +64,7 @@ pub use state::{ApiVersion, AppState, AuthContext, StateError};
 /// Build the complete HTTP router, including the middleware stack and the
 /// outer router that normalizes trailing slashes and `Allow` headers.
 pub fn router(state: AppState) -> Router {
-    let mut inner = Router::new()
+    let inner = Router::new()
         .route("/_status", get(status))
         .route("/_stats", get(stats))
         // The landing assets are mounted inside, next to the auth middleware
@@ -132,20 +132,7 @@ pub fn router(state: AppState) -> Router {
         .merge(internal_api::routes())
         .merge(oauth::routes());
 
-    // Both optional surfaces are absent from the router when disabled so the
-    // fallback produces upstream's 404 for every method.
-    if state.config.data_collector.is_enabled() {
-        inner = inner.merge(data_collector::routes());
-    }
-    if state.config.compliance_proxy.is_configured() {
-        inner = inner.merge(compliance_proxy::routes());
-    }
-    if state.config.required_recipe.enabled {
-        inner = inner.merge(required_recipe::routes());
-    }
-    if state.config.mcp.enabled {
-        inner = inner.merge(mcp::routes());
-    }
+    let inner = merge_optional_routes(inner, &state);
 
     let request_state = state.clone();
     let limits_state = state.clone();
@@ -198,6 +185,27 @@ pub fn router(state: AppState) -> Router {
             request_state,
             middleware::observe_request,
         ))
+}
+
+/// Merge the optional API surfaces; when disabled they stay absent from the
+/// router so the fallback produces upstream's 404 for every method.
+fn merge_optional_routes(mut inner: Router<AppState>, state: &AppState) -> Router<AppState> {
+    if state.config.data_collector.is_enabled() {
+        inner = inner.merge(data_collector::routes());
+    }
+    if state.config.converge_stream.enabled {
+        inner = inner.merge(converge_stream::routes());
+    }
+    if state.config.compliance_proxy.is_configured() {
+        inner = inner.merge(compliance_proxy::routes());
+    }
+    if state.config.required_recipe.enabled {
+        inner = inner.merge(required_recipe::routes());
+    }
+    if state.config.mcp.enabled {
+        inner = inner.merge(mcp::routes());
+    }
+    inner
 }
 
 async fn stylesheet_handler(Path(file): Path<String>) -> Response {

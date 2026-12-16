@@ -4,9 +4,17 @@
 //! and broadcast channel; SSE subscribers replay missed records from the ring
 //! and then continue live. Everything here is process-local.
 
+use crate::helpers::organization;
+use crate::{ApiError, AppState, AuthContext};
+use axum::body::Bytes;
+use axum::extract::{DefaultBodyLimit, State};
+use axum::routing::post;
+use axum::{Extension, Json, Router};
 use chrono::{DateTime, SecondsFormat, Utc};
 use microwave_config::config::ConvergeStreamConfig;
+use microwave_store::ActorType;
 use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
 use std::collections::{HashMap, VecDeque};
 use std::fmt;
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -18,6 +26,12 @@ pub const MAX_LINE_BYTES: usize = 8192;
 
 /// Maximum number of events accepted in one ingest batch.
 pub const MAX_EVENTS_PER_BATCH: usize = 500;
+
+/// Maximum accepted request body size for one ingest batch.
+pub const MAX_INGEST_BYTES: usize = 1_048_576;
+
+/// Marker appended to a log line that exceeded [`MAX_LINE_BYTES`].
+const TRUNCATION_SUFFIX: &str = "[truncated]";
 
 /// The kind of a converge stream event.
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -114,6 +128,104 @@ pub struct StreamRecord {
     pub event: StreamEvent,
 }
 
+/// Build the router for the signed converge stream ingest endpoint.
+pub fn routes() -> Router<AppState> {
+    Router::new()
+        .route(
+            "/organizations/{organization}/converge-stream",
+            post(ingest),
+        )
+        .layer(DefaultBodyLimit::max(MAX_INGEST_BYTES))
+}
+
+#[derive(Deserialize)]
+struct IngestBatch {
+    node_name: String,
+    run_id: String,
+    events: Vec<StreamEvent>,
+}
+
+async fn ingest(
+    State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
+    body: Bytes,
+) -> Result<Json<Value>, ApiError> {
+    let org = organization(&auth)?;
+    if auth.principal.actor_type != ActorType::Client {
+        return Err(ApiError::forbidden_with("client principal required"));
+    }
+    let IngestBatch {
+        node_name,
+        run_id,
+        events,
+    } = serde_json::from_slice(&body).map_err(|_| ApiError::bad_request("Invalid JSON"))?;
+    if node_name != auth.principal.name {
+        return Err(ApiError::forbidden_with(
+            "node_name does not match authenticated client",
+        ));
+    }
+    if run_id.trim().is_empty() {
+        return Err(ApiError::bad_request("Field 'run_id' missing"));
+    }
+    if events.len() > MAX_EVENTS_PER_BATCH {
+        return Err(ApiError::bad_request("too many events in batch"));
+    }
+    if events.is_empty() {
+        return Ok(Json(json!({})));
+    }
+    let prepared = events
+        .into_iter()
+        .map(validate_and_prepare)
+        .collect::<Result<Vec<_>, _>>()?;
+    state
+        .converge_stream
+        .publish(&org.id, &org.name, &auth.principal.name, &run_id, prepared);
+    Ok(Json(json!({})))
+}
+
+fn validate_and_prepare(mut event: StreamEvent) -> Result<StreamEvent, ApiError> {
+    match event.kind {
+        EventKind::Log => {
+            let line = event
+                .line
+                .as_mut()
+                .ok_or_else(|| ApiError::bad_request("Invalid event"))?;
+            truncate_line(line);
+        }
+        EventKind::Resource => {
+            if !non_empty(event.resource_type.as_deref())
+                || !non_empty(event.resource_name.as_deref())
+                || !non_empty(event.action.as_deref())
+                || !non_empty(event.status.as_deref())
+            {
+                return Err(ApiError::bad_request("Invalid event"));
+            }
+        }
+        EventKind::Run => {
+            if !non_empty(event.status.as_deref()) {
+                return Err(ApiError::bad_request("Invalid event"));
+            }
+        }
+    }
+    Ok(event)
+}
+
+fn non_empty(value: Option<&str>) -> bool {
+    value.is_some_and(|text| !text.trim().is_empty())
+}
+
+fn truncate_line(line: &mut String) {
+    if line.len() <= MAX_LINE_BYTES {
+        return;
+    }
+    let mut boundary = MAX_LINE_BYTES - TRUNCATION_SUFFIX.len();
+    while !line.is_char_boundary(boundary) {
+        boundary -= 1;
+    }
+    line.truncate(boundary);
+    line.push_str(TRUNCATION_SUFFIX);
+}
+
 /// Why a subscriber could not be registered.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[expect(
@@ -132,6 +244,23 @@ pub struct Subscription {
     resync: bool,
     shutdown: watch::Receiver<bool>,
     _guard: SubscriptionGuard,
+}
+
+impl Subscription {
+    /// Try to receive the next live record without blocking, skipping lagged
+    /// gaps in the broadcast buffer.
+    #[must_use]
+    pub fn try_recv(&mut self) -> Option<Arc<StreamRecord>> {
+        loop {
+            match self.receiver.try_recv() {
+                Ok(record) => return Some(record),
+                Err(broadcast::error::TryRecvError::Lagged(_)) => {}
+                Err(
+                    broadcast::error::TryRecvError::Empty | broadcast::error::TryRecvError::Closed,
+                ) => return None,
+            }
+        }
+    }
 }
 
 impl fmt::Debug for Subscription {
