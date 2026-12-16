@@ -4,20 +4,26 @@
 //! and broadcast channel; SSE subscribers replay missed records from the ring
 //! and then continue live. Everything here is process-local.
 
-use crate::helpers::organization;
+use crate::helpers::{is_superuser, organization, require_permission};
 use crate::{ApiError, AppState, AuthContext};
 use axum::body::Bytes;
-use axum::extract::{DefaultBodyLimit, State};
+use axum::extract::{DefaultBodyLimit, Query, State};
+use axum::http::{header, HeaderMap, HeaderValue};
+use axum::response::sse::{Event, KeepAlive, Sse};
+use axum::response::{IntoResponse, Response};
 use axum::routing::post;
 use axum::{Extension, Json, Router};
 use chrono::{DateTime, SecondsFormat, Utc};
+use futures_util::stream;
 use microwave_config::config::ConvergeStreamConfig;
-use microwave_store::ActorType;
+use microwave_store::{ActorType, Org, Permission};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{HashMap, VecDeque};
+use std::convert::Infallible;
 use std::fmt;
 use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, Instant};
 use tokio::sync::{broadcast, watch};
 use uuid::Uuid;
 
@@ -128,12 +134,12 @@ pub struct StreamRecord {
     pub event: StreamEvent,
 }
 
-/// Build the router for the signed converge stream ingest endpoint.
+/// Build the router for the signed converge stream endpoints.
 pub fn routes() -> Router<AppState> {
     Router::new()
         .route(
             "/organizations/{organization}/converge-stream",
-            post(ingest),
+            post(ingest).get(subscribe),
         )
         .layer(DefaultBodyLimit::max(MAX_INGEST_BYTES))
 }
@@ -143,6 +149,214 @@ struct IngestBatch {
     node_name: String,
     run_id: String,
     events: Vec<StreamEvent>,
+}
+
+#[derive(Deserialize)]
+struct SubscribeParams {
+    node: Option<String>,
+}
+
+/// How long a node read decision is cached for an unfiltered stream.
+const ACL_CACHE_TTL: Duration = Duration::from_secs(5);
+
+/// Per-subscriber cache of node read permission decisions.
+struct NodeReadFilter {
+    allowed: HashMap<String, (bool, Instant)>,
+}
+
+impl NodeReadFilter {
+    fn new() -> Self {
+        Self {
+            allowed: HashMap::new(),
+        }
+    }
+
+    async fn can_read(
+        &mut self,
+        state: &AppState,
+        auth: &AuthContext,
+        org: &Org,
+        node_name: &str,
+    ) -> bool {
+        if is_superuser(auth) {
+            return true;
+        }
+        match self.allowed.get(node_name) {
+            Some((allowed, checked_at)) if checked_at.elapsed() < ACL_CACHE_TTL => {
+                return *allowed;
+            }
+            _ => {}
+        }
+        let allowed = match state.store.find_node(&org.id, node_name).await {
+            Ok(Some(node)) => match state
+                .store
+                .check_permission(&auth.principal.authz_id, &node.authz_id, Permission::Read)
+                .await
+            {
+                Ok(allowed) => allowed,
+                Err(error) => {
+                    tracing::warn!(
+                        node = node_name,
+                        %error,
+                        "converge stream node permission check failed"
+                    );
+                    false
+                }
+            },
+            Ok(None) => false,
+            Err(error) => {
+                tracing::warn!(
+                    node = node_name,
+                    %error,
+                    "converge stream node lookup failed"
+                );
+                false
+            }
+        };
+        self.allowed
+            .insert(node_name.to_string(), (allowed, Instant::now()));
+        allowed
+    }
+}
+
+struct StreamState {
+    subscription: Subscription,
+    filter: NodeReadFilter,
+    state: AppState,
+    auth: AuthContext,
+    org: Org,
+    node: Option<String>,
+}
+
+impl StreamState {
+    async fn event_for(&mut self, record: Arc<StreamRecord>) -> Option<Event> {
+        let Self {
+            filter,
+            state,
+            auth,
+            org,
+            node,
+            ..
+        } = self;
+        if node.as_deref().is_some_and(|node| node != record.node_name) {
+            return None;
+        }
+        if !filter.can_read(state, auth, org, &record.node_name).await {
+            return None;
+        }
+        Some(record_event(&record))
+    }
+}
+
+fn record_event(record: &StreamRecord) -> Event {
+    Event::default()
+        .id(record.id.clone())
+        .event(record.event.kind.as_str())
+        .data(serde_json::to_string(record).expect("record serializes"))
+}
+
+fn control_event(hub: &ConvergeStreamHub, org_id: &str, name: &str, data: String) -> Event {
+    let event = Event::default().event(name).data(data);
+    match hub.latest_id(org_id) {
+        Some(id) => event.id(id),
+        None => event,
+    }
+}
+
+async fn subscribe(
+    State(state): State<AppState>,
+    Extension(auth): Extension<AuthContext>,
+    Query(params): Query<SubscribeParams>,
+    headers: HeaderMap,
+) -> Result<Response, ApiError> {
+    let org = organization(&auth)?.clone();
+    if let Some(node_name) = params.node.as_deref() {
+        let node = state
+            .store
+            .find_node(&org.id, node_name)
+            .await
+            .map_err(ApiError::from)?
+            .ok_or_else(|| ApiError::not_found(format!("Cannot load node '{node_name}'")))?;
+        require_permission(&state, &auth, &node.authz_id, Permission::Read).await?;
+    }
+    let last_event_id = headers
+        .get("last-event-id")
+        .and_then(|value| value.to_str().ok());
+    let subscription = match state.converge_stream.subscribe(&org.id, last_event_id) {
+        Ok(subscription) => subscription,
+        Err(SubscribeError::TooManySubscribers) => {
+            return Ok(crate::limits::layer::overloaded(1));
+        }
+    };
+    let heartbeat_seconds = state.config.converge_stream.heartbeat_seconds;
+    let stream_state = StreamState {
+        subscription,
+        filter: NodeReadFilter::new(),
+        state: state.clone(),
+        auth,
+        org,
+        node: params.node,
+    };
+    let stream = stream::unfold(stream_state, |mut state| async move {
+        loop {
+            if let Some(record) = state.subscription.replay.pop_front() {
+                if let Some(event) = state.event_for(record).await {
+                    return Some((Ok::<_, Infallible>(event), state));
+                }
+                continue;
+            }
+            if state.subscription.resync {
+                state.subscription.resync = false;
+                let event = control_event(
+                    &state.state.converge_stream,
+                    &state.org.id,
+                    "resync",
+                    "{}".to_string(),
+                );
+                return Some((Ok(event), state));
+            }
+            if *state.subscription.shutdown.borrow() {
+                return None;
+            }
+            let received = tokio::select! {
+                _ = state.subscription.shutdown.changed() => return None,
+                received = state.subscription.receiver.recv() => received,
+            };
+            match received {
+                Ok(record) => {
+                    if let Some(event) = state.event_for(record).await {
+                        return Some((Ok(event), state));
+                    }
+                }
+                Err(broadcast::error::RecvError::Lagged(dropped)) => {
+                    let event = control_event(
+                        &state.state.converge_stream,
+                        &state.org.id,
+                        "dropped",
+                        json!({"dropped": dropped}).to_string(),
+                    );
+                    return Some((Ok(event), state));
+                }
+                Err(broadcast::error::RecvError::Closed) => return None,
+            }
+        }
+    });
+    let mut response = Sse::new(stream)
+        .keep_alive(
+            KeepAlive::new()
+                .interval(Duration::from_secs(heartbeat_seconds))
+                .text("keepalive"),
+        )
+        .into_response();
+    response
+        .headers_mut()
+        .insert("x-accel-buffering", HeaderValue::from_static("no"));
+    if !response.headers().contains_key(header::CACHE_CONTROL) {
+        response
+            .headers_mut()
+            .insert(header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+    }
+    Ok(response)
 }
 
 async fn ingest(
