@@ -252,13 +252,13 @@ Enable it by adding the recipe to a node's run list, with the server URL only
 when it differs from the client configuration:
 
 ```ruby
-node.default['microwave']['converge_logs']['server_url'] = 'https://microwave.example.com'
+node.default['microwave']['converge_logs']['server_url'] = 'https://microwave.example.com/organizations/acme'
 include_recipe 'microwave::converge_logs'
 ```
 
 | Attribute | Default | Purpose |
 |---|---|---|
-| `node['microwave']['converge_logs']['server_url']` | `nil` | Server base URL for `POST <server_url>/converge-stream`; `nil` uses `Chef::Config[:chef_server_url]`. |
+| `node['microwave']['converge_logs']['server_url']` | `nil` | Server base URL for `POST <server_url>/converge-stream`; it must include the organization path (`https://host/organizations/<org>`). `nil` uses `Chef::Config[:chef_server_url]`. |
 | `node['microwave']['converge_logs']['node_name']` | `nil` | Node name sent with each batch; `nil` uses `Chef::Config[:node_name]`. |
 | `node['microwave']['converge_logs']['client_d_dir']` | `nil` | Directory for the `90-microwave-converge-logs.rb` drop-in; `nil` uses `Chef::Config[:client_d_dir]`, and the run raises when both are empty. |
 | `node['microwave']['converge_logs']['batch_interval_ms']` | `1000` | Flush an incomplete batch after this many milliseconds. |
