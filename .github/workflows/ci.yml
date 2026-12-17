@@ -90,7 +90,31 @@ jobs:
       - uses: actions/checkout@v7
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
+      # The managed conformance suites in the workspace tests start the real
+      # binaries from target/debug; build them before cargo test --workspace.
+      - run: cargo build --bin microwave-server --bin microwave-ctl
       - run: cargo test --workspace
+
+  conformance:
+    needs: [changes, pick]
+    if: needs.changes.outputs.rust == 'true'
+    runs-on: ${{ fromJSON(needs.pick.outputs.runner) }}
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Run the conformance harness
+        env:
+          MW_CONFORMANCE_ARTIFACTS: ${{ runner.temp }}/conformance-artifacts
+        run: scripts/run-conformance.sh
+      - uses: actions/upload-artifact@v7
+        if: failure()
+        with:
+          name: conformance-artifacts
+          path: ${{ runner.temp }}/conformance-artifacts
+          if-no-files-found: ignore
+          retention-days: 14
 
   pedant:
     needs: [changes, pick]

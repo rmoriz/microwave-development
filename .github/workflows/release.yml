@@ -46,9 +46,32 @@ jobs:
             echo "::warning::tag version $version differs from the workspace version $workspace_version"
           fi
 
+  conformance:
+    name: conformance harness
+    needs: [meta, pick]
+    runs-on: ${{ fromJSON(needs.pick.outputs.runner) }}
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Run the conformance harness
+        env:
+          MW_CONFORMANCE_ARTIFACTS: ${{ runner.temp }}/conformance-artifacts
+        run: scripts/run-conformance.sh
+      - uses: actions/upload-artifact@v7
+        if: failure()
+        with:
+          name: conformance-artifacts
+          path: ${{ runner.temp }}/conformance-artifacts
+          if-no-files-found: ignore
+          retention-days: 14
+
   build:
     name: ${{ matrix.target }}
-    needs: [meta, pick]
+    needs: [meta, conformance, pick]
     runs-on: ${{ matrix.runner == 'ubuntu-24.04' && needs.pick.outputs.label || matrix.runner }}
     permissions:
       contents: read

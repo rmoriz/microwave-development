@@ -164,6 +164,13 @@ Both kinds of tests are ordinary `#[tokio::test(flavor = "multi_thread")]`
 integration tests. `MW_CONFORMANCE_TARGET` is exported by the runner; in
 managed mode `MW_SERVER_BIN` and `MW_CTL_BIN` are exported too.
 
+GitHub CI runs `scripts/run-conformance.sh` in the `conformance` job of
+`ci.yml` for Rust changes. The tag-triggered `release.yml` runs the same
+harness in its `conformance` job before `build` starts, so archives, `.deb`
+packages, container images and the published release are gated on the
+conformance suite passing. Failure artifacts from both jobs are uploaded as
+`conformance-artifacts`.
+
 ## Artifacts and debugging
 
 Each managed server run and each external `World` (from `World::connect` or

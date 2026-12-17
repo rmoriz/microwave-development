@@ -112,6 +112,12 @@ class CiGateTest(unittest.TestCase):
                 f"{name} builds Rust on a documentation-only change",
             )
 
+    def test_ci_runs_the_conformance_harness_gated_on_rust(self):
+        conformance = load("ci.yml")["jobs"]["conformance"]
+        self.assertIn("scripts/run-conformance.sh", yaml.safe_dump(conformance))
+        self.assertEqual(conformance.get("if"), RUST_GATE)
+        self.assertIn("changes", conformance.get("needs", []))
+
 
 if __name__ == "__main__":
     unittest.main()

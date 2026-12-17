@@ -96,6 +96,11 @@ class WorkflowTest(unittest.TestCase):
         self.assertIn("--prerelease", publish)
         self.assertIn("STABLE", publish)
 
+    def test_conformance_harness_gates_package_builds(self):
+        self.assertIn("conformance", self.workflow["jobs"]["build"]["needs"])
+        conformance = yaml.safe_dump(self.workflow["jobs"]["conformance"])
+        self.assertIn("scripts/run-conformance.sh", conformance)
+
 
 if __name__ == "__main__":
     unittest.main()
